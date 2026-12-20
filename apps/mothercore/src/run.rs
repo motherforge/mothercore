@@ -32,6 +32,10 @@ pub fn run(
         }
         // Mute any audio session the title opens while hidden.
         mothercore_hle::modules::audio::mute_this_process();
+    } else {
+        // A shader preload of this executable muted its audio session, and that
+        // mute is restored on later runs of the same executable: clear it once.
+        mothercore_hle::modules::audio::unmute_this_process();
     }
     // A title that relaunched itself: the old process must be gone first.
     mothercore_hle::modules::lifecycle::wait_for_previous();

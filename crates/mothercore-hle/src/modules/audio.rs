@@ -51,15 +51,30 @@ pub fn timing_probe() {
 /// or COM simply leaves it silent or unmuted.
 #[cfg(windows)]
 pub fn mute_this_process() {
+    set_own_mute(true)
+}
+
+/// Normal runs: Windows saves a session's mute per executable and endpoint and
+/// restores it on the next run, so a headless run's mute would silence every
+/// later normal run of the same executable. Unmutes this process's sessions on
+/// the default playback endpoint once they appear.
+#[cfg(windows)]
+pub fn unmute_this_process() {
+    set_own_mute(false)
+}
+
+#[cfg(windows)]
+fn set_own_mute(mute: bool) {
     use windows::Win32::Media::Audio::{
         IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
         eConsole, eRender,
     };
     use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
     use windows::core::Interface;
+    let name = if mute { "mothercore: mute headless audio" } else { "mothercore: unmute audio" };
     std::thread::Builder::new()
-        .name("mothercore: mute headless audio".into())
-        .spawn(|| {
+        .name(name.into())
+        .spawn(move || {
             // SAFETY: COM initialized on this thread and only used while it runs.
             unsafe {
                 if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
@@ -76,6 +91,7 @@ pub fn mute_this_process() {
                     if super::lifecycle::title_ending() {
                         break;
                     }
+                    let mut found = false;
                     if let Ok(sessions) = manager.GetSessionEnumerator()
                         && let Ok(count) = sessions.GetCount()
                     {
@@ -86,9 +102,14 @@ pub fn mute_this_process() {
                                 continue;
                             }
                             if let Ok(volume) = control.cast::<ISimpleAudioVolume>() {
-                                let _ = volume.SetMute(true, std::ptr::null());
+                                let _ = volume.SetMute(mute, std::ptr::null());
+                                found = true;
                             }
                         }
+                    }
+                    // Unmuting: once is enough.
+                    if !mute && found {
+                        break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
@@ -99,6 +120,9 @@ pub fn mute_this_process() {
 
 #[cfg(not(windows))]
 pub fn mute_this_process() {}
+
+#[cfg(not(windows))]
+pub fn unmute_this_process() {}
 
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
