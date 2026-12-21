@@ -26,7 +26,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("even_pacing", "off"),
     ("hdr", "off"),
     ("exposure", "0"),
-    ("upscaler", "fsr native"),
+    ("upscaler", "game taa"),
     ("fsr_version", "newest"),
     ("sharpening", "default"),
     ("frame_generation", "off"),
@@ -223,7 +223,7 @@ mod tests {
         s.set("crash_seen", "42");
         s.set("ui_language", "pt");
         s.reset("C:\\g");
-        assert_eq!(s.get("upscaler"), "fsr native");
+        assert_eq!(s.get("upscaler"), "game taa");
         assert_eq!(s.get("crash_seen"), "42");
         assert_eq!(s.get("ui_language"), "pt");
         assert_eq!(s.get("game_dir"), "C:\\g");

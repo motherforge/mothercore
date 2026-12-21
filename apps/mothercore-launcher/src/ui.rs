@@ -4917,7 +4917,7 @@ mod tests {
         // Not a first start: the saved choice (here the default) stays.
         app.nv_default_pending = false;
         app.nvidia_default();
-        assert_eq!(app.s.get("upscaler"), "fsr native");
+        assert_eq!(app.s.get("upscaler"), "game taa");
         // A first start: the suggestion's DLSS mode, once.
         app.nv_default_pending = true;
         app.nvidia_default();
