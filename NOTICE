@@ -55,6 +55,12 @@ code came from:
   MOTHERCORE_TEXTURE_POLICY, crates/mothercore-gpu/src/texture_policy.rs) and
   x86-64-v3 release builds (tools/build-release.ps1). Brought over by hand and
   renamed to this tree.
+- PengVIn (Radicle rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b, mirrored at
+  https://github.com/felipucho/PengVIn), commit bd66bed, GPL-3.0-or-later: the
+  FidelityFX path's mask tests that turn on the title's reactive and
+  transparency masks (crates/mothercore-game/src/title_data/hooks.rs) and the
+  rule that frame generation does not take every reset the title asks
+  (crates/mothercore-gpu/src/dlssfg.rs).
 - The trees named in the NOTICE of the earlier Mothercore (branch
   perf/optimization of this repository), for the work brought over from it.
 
