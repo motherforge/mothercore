@@ -4,7 +4,7 @@
 //! Mothercore; layout is inspired only by the general shape of compact game-overlay bars.
 
 use super::canvas::{Align, Canvas, Face};
-use super::medium::MediumSnapshot;
+use super::medium::{MediumSnapshot, resolution_text};
 
 const LOGO_64: &[u8] = include_bytes!("logo_64.rgba");
 
@@ -120,7 +120,7 @@ pub(crate) fn paint(s: &MediumSnapshot) -> Canvas {
     };
     let series_text = if s.profile_label.is_empty() { if s.series_s { "SERIES S" } else { "SERIES X" }.to_owned() } else { s.profile_label.clone() };
     let res_text = if s.output_w > 0 {
-        format!("{}x{} {}", s.output_w, s.output_h, if s.hdr { "HDR10" } else { "SDR" })
+        resolution_text(s.output_w, s.output_h, s.render_w, s.render_h, s.hdr)
     } else {
         "--".to_owned()
     };
@@ -318,6 +318,8 @@ mod tests {
             vram_other_gb: 1.0,
             output_w: 2560,
             output_h: 1440,
+            render_w: 0,
+            render_h: 0,
             hdr: true,
             rt_on: true,
             dlss_on: true,

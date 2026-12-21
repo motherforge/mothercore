@@ -70,6 +70,9 @@ pub(crate) struct MediumSnapshot {
     pub vram_other_gb: f64,
     pub output_w: u32,
     pub output_h: u32,
+    /// Active internal render size, 0 when unavailable.
+    pub render_w: u32,
+    pub render_h: u32,
     pub hdr: bool,
     pub rt_on: bool,
     pub dlss_on: bool,
@@ -97,9 +100,21 @@ fn short_name(s: &str, max: usize) -> String {
         .trim()
         .to_owned();
     if clean.chars().count() > max {
-        clean.chars().take(max).collect()
+        let cut: String = clean.chars().take(max).collect();
+        cut.rsplit_once(' ').map_or_else(|| cut.trim_end().to_owned(), |(head, _)| head.to_owned())
     } else {
         clean
+    }
+}
+
+/// The resolution and range shown by the HUD: the internal render size and
+/// output size when they differ, else only the output size.
+pub(crate) fn resolution_text(output_w: u32, output_h: u32, render_w: u32, render_h: u32, hdr: bool) -> String {
+    let range = if hdr { "HDR10" } else { "SDR" };
+    if render_w > 0 && render_h > 0 && (render_w != output_w || render_h != output_h) {
+        format!("{render_w}x{render_h} -> {output_w}x{output_h} {range}")
+    } else {
+        format!("{output_w}x{output_h} {range}")
     }
 }
 
@@ -354,10 +369,9 @@ pub(crate) fn paint(s: &MediumSnapshot) -> Canvas {
     // 8. Bottom Status Strip
     let foot_y = ch as f32 - 28.0 * k;
     c.fill_rect(pad, foot_y - 6.0 * k, inner_w, (1.0 * k).max(1.0), RULE_COL, 0.55);
-    let range = if s.hdr { "HDR10" } else { "SDR" };
     let mut parts = Vec::new();
     if s.output_w > 0 {
-        parts.push(format!("{}x{} {range}", s.output_w, s.output_h));
+        parts.push(resolution_text(s.output_w, s.output_h, s.render_w, s.render_h, s.hdr));
     }
     parts.push(if s.rt_on { "RT: ON".to_owned() } else { "RT: OFF".to_owned() });
     if s.dlss_on {
@@ -417,6 +431,8 @@ mod tests {
             vram_other_gb: 1.0,
             output_w: 2560,
             output_h: 1440,
+            render_w: 0,
+            render_h: 0,
             hdr: true,
             rt_on: true,
             dlss_on: true,
@@ -435,5 +451,13 @@ mod tests {
             }
             std::fs::write(std::path::PathBuf::from(path), out).expect("classic picture written");
         }
+    }
+
+    #[test]
+    fn resolution_text_names_the_internal_render_size() {
+        assert_eq!(resolution_text(1920, 1080, 0, 0, false), "1920x1080 SDR");
+        assert_eq!(resolution_text(1920, 1080, 1920, 1080, false), "1920x1080 SDR");
+        assert_eq!(resolution_text(1920, 1080, 1280, 720, false), "1280x720 -> 1920x1080 SDR");
+        assert_eq!(resolution_text(2560, 1440, 1706, 960, true), "1706x960 -> 2560x1440 HDR10");
     }
 }

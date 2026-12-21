@@ -718,6 +718,12 @@ mod sampler {
             let vram_used_bytes = (vram_used_gb * f64::from(1u32 << 30)) as u64;
             let oth_total = oth_b + vram_used_bytes.saturating_sub(named);
             let output = unpack(super::OUTPUT.load(Ordering::Relaxed));
+            let upscale_at = super::UPSCALE_FRAME.load(Ordering::Relaxed);
+            let render = if upscale_at != 0 && crate::frame::current().saturating_sub(upscale_at) < 120 {
+                unpack(super::UPSCALE.load(Ordering::Relaxed) >> 32)
+            } else {
+                [0, 0]
+            };
             let dlss_name = crate::dlss::panel_name();
             let dlss_on = dlss_name.as_deref().is_some_and(|n| n.to_ascii_uppercase().contains("DLSS"));
             let profile_label = crate::profile::current().label().to_ascii_uppercase();
@@ -754,6 +760,8 @@ mod sampler {
                 vram_other_gb: gb(oth_total),
                 output_w: output[0],
                 output_h: output[1],
+                render_w: render[0],
+                render_h: render[1],
                 hdr: crate::hdr::hdr_active(),
                 rt_on,
                 dlss_on,
