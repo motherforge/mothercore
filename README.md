@@ -163,4 +163,4 @@ Confirm the hash matches exactly. On first launch, let the Cyber-Glass Launcher 
 
 ## License
 
-Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.
+Licensed under **GPL-3.0-only**. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.
