@@ -2315,6 +2315,52 @@ pub fn upscaler_mode(base: usize, mode: &mothercore_game::hooks::UpscalerMode) -
     }
 }
 
+/// Has the title make its reactive and transparency masks for the
+/// FidelityFX path and pass them to the dispatch (`UpscalerMode::masks`),
+/// unless `MOTHERCORE_UPSCALER_MASKS` is 0, off, false or no. Every test is
+/// compared first, and none is changed if one is not as expected. Call
+/// before the title runs.
+pub fn upscaler_masks(base: usize, mode: &mothercore_game::hooks::UpscalerMode) {
+    if mode.masks.is_empty() {
+        return;
+    }
+    if masks_off(std::env::var("MOTHERCORE_UPSCALER_MASKS").ok().as_deref()) {
+        tracing::info!("upscaler: the title's masks left off (MOTHERCORE_UPSCALER_MASKS)");
+        return;
+    }
+    for m in mode.masks {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`; a read of its code.
+        let now = unsafe { std::slice::from_raw_parts((base + m.rva) as *const u8, m.old.len()) };
+        if now != m.old {
+            tracing::warn!(
+                "upscaler: the title's masks left off: title+{:#x} is {now:02x?}, expected {:02x?}",
+                m.rva,
+                m.old
+            );
+            return;
+        }
+    }
+    for (i, m) in mode.masks.iter().enumerate() {
+        // SAFETY: as above, and no title code runs yet; a compare's
+        // immediate changes, the instruction's length does not.
+        if let Err(e) = unsafe { mothercore_loader::patch(base + m.rva, m.old, m.new) } {
+            for done in &mode.masks[..i] {
+                // SAFETY: as above; the bytes written just now, put back.
+                let _ = unsafe { mothercore_loader::patch(base + done.rva, done.new, done.old) };
+            }
+            tracing::warn!("upscaler: the title's masks left off: title+{:#x}: {e}", m.rva);
+            return;
+        }
+    }
+    tracing::info!("upscaler: the title makes its reactive and transparency masks for the dispatch");
+}
+
+/// `MOTHERCORE_UPSCALER_MASKS` turns the masks off only when it says so.
+fn masks_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 /// `xmem_alloc_wc_256_or_break` and `xmem_free_bvh` as they were.
 static BVH_ALLOC: AtomicUsize = AtomicUsize::new(0);
 static BVH_FREE: AtomicUsize = AtomicUsize::new(0);
@@ -3169,7 +3215,7 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fence_reached, map_upscaler_mode, should_report_audio_change};
+    use super::{fence_reached, map_upscaler_mode, masks_off, should_report_audio_change};
     use std::sync::atomic::AtomicBool;
 
     #[test]
@@ -3191,6 +3237,17 @@ mod tests {
 
         let already_silent = AtomicBool::new(true);
         assert!(!should_report_audio_change(&already_silent, false, true));
+    }
+
+    #[test]
+    fn upscaler_masks_are_turned_off_only_explicitly() {
+        assert!(!masks_off(None));
+        assert!(!masks_off(Some("1")));
+        assert!(!masks_off(Some("on")));
+        assert!(masks_off(Some("0")));
+        assert!(masks_off(Some(" off ")));
+        assert!(masks_off(Some("FALSE")));
+        assert!(masks_off(Some("no")));
     }
 
     #[test]

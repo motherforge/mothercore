@@ -405,6 +405,12 @@ pub struct UpscalerMode {
     /// Offset in the image of `g_frame_reset_request`, the byte the
     /// title's settings set to 1 to have the frame reset run.
     pub reset_request: usize,
+    /// The FidelityFX path's tests of its upscaler's mask byte at +0x98
+    /// (`cmp byte ptr [reg+98h], 1`), which the upscaler's constructor
+    /// clears and nothing sets, each made to compare with 0: the title
+    /// then makes its reactive and transparency masks, fills them and
+    /// passes them to the dispatch. Found by PengVIn (`FSR_MASKS`).
+    pub masks: &'static [Load],
 }
 
 /// The textures the card writes and the title's CPU reads by address
@@ -1822,6 +1828,26 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[],
         },
         reset_request: 0x75D_E420,
+        // `cmp byte ptr [rsi+98h], 1` where the masks are made, then
+        // `[rdi+98h]` where they are filled and where they are passed; the
+        // upscaler's constructor (+0x56D_9C20) clears the byte (+0x56D_9C75).
+        masks: &[
+            Load {
+                rva: 0x28F_094E,
+                old: &[0x80, 0xBE, 0x98, 0x00, 0x00, 0x00, 0x01],
+                new: &[0x80, 0xBE, 0x98, 0x00, 0x00, 0x00, 0x00],
+            },
+            Load {
+                rva: 0x28E_F77F,
+                old: &[0x80, 0xBF, 0x98, 0x00, 0x00, 0x00, 0x01],
+                new: &[0x80, 0xBF, 0x98, 0x00, 0x00, 0x00, 0x00],
+            },
+            Load {
+                rva: 0x28F_003C,
+                old: &[0x80, 0xBF, 0x98, 0x00, 0x00, 0x00, 0x01],
+                new: &[0x80, 0xBF, 0x98, 0x00, 0x00, 0x00, 0x00],
+            },
+        ],
     }),
     // sub rsp, 28h; mov dl, 1.
     bvh_alloc: Some(Function { rva: 0x56A_BF90, entry: &[0x48, 0x83, 0xEC, 0x28, 0xB2, 0x01], rip_relative: &[] }),
