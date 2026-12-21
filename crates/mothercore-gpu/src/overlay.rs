@@ -188,17 +188,18 @@ static SHOWN: AtomicBool = AtomicBool::new(false);
 static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
-fn put(place: Place, panel: Panel) {
-    put_content(place, Content::Panel(panel));
+fn put(place: Place, panel: Panel) -> u64 {
+    put_content(place, Content::Panel(panel))
 }
 
-fn put_content(place: Place, panel: Content) {
+fn put_content(place: Place, panel: Content) -> u64 {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
     *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     slot.shown.store(true, Ordering::Release);
     SHOWN.store(true, Ordering::Release);
+    number
 }
 
 fn take_away(place: Place) {
@@ -250,6 +251,56 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// Shows in the middle of the top, from the next present on, the picture
+/// `painter` paints, and says its number (which [`hide_top_if`] takes).
+pub(crate) fn put_painted_at_top(painter: Painter) -> u64 {
+    put_content(Place::Top, Content::Painted(painter))
+}
+
+/// Clears the top only where it still shows what was numbered `number`: a
+/// progress panel that took the place meanwhile stays.
+pub(crate) fn hide_top_if(number: u64) {
+    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = &SLOTS[Place::Top as usize];
+    if slot.shown.load(Ordering::Acquire)
+        && slot
+            .panel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(n, _)| *n == number)
+    {
+        slot.shown.store(false, Ordering::Release);
+        SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
+    }
+}
+
+/// An achievement the title unlocked: the toast queues and shows over the
+/// next seconds at the top, on its own, whatever the F9 panel is doing.
+/// The achievements service (`mothercore-hle`) calls this once per unlock.
+pub fn achievement_unlocked(id: u64, label: Option<&str>) {
+    painted::toasts::unlocked(id, label.map(str::to_owned));
+}
+
+/// How many achievement toasts wait (the tests').
+#[doc(hidden)]
+pub fn achievement_toasts_pending() -> usize {
+    painted::toasts::pending()
+}
+
+/// Drops the achievement toasts whose display time passed at `now`, telling
+/// how many remain (the painter's and the tests').
+#[doc(hidden)]
+pub fn achievement_toasts_drain_expired(now: std::time::Instant) -> usize {
+    painted::toasts::drain_expired(now)
+}
+
+/// Every achievement toast goes, expired or not (the tests').
+#[doc(hidden)]
+pub fn achievement_toasts_clear() {
+    painted::toasts::clear();
 }
 
 /// Whether a panel is to be drawn.

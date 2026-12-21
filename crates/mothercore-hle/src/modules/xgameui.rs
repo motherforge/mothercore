@@ -248,6 +248,24 @@ mod dialog {
     }
 }
 
+static ACHIEVEMENTS: u8 = 0;
+
+/// The title opens its achievements screen: there is no Xbox UI to show, so
+/// the call completes at once (the slot PengVIn also completes locally).
+extern "system" fn show_achievements_async(
+    _: This,
+    _user: *const c_void,
+    title_id: u32,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    tracing::info!(title_id, "achievements screen: completed locally (no Xbox UI)");
+    xasync::finished(block, (&raw const ACHIEVEMENTS).cast(), S_OK)
+}
+extern "system" fn show_achievements_result(_: This, block: *mut AsyncBlock) -> HRESULT {
+    let none = std::ptr::null_mut();
+    xasync::XAsyncGetResult(block, (&raw const ACHIEVEMENTS).cast(), 0, none, none.cast())
+}
+
 static VTABLE: Methods<20> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
@@ -258,8 +276,8 @@ static VTABLE: Methods<20> = Methods([
     missing::<6> as *const (),        // 0x30
     profile_card_async as *const (),  // 0x38
     profile_card_result as *const (), // 0x40
-    missing::<9> as *const (),        // 0x48 achievements
-    missing::<10> as *const (),       // 0x50
+    show_achievements_async as *const (),  // 0x48 achievements
+    show_achievements_result as *const (), // 0x50
     missing::<11> as *const (),       // 0x58 player picker
     missing::<12> as *const (),       // 0x60
     missing::<13> as *const (),       // 0x68

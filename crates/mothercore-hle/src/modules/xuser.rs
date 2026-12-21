@@ -214,6 +214,64 @@ extern "system" fn resolve_privilege_result(_: This, block: *mut AsyncBlock) -> 
 /// The documented "failed to get token": tokens come from the service.
 pub const FAILED_TO_GET_TOKEN: HRESULT = 0x8924_5111_u32 as i32;
 
+/// The achievements token's shape: sizes then pointers into the same
+/// buffer, the bytes following the struct.
+#[repr(C)]
+struct TokenAndSignatureData {
+    token_size: usize,
+    signature_size: usize,
+    token: *const u8,
+    signature: *const u8,
+}
+
+/// The achievements calls' token and signature: Xbox Live would issue them;
+/// the offline local answer stands in, so the title's achievements stack
+/// gets as far as its HTTP calls.
+const ACHIEVEMENTS_TOKEN: &[u8] = b"XBL3.0 x=0;offline\0";
+const ACHIEVEMENTS_SIG: &[u8] = b"\0";
+const TOKEN_DATA_SIZE: usize =
+    size_of::<TokenAndSignatureData>() + ACHIEVEMENTS_TOKEN.len() + ACHIEVEMENTS_SIG.len();
+
+/// The provider behind the achievements token: the bytes go with the
+/// result, the size `XAsyncComplete` said.
+extern "system" fn token_provider(op: u32, data: *const ProviderData) -> HRESULT {
+    const BEGIN: u32 = 0;
+    const GET_RESULT: u32 = 2;
+    const E_NOT_SUFFICIENT_BUFFER: HRESULT = 0x8007_007A_u32 as i32;
+    // SAFETY: the async runtime passes valid provider data.
+    let data = unsafe { &*data };
+    match op {
+        BEGIN => xasync::XAsyncComplete(data.block, S_OK, TOKEN_DATA_SIZE),
+        GET_RESULT => {
+            if data.buffer.is_null() || data.buffer_size < TOKEN_DATA_SIZE {
+                return E_NOT_SUFFICIENT_BUFFER;
+            }
+            let base = data.buffer.cast::<u8>();
+            // SAFETY: the caller's buffer is at least `TOKEN_DATA_SIZE`.
+            unsafe {
+                let tok = base.add(size_of::<TokenAndSignatureData>());
+                let sig = tok.add(ACHIEVEMENTS_TOKEN.len());
+                std::ptr::copy_nonoverlapping(ACHIEVEMENTS_TOKEN.as_ptr(), tok, ACHIEVEMENTS_TOKEN.len());
+                std::ptr::copy_nonoverlapping(ACHIEVEMENTS_SIG.as_ptr(), sig, ACHIEVEMENTS_SIG.len());
+                data.buffer.cast::<TokenAndSignatureData>().write(TokenAndSignatureData {
+                    token_size: ACHIEVEMENTS_TOKEN.len(),
+                    signature_size: ACHIEVEMENTS_SIG.len(),
+                    token: tok,
+                    signature: sig,
+                });
+            }
+        }
+        _ => {}
+    }
+    S_OK
+}
+
+/// Whether `url` is one of the achievements service's: the only calls the
+/// offline token answers.
+fn achievements_url(url: &str) -> bool {
+    url.to_ascii_lowercase().contains("achievements.xboxlive.com")
+}
+
 #[allow(clippy::too_many_arguments)]
 extern "system" fn token_async(
     _: This,
@@ -227,10 +285,18 @@ extern "system" fn token_async(
     _body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        url = text(url).unwrap_or_default(),
-        "token and signature: offline"
-    );
+    let asked = text(url).unwrap_or_default();
+    if achievements_url(&asked) {
+        tracing::info!(url = asked, "token and signature: the offline achievements answer");
+        return xasync::XAsyncBegin(
+            block,
+            std::ptr::null_mut(),
+            (&raw const TOKEN).cast(),
+            std::ptr::null(),
+            Some(token_provider),
+        );
+    }
+    tracing::debug!(url = asked, "token and signature: offline");
     xasync::finished(block, (&raw const TOKEN).cast(), FAILED_TO_GET_TOKEN)
 }
 extern "system" fn token_size(_: This, block: *mut AsyncBlock, out: *mut usize) -> HRESULT {

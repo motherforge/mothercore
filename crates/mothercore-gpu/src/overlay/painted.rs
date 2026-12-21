@@ -7,6 +7,7 @@ mod canvas;
 pub(crate) mod medium;
 mod paint;
 mod small;
+pub(crate) mod toasts;
 mod wide;
 
 use std::collections::VecDeque;
