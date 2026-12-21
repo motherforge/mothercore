@@ -760,12 +760,15 @@ fn parse_hold_drawn(value: Option<&str>) -> bool {
 /// rest makers run at idle thread priority once the hold lifts, so they do not
 /// contend with gameplay recording threads, and every drawn pipeline is still
 /// compiled synchronously with zero dropped draws.
-/// Under Wine / vkd3d-proton the driver compiler serializes calls anyway; keep the background
-/// set small and let foreground title work go first. These are defaults only: an explicit
-/// `MOTHERCORE_PIPELINE_BACKGROUND_THREADS` ([`background_workers_for`]) or
-/// `MOTHERCORE_PRELOAD_THREADS` ([`wine_capped`]) value always wins.
-const WINE_WORKERS: usize = 2;
-const WINE_BACKGROUND_WORKERS: usize = 1;
+/// Under Wine / vkd3d-proton the driver compiler serializes calls anyway, so the
+/// default there is what the steady workers leave beside the one for the title,
+/// 1 to 4: it follows the free memory as the makers do ([`headroom_workers`]).
+/// These are defaults only: an explicit `MOTHERCORE_PIPELINE_BACKGROUND_THREADS`
+/// ([`background_workers_for`]) or `MOTHERCORE_PRELOAD_THREADS` ([`worker_counts`])
+/// value always wins.
+fn wine_background_workers(steady: usize) -> usize {
+    BACKGROUND_WORKERS.min(steady.saturating_sub(1)).max(1)
+}
 
 /// An explicit `MOTHERCORE_PIPELINE_BACKGROUND_THREADS` count (0 to 32), if one is set.
 fn explicit_background_workers(value: Option<&str>) -> Option<usize> {
@@ -773,10 +776,10 @@ fn explicit_background_workers(value: Option<&str>) -> Option<usize> {
 }
 
 /// The background workers: an explicit count wins, also under Wine, whose
-/// default is [`WINE_BACKGROUND_WORKERS`].
-fn background_workers_for(value: Option<&str>, wine: bool) -> usize {
+/// default follows the `steady` workers ([`wine_background_workers`]).
+fn background_workers_for(value: Option<&str>, wine: bool, steady: usize) -> usize {
     if wine && explicit_background_workers(value).is_none() {
-        WINE_BACKGROUND_WORKERS
+        wine_background_workers(steady)
     } else {
         parse_background_workers(value)
     }
@@ -788,6 +791,7 @@ fn background_workers() -> usize {
         background_workers_for(
             std::env::var("MOTHERCORE_PIPELINE_BACKGROUND_THREADS").ok().as_deref(),
             crate::host::on_wine(),
+            worker_counts().0,
         )
     })
 }
@@ -814,9 +818,12 @@ enum Role {
 /// 0 makes only what the title asks for and the first lane, so a draw that
 /// waits finds a worker free; the next `background` make the rest too (at a
 /// lower priority, `workers`); the others end. A single worker makes
-/// anything.
-fn role(index: usize, workers: usize, background: usize, after_drawn: bool) -> Role {
-    if !after_drawn || workers < 2 {
+/// anything, and so does every worker of a preload run (`preload`,
+/// [`preload_run`]): its hold is let go only for the queue to drain to disk
+/// ([`release_hold_for_preload`]), with no play to leave room for, so the
+/// steady workers stay makers until it has.
+fn role(index: usize, workers: usize, background: usize, after_drawn: bool, preload: bool) -> Role {
+    if !after_drawn || workers < 2 || preload {
         return Role::Any;
     }
     match index {
@@ -2615,7 +2622,8 @@ fn next(index: usize, workers: usize, slot: usize) -> Option<(Arc<Pending>, bool
             queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
             continue;
         }
-        let role = role(index, workers, background_workers(), DRAWN_RELEASED.load(Ordering::Relaxed));
+        let role =
+            role(index, workers, background_workers(), DRAWN_RELEASED.load(Ordering::Relaxed), preload_run());
         if role == Role::Leave {
             return None;
         }
@@ -2639,122 +2647,145 @@ fn next(index: usize, workers: usize, slot: usize) -> Option<(Arc<Pending>, bool
 /// 24 / 2.06 = 11.7 compiles' worth at once. Offline, 32 threads made the
 /// 83,579 listed pipelines anew in 253 s.
 ///
-/// Fewer on a PC with less memory ([`default_workers_for`]), and more
-/// while the title is held at its menu ([`hold_workers_for`]): the second
-/// count, of which those past the first leave when the hold ends.
+/// Fewer where the free memory is short ([`headroom_workers`]), and more
+/// while the title is held at its menu: the second count, of which those
+/// past the first leave when the hold ends ([`leaves`]).
 /// On AMD the default is capped at 8: the driver's compiler (amdxc64)
-/// crashes under parallel load (mothercore #208). Under Wine the defaults are
-/// capped to [`WINE_WORKERS`] ([`wine_capped`]). An explicit
-/// `MOTHERCORE_PRELOAD_THREADS` (or `MOTHERCORE_PRELOAD_CPU` /
-/// `MOTHERCORE_PIPELINE_WORKERS`) value still wins over both caps:
-/// `low`, `medium`, `high`, `max` or a number.
+/// crashes under parallel load (mothercore #208). Under Wine the same
+/// headroom sizing applies. An explicit `MOTHERCORE_PRELOAD_THREADS` (or
+/// `MOTHERCORE_PRELOAD_CPU` / `MOTHERCORE_PIPELINE_WORKERS`) value still
+/// wins over all of it: `low`, `medium`, `high`, `max` or a number
+/// ([`asked_workers`]).
 fn worker_count() -> (usize, usize) {
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let ram_gib = total_ram_gib();
-    let default = default_workers_for(logical, ram_gib);
-    let env_val = std::env::var("MOTHERCORE_PIPELINE_WORKERS")
-        .or_else(|_| std::env::var("MOTHERCORE_PRELOAD_THREADS"))
-        .or_else(|_| std::env::var("MOTHERCORE_PRELOAD_CPU"))
-        .ok();
-    let asked = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+    let (workers, while_held, explicit) = worker_counts();
+    let (logical, available) = host_sizing();
+    tracing::info!(
+        workers,
+        while_held,
+        background_workers = background_workers(),
+        hold = hold_mode(),
+        wine = crate::host::on_wine(),
+        explicit_workers = explicit,
+        logical,
+        available_gib = ?available.map(|g| (g * 10.0).round() / 10.0),
+        "host pipeline workers: started"
+    );
+    (workers, while_held)
+}
+
+/// The workers' counts `(steady, hold)` and whether they were asked for,
+/// settled once: an explicit `MOTHERCORE_PIPELINE_WORKERS`,
+/// `MOTHERCORE_PRELOAD_THREADS` or `MOTHERCORE_PRELOAD_CPU` count for both
+/// ([`asked_workers`]), else what the processors and the free memory let
+/// ([`workers_for`]).
+fn worker_counts() -> (usize, usize, bool) {
+    static COUNTS: OnceLock<(usize, usize, bool)> = OnceLock::new();
+    *COUNTS.get_or_init(|| {
+        let (logical, available) = host_sizing();
+        let env_val = std::env::var("MOTHERCORE_PIPELINE_WORKERS")
+            .or_else(|_| std::env::var("MOTHERCORE_PRELOAD_THREADS"))
+            .or_else(|_| std::env::var("MOTHERCORE_PRELOAD_CPU"))
+            .ok();
+        let asked = asked_workers(logical, env_val.as_deref());
+        let amd = !crate::host::on_wine() && amd_host();
+        let (steady, hold) = workers_for(logical, available, asked, amd);
+        if asked.is_none() && amd {
+            tracing::info!(
+                workers = steady,
+                while_held = hold,
+                logical,
+                "host pipeline workers: AMD default capped at 8 (amdxc64 compiler crashes, mothercore #208; MOTHERCORE_PRELOAD_THREADS wins)"
+            );
+        }
+        (steady, hold, asked.is_some())
+    })
+}
+
+/// An explicit worker count from `value` (`MOTHERCORE_PIPELINE_WORKERS` or
+/// its aliases): `low`, `medium`, `high`, `max` or a number, 1 to 32; `None`
+/// when unset or none of these.
+fn asked_workers(logical: usize, value: Option<&str>) -> Option<usize> {
+    match value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("low") => Some((logical / 4).max(1)),
         Some("medium" | "med") => Some((logical / 2).max(2)),
         Some("high") => Some((logical * 3 / 4).clamp(2, 24)),
         Some("max" | "full") => Some(logical.clamp(2, 32)),
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
-    };
-    let (mut workers, mut while_held) = match asked {
+    }
+}
+
+/// The counts `(steady, hold)`: an explicit count (`asked`) for both, else
+/// the free memory's ([`headroom_workers`]), at most 8 each on AMD (`amd`).
+fn workers_for(logical: usize, available_gib: Option<f64>, asked: Option<usize>, amd: bool) -> (usize, usize) {
+    match asked {
         Some(n) => (n, n),
-        None => (default, hold_workers_for(logical, ram_gib)),
+        None if amd => {
+            let (steady, hold) = headroom_workers(logical, available_gib);
+            (steady.min(8), hold.min(8))
+        }
+        None => headroom_workers(logical, available_gib),
+    }
+}
+
+/// The logical processors and the free memory the workers are sized by
+/// ([`available_gib`]), read once.
+fn host_sizing() -> (usize, Option<f64>) {
+    static SIZING: OnceLock<(usize, Option<f64>)> = OnceLock::new();
+    *SIZING.get_or_init(|| (std::thread::available_parallelism().map_or(4, |n| n.get()), available_gib()))
+}
+
+/// The memory pipeline workers may take, in GiB: the smaller of the free
+/// physical memory and the system's commit headroom ([`SystemCommit`]),
+/// either alone when the other cannot be read, `None` when neither can.
+fn available_gib() -> Option<f64> {
+    let physical = crate::host::available_physical_ram();
+    let commit = SystemCommit::sample().map(|c| c.headroom());
+    let bytes = match (physical, commit) {
+        (Some(p), Some(c)) => Some(p.min(c)),
+        (p, c) => p.or(c),
     };
-    let wine = crate::host::on_wine();
-    if asked.is_none() && !wine && amd_host() {
-        workers = workers.min(8);
-        while_held = while_held.min(8);
-        tracing::info!(
-            workers,
-            while_held,
-            logical,
-            "host pipeline workers: AMD default capped at 8 (amdxc64 compiler crashes, mothercore #208; MOTHERCORE_PRELOAD_THREADS wins)"
-        );
-    }
-    let (workers, while_held) = wine_capped(workers, while_held, asked.is_some(), wine);
-    tracing::info!(
-        workers,
-        while_held,
-        background_workers = background_workers(),
-        hold = hold_mode(),
-        wine,
-        explicit_workers = asked.is_some(),
-        logical,
-        ram_gib = ?ram_gib,
-        "host pipeline workers: started"
-    );
-    (workers, while_held)
+    bytes.map(|b| b as f64 / GIB)
 }
 
-/// Under Wine the default worker counts are capped to [`WINE_WORKERS`]; an
-/// explicit count (`asked`) is never capped.
-fn wine_capped(workers: usize, while_held: usize, asked: bool, wine: bool) -> (usize, usize) {
-    if wine && !asked {
-        (workers.min(WINE_WORKERS), while_held.min(WINE_WORKERS))
-    } else {
-        (workers, while_held)
+const GIB: f64 = 1_073_741_824.0;
+/// Free memory each compiling worker is given ([`ram_workers`]): the
+/// driver's compiler holds about 400 to 600 MB through a compile.
+const GIB_PER_WORKER: f64 = 0.75;
+/// Free memory kept for the title and the PC before any worker counts.
+const RESERVED_GIB: f64 = 4.0;
+/// The workers the memory lets when it cannot be read.
+const UNREAD_MEMORY_WORKERS: usize = 8;
+
+/// The workers the free memory lets compile at once: one for each
+/// [`GIB_PER_WORKER`] of `available_gib` past [`RESERVED_GIB`], 1 to 24.
+fn ram_workers(available_gib: Option<f64>) -> usize {
+    match available_gib {
+        Some(gib) => (((gib - RESERVED_GIB).max(0.0) / GIB_PER_WORKER).floor() as usize).clamp(1, 24),
+        None => UNREAD_MEMORY_WORKERS,
     }
 }
 
-/// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
-fn total_ram_gib() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut mem = MEMORYSTATUSEX {
-        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-        ..unsafe { std::mem::zeroed() }
-    };
-    // SAFETY: `dwLength` is initialized to the struct's exact size.
-    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0 {
-        Some(mem.ullTotalPhys >> 30)
-    } else {
-        None
-    }
-}
-
-/// Default pipeline compiler worker count: scaled to CPU threads AND capped by
-/// physical RAM so concurrent D3D12 driver compiles (~400–600 MB working set each)
-/// do not exhaust system memory or thrash the pagefile on 16–32 GiB PCs.
+/// The default counts `(steady, hold)`: three quarters of the logical
+/// processors steady and one for each while the title is held at its menu
+/// ([`holding_input`]), 2 to 24 each, both within what the free memory lets
+/// ([`ram_workers`]); the hold never has fewer than the steady set. The
+/// title draws its menu and nothing else in the hold, and the workers stay
+/// below its threads' priority.
 ///
 /// Measured on 12 threads with 32 GiB, the whole set made anew (83,961
 /// pipelines, the driver's own cache empty): 8 workers 2,104 s and 9.9 GB
 /// private at most, 9 workers 1,854 s and 9.5 GB, 12 workers 1,723 s and
 /// 11.5 GB with 13 GB of the PC's memory still free.
-fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    let cpu_target = (logical * 3 / 4).clamp(2, 24);
-    cpu_target.min(memory_cap(ram_gib)).max(2)
-}
-
-/// The most workers a PC's memory lets compile at once.
-fn memory_cap(ram_gib: Option<u64>) -> usize {
-    // (A PC sold with n GiB reports a little under it: 31 for 32.)
-    match ram_gib {
-        Some(gb) if gb <= 16 => 4,
-        Some(gb) if gb <= 24 => 6,
-        Some(gb) if gb <= 32 => 12,
-        Some(gb) if gb <= 64 => 16,
-        Some(_) => 24,
-        None => 8,
-    }
-}
-
-/// How many workers make pipelines while the title is held at its menu
-/// ([`holding_input`]): one for each logical processor, up to 24 and to what
-/// the memory lets ([`memory_cap`]). The title draws its menu and nothing
-/// else then, and the workers stay below its threads' priority.
-fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+fn headroom_workers(logical: usize, available_gib: Option<f64>) -> (usize, usize) {
+    let ram = ram_workers(available_gib);
+    let steady = (logical * 3 / 4).clamp(2, 24).min(ram).clamp(1, 24);
+    let hold = logical.clamp(2, 24).min(ram).clamp(steady, 24);
+    (steady, hold)
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
-/// ([`hold_workers_for`]), once the hold is over.
+/// ([`headroom_workers`]), once the hold is over.
 fn leaves(index: usize, steady: usize, holding: bool) -> bool {
     index >= steady && !holding
 }
@@ -3949,6 +3980,12 @@ fn preload_asked(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
+/// Whether this run is a preload run ([`preload_asked`]), read once.
+fn preload_run() -> bool {
+    static PRELOAD: OnceLock<bool> = OnceLock::new();
+    *PRELOAD.get_or_init(|| preload_asked(std::env::var("MOTHERCORE_PRELOAD").ok().as_deref()))
+}
+
 /// `MOTHERCORE_PRELOAD_FLUSH_S`'s value in seconds, [`PRELOAD_FLUSH_S`] when unset or not a number.
 fn flush_limit_s(value: Option<&str>) -> u64 {
     value.and_then(|s| s.trim().parse().ok()).unwrap_or(PRELOAD_FLUSH_S)
@@ -4164,22 +4201,38 @@ mod tests {
     }
 
     #[test]
-    fn default_workers_are_capped_by_memory_and_never_exceed_the_processors_share() {
-        // 12 threads: 9 by the processors, 8 with 32 GiB (reported as 31).
-        assert_eq!(default_workers_for(12, Some(31)), 9);
-        assert_eq!(default_workers_for(12, Some(32)), 9);
-        assert_eq!(default_workers_for(24, Some(31)), 12);
-        assert_eq!(default_workers_for(12, Some(15)), 4);
-        assert_eq!(default_workers_for(12, Some(23)), 6);
-        assert_eq!(default_workers_for(12, Some(63)), 9);
-        assert_eq!(default_workers_for(12, None), 8);
-        // A large PC keeps what it had without the cap.
-        assert_eq!(default_workers_for(32, Some(63)), 16);
-        assert_eq!(default_workers_for(32, Some(127)), 24);
-        assert_eq!(default_workers_for(64, Some(255)), 24);
-        // Never fewer than 2, and memory never raises the count.
-        assert_eq!(default_workers_for(1, Some(7)), 2);
-        assert_eq!(default_workers_for(4, Some(127)), 3);
+    fn workers_follow_the_processors_within_the_free_memory() {
+        // 12 threads with 28 GiB free: 9 steady by the processors, 12 in the hold.
+        assert_eq!(headroom_workers(12, Some(28.0)), (9, 12));
+        // 7 GiB free: (7 - 4) / 0.75 = 4 workers, steady and hold alike.
+        assert_eq!(headroom_workers(16, Some(7.0)), (4, 4));
+        assert_eq!(headroom_workers(16, Some(10.0)), (8, 8));
+        // Less free than the 4 GiB kept back: one worker.
+        assert_eq!(ram_workers(Some(3.5)), 1);
+        assert_eq!(ram_workers(Some(0.0)), 1);
+        assert_eq!(ram_workers(Some(4.74)), 1);
+        assert_eq!(ram_workers(Some(5.5)), 2);
+        assert_eq!(headroom_workers(16, Some(3.5)), (1, 1));
+        assert_eq!(headroom_workers(2, Some(0.5)), (1, 1));
+        // Many processors and much memory: 24 at most.
+        assert_eq!(ram_workers(Some(512.0)), 24);
+        assert_eq!(headroom_workers(128, Some(512.0)), (24, 24));
+        assert_eq!(headroom_workers(64, Some(40.0)), (24, 24));
+        assert_eq!(headroom_workers(32, Some(64.0)), (24, 24));
+        // Memory not read: 8, as before; few processors: 2.
+        assert_eq!(headroom_workers(12, None), (8, 8));
+        assert_eq!(headroom_workers(1, Some(64.0)), (2, 2));
+        assert_eq!(headroom_workers(4, Some(64.0)), (3, 4));
+        // The hold never has fewer than the steady set; both stay in 1..=24
+        // and within what the memory lets.
+        for logical in [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 64, 128] {
+            for gib in [None, Some(0.0), Some(3.9), Some(4.0), Some(4.75), Some(5.5), Some(8.0), Some(12.5), Some(31.0), Some(256.0)] {
+                let (steady, hold) = headroom_workers(logical, gib);
+                assert!((1..=24).contains(&steady), "{logical} {gib:?}");
+                assert!((steady..=24).contains(&hold), "{logical} {gib:?}");
+                assert!(steady <= ram_workers(gib) && hold <= ram_workers(gib).max(steady), "{logical} {gib:?}");
+            }
+        }
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
@@ -4321,16 +4374,10 @@ mod tests {
 
     #[test]
     fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
-        assert_eq!(hold_workers_for(12, Some(31)), 12);
-        assert_eq!(hold_workers_for(12, Some(15)), 4);
-        assert_eq!(hold_workers_for(12, Some(23)), 6);
-        assert_eq!(hold_workers_for(16, Some(31)), 12);
-        assert_eq!(hold_workers_for(32, Some(63)), 16);
-        assert_eq!(hold_workers_for(64, Some(255)), 24);
-        assert_eq!(hold_workers_for(1, None), 2);
-        for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
-            assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");
-        }
+        assert_eq!(headroom_workers(12, Some(28.0)).1, 12);
+        assert_eq!(headroom_workers(16, Some(13.0)), (12, 12));
+        assert_eq!(headroom_workers(64, Some(255.0)).1, 24);
+        assert_eq!(headroom_workers(1, None).1, 2);
         // Workers 0..9 stay; 9..12 leave once the hold is over, not before.
         assert!(!leaves(8, 9, false));
         assert!(!leaves(9, 9, true));
@@ -4526,38 +4573,59 @@ mod tests {
     }
 
     #[test]
-    fn explicit_worker_counts_win_under_wine() {
-        // Background workers: the Wine default is 1, an explicit count is kept.
-        assert_eq!(background_workers_for(None, false), BACKGROUND_WORKERS);
-        assert_eq!(background_workers_for(None, true), WINE_BACKGROUND_WORKERS);
-        assert_eq!(background_workers_for(Some("x"), true), WINE_BACKGROUND_WORKERS);
-        assert_eq!(background_workers_for(Some(" 4 "), true), 4);
-        assert_eq!(background_workers_for(Some("0"), true), 0);
-        assert_eq!(background_workers_for(Some("99"), true), 32);
-        assert_eq!(background_workers_for(Some("6"), false), 6);
-        // Makers: the Wine cap applies to defaults only.
-        assert_eq!(wine_capped(12, 16, false, true), (WINE_WORKERS, WINE_WORKERS));
-        assert_eq!(wine_capped(12, 16, true, true), (12, 16));
-        assert_eq!(wine_capped(12, 16, false, false), (12, 16));
-        assert_eq!(wine_capped(1, 1, false, true), (1, 1));
+    fn explicit_worker_counts_win_over_the_headroom_and_under_wine() {
+        // Makers: an explicit count wins over the free memory and the AMD cap.
+        assert_eq!(asked_workers(16, Some(" 6 ")), Some(6));
+        assert_eq!(asked_workers(16, Some("high")), Some(12));
+        assert_eq!(asked_workers(16, Some("MAX")), Some(16));
+        assert_eq!(asked_workers(16, Some("low")), Some(4));
+        assert_eq!(asked_workers(16, Some("99")), Some(32));
+        assert_eq!(asked_workers(16, Some("x")), None);
+        assert_eq!(asked_workers(16, None), None);
+        assert_eq!(workers_for(16, Some(2.0), Some(6), false), (6, 6));
+        assert_eq!(workers_for(32, Some(64.0), Some(12), true), (12, 12));
+        // Defaults: the headroom's, at most 8 each on AMD.
+        assert_eq!(workers_for(16, Some(2.0), None, false), (1, 1));
+        assert_eq!(workers_for(32, Some(64.0), None, false), (24, 24));
+        assert_eq!(workers_for(32, Some(64.0), None, true), (8, 8));
+        // Background workers: an explicit count is kept, also under Wine,
+        // where the default is what the steady workers leave beside the
+        // title's one, 1 to 4.
+        assert_eq!(background_workers_for(None, false, 9), BACKGROUND_WORKERS);
+        assert_eq!(background_workers_for(None, true, 9), 4);
+        assert_eq!(background_workers_for(None, true, 3), 2);
+        assert_eq!(background_workers_for(None, true, 1), 1);
+        assert_eq!(background_workers_for(Some("x"), true, 9), 4);
+        assert_eq!(background_workers_for(Some(" 4 "), true, 1), 4);
+        assert_eq!(background_workers_for(Some("0"), true, 9), 0);
+        assert_eq!(background_workers_for(Some("99"), true, 9), 32);
+        assert_eq!(background_workers_for(Some("6"), false, 9), 6);
     }
 
     #[test]
     fn workers_take_their_roles_only_after_a_drawn_hold() {
         // During any hold, and with an `all` hold, every worker makes anything.
         for i in 0..12 {
-            assert_eq!(role(i, 12, 2, false), Role::Any);
+            assert_eq!(role(i, 12, 2, false, false), Role::Any);
         }
         // After a `drawn` hold: one for what the title waits for, two for
         // the rest as well, the others end.
-        assert_eq!(role(0, 12, 2, true), Role::Foreground);
-        assert_eq!(role(1, 12, 2, true), Role::Any);
-        assert_eq!(role(2, 12, 2, true), Role::Any);
-        assert_eq!(role(3, 12, 2, true), Role::Leave);
-        assert_eq!(role(11, 12, 2, true), Role::Leave);
+        assert_eq!(role(0, 12, 2, true, false), Role::Foreground);
+        assert_eq!(role(1, 12, 2, true, false), Role::Any);
+        assert_eq!(role(2, 12, 2, true, false), Role::Any);
+        assert_eq!(role(3, 12, 2, true, false), Role::Leave);
+        assert_eq!(role(11, 12, 2, true, false), Role::Leave);
         // A single worker makes anything; more asked than there are, all stay.
-        assert_eq!(role(0, 1, 2, true), Role::Any);
-        assert_eq!(role(1, 2, 5, true), Role::Any);
+        assert_eq!(role(0, 1, 2, true, false), Role::Any);
+        assert_eq!(role(1, 2, 5, true, false), Role::Any);
+        // A preload run (`MOTHERCORE_PRELOAD=1`) keeps every steady worker a
+        // maker past the release, not 1 + background (5 on Windows, 2 under
+        // Wine), until the queue has drained to disk.
+        for (workers, background) in [(12, 4), (12, 1), (24, 4)] {
+            for i in 0..workers {
+                assert_eq!(role(i, workers, background, true, true), Role::Any, "{i} of {workers}");
+            }
+        }
     }
 
     #[test]

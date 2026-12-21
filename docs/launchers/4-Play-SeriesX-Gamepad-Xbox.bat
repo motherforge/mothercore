@@ -43,7 +43,7 @@ set "MOTHERCORE_CONTROLS=pad"
 set "MOTHERCORE_PROMPTS=xbox"
 set "MOTHERCORE_KEYBOARD_DRIVING=0"
 set "MOTHERCORE_DISPLAY_MODE=borderless"
-set "MOTHERCORE_PRELOAD_THREADS=high"
+rem MOTHERCORE_PRELOAD_THREADS is left unset: Mothercore sizes its shader workers by processors and free memory. Set it before running this script to choose a count.
 
 echo Starting Mothercore (Series X, Xbox Gamepad)...
 echo Game:     %MOTHERCORE_GAME_DIR%

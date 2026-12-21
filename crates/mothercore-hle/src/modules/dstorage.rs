@@ -577,11 +577,12 @@ fn total_ram_gib() -> Option<u64> {
     None
 }
 
-/// Physical-RAM worker tiers matching `mothercore_gpu::pipeline::make::memory_cap`.
+/// Physical-RAM worker tiers (the pipeline workers' tiers before they were
+/// sized by free memory, `mothercore_gpu::pipeline::make::headroom_workers`).
 ///
 /// Unset `MOTHERCORE_DSTORAGE_WORKERS` shares system RAM with concurrent host
-/// D3D12 pipeline compilation (~400–600 MiB working set per compile worker,
-/// capped by the same tiers) and DirectStorage staging (`STAGING` = 32 MiB
+/// D3D12 pipeline compilation (400 to 600 MiB working set per compile worker,
+/// sized by the free memory) and DirectStorage staging (`STAGING` = 32 MiB
 /// default, plus per-worker decode allocations and thread stacks). Bounding
 /// default decompression workers to `memory_cap(ram_gib)` (4 at <=16 GiB,
 /// 6 at <=24 GiB, 12 at <=32 GiB, 16 at <=64 GiB, 24 above, 8 if unknown;

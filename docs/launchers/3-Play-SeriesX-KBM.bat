@@ -46,7 +46,7 @@ set "MOTHERCORE_MOUSE_CAMERA=direct"
 set "MOTHERCORE_KEYBOARD_DRIVING=1"
 set "MOTHERCORE_VEHICLE_AUTO_CENTER=0"
 set "MOTHERCORE_DISPLAY_MODE=borderless"
-set "MOTHERCORE_PRELOAD_THREADS=high"
+rem MOTHERCORE_PRELOAD_THREADS is left unset: Mothercore sizes its shader workers by processors and free memory. Set it before running this script to choose a count.
 
 echo Starting Mothercore (Series X, Keyboard + Mouse)...
 echo Game:     %MOTHERCORE_GAME_DIR%

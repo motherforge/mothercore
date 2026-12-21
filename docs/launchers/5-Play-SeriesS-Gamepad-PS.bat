@@ -44,7 +44,7 @@ set "MOTHERCORE_PROMPTS=playstation"
 set "MOTHERCORE_DS_TRIGGERS=1"
 set "MOTHERCORE_KEYBOARD_DRIVING=0"
 set "MOTHERCORE_DISPLAY_MODE=borderless"
-set "MOTHERCORE_PRELOAD_THREADS=high"
+rem MOTHERCORE_PRELOAD_THREADS is left unset: Mothercore sizes its shader workers by processors and free memory. Set it before running this script to choose a count.
 
 echo Starting Mothercore (Series S, PlayStation DualSense/DS4)...
 echo Game:     %MOTHERCORE_GAME_DIR%
