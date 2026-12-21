@@ -1275,7 +1275,7 @@ fn is_strictly_behind_on_pan(
 }
 
 /// Detects discontinuous camera cuts (teleports, huge rotation jumps, or abrupt FOV changes).
-fn is_camera_cut(
+pub(crate) fn is_camera_cut(
     prev_pos: [f64; 3],
     cur_pos: [f64; 3],
     prev_fwd: [f64; 3],

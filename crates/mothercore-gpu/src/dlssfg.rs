@@ -843,6 +843,7 @@ struct Inputs {
     vectors_size: [u32; 2],
     vectors_scale: [f32; 2],
     jitter: [f32; 2],
+    /// The title's reset, where a cut is not ruled out ([`kept_reset`]).
     reset: bool,
     planes: [f32; 2],
     fov: f32,
@@ -985,19 +986,26 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
+    let camera = CAMERA_SOURCE.get().and_then(|read| read());
+    let pose = camera
+        .as_ref()
+        .and_then(|c| View::from_camera(c, d.planes, d.fov, d.depth_inverted))
+        .map(|v| v.pose());
+    let frame = crate::frame::current();
+    let before = held(&LAST_DISPATCH).replace((frame, pose));
     let inputs = Inputs {
         copies,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
         vectors_scale: d.vectors_scale,
         jitter: d.jitter,
-        reset: d.reset,
+        reset: kept_reset(d.reset, before, frame, pose),
         planes: d.planes,
         fov: d.fov,
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
-        camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        camera,
     };
     let key = title_list as usize;
     let mut pending = held(&PENDING);
@@ -1009,6 +1017,56 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     }
     pending.push((key, inputs));
     PENDING_ANY.store(true, Relaxed);
+}
+
+/// Where a camera stands, its back axis and its vertical field of view
+/// (radians): what `latewarp`'s cut test compares (two back axes are as far
+/// apart as the forward ones).
+type Pose = ([f64; 3], [f64; 3], f64);
+
+impl View {
+    fn pose(&self) -> Pose {
+        let row = |i: usize| [self.to_world[i][0], self.to_world[i][1], self.to_world[i][2]];
+        (row(3), row(2), f64::from(self.fov))
+    }
+}
+
+/// The title's frame ([`crate::frame::current`]) and camera at its last
+/// upscaler dispatch whose inputs were copied ([`kept_reset`]).
+static LAST_DISPATCH: Mutex<Option<(u64, Option<Pose>)>> = Mutex::new(None);
+
+/// Whether frame generation takes the reset the title asked with its
+/// upscaler dispatch. The title asks one with most of its upscales, cut or
+/// not (PengVIn saw 5708 in 7568), so it stands only where a cut is not
+/// ruled out: no dispatch the frame before, a camera not known, or a cut
+/// since that dispatch by `latewarp`'s test. The upscaler itself still
+/// takes every reset the title asks.
+fn kept_reset(asked: bool, before: Option<(u64, Option<Pose>)>, frame: u64, now: Option<Pose>) -> bool {
+    let (Some((then, Some(a))), Some(b)) = (before, now) else {
+        return asked;
+    };
+    asked && (frame > then + 1 || crate::latewarp::is_camera_cut(a.0, b.0, a.1, b.1, a.2, b.2))
+}
+
+#[cfg(test)]
+#[test]
+fn the_titles_reset_stands_only_where_a_cut_is_not_ruled_out() {
+    let at = |x: f64| -> Pose { ([x, 0.0, 0.0], [0.0, 0.0, 1.0], 1.0) };
+    // The frame after, the camera a step on: dropped.
+    assert!(!kept_reset(true, Some((10, Some(at(0.0)))), 11, Some(at(0.5))));
+    // None where the title asked none, even across a cut.
+    assert!(!kept_reset(false, Some((10, Some(at(0.0)))), 11, Some(at(50.0))));
+    // A cut, a frame without a dispatch, a camera not known, no dispatch before.
+    assert!(kept_reset(true, Some((10, Some(at(0.0)))), 11, Some(at(50.0))));
+    assert!(kept_reset(true, Some((10, Some(at(0.0)))), 12, Some(at(0.5))));
+    assert!(kept_reset(true, Some((10, None)), 11, Some(at(0.5))));
+    assert!(kept_reset(true, Some((10, Some(at(0.0)))), 11, None));
+    assert!(kept_reset(true, None, 11, Some(at(0.5))));
+    // A turn past 45 degrees, or the field of view a quarter wider.
+    let turned: Pose = ([0.0; 3], [0.0, 0.0, -1.0], 1.0);
+    assert!(kept_reset(true, Some((10, Some(at(0.0)))), 11, Some(turned)));
+    let zoomed: Pose = ([0.0; 3], [0.0, 0.0, 1.0], 1.3);
+    assert!(kept_reset(true, Some((10, Some(at(0.0)))), 11, Some(zoomed)));
 }
 
 fn take_pending<T>(pending: &mut Vec<(usize, T)>, list: usize) -> Option<T> {

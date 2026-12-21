@@ -208,6 +208,30 @@ impl Drop for Runtime {
 /// The FSR side of a context the title made: the runtime's, if it made one.
 pub(crate) struct Context {
     runtime: Option<Arc<Runtime>>,
+    /// A reset the title asked that no dispatch has recorded yet ([`Context::reset_for`]).
+    pending_reset: AtomicBool,
+}
+
+impl Context {
+    fn new(runtime: Option<Arc<Runtime>>) -> Context {
+        Context { runtime, pending_reset: AtomicBool::new(false) }
+    }
+
+    /// The reset a dispatch records: the title's, or one it asked before
+    /// that no dispatch has recorded yet. A dispatch that records nothing or
+    /// fails keeps it for the next, which would otherwise blend the history
+    /// from before the cut.
+    fn reset_for(&self, asked: bool) -> bool {
+        if asked {
+            self.pending_reset.store(true, Relaxed);
+        }
+        self.pending_reset.load(Relaxed)
+    }
+
+    /// A dispatch was recorded: the reset it carried is done.
+    fn recorded(&self) {
+        self.pending_reset.store(false, Relaxed);
+    }
 }
 
 /// Since the start: contexts made and destroyed, and refused.
@@ -275,7 +299,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
             "{name}: the title's upscaler context was not made: {why}; its dispatches record nothing and the output \
              keeps what it had"
         );
-        (Context { runtime: None }, if result == ffx::OK { ffx::ERROR } else { result })
+        (Context::new(None), if result == ffx::OK { ffx::ERROR } else { result })
     };
     let Some(api) = ffx::api(library) else { return refused("no FidelityFX runtime", ffx::ERROR) };
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
@@ -350,7 +374,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         "{name}: the title's upscaler context made"
     );
     *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { library, context: Mutex::new(context) })) }, ffx::OK)
+    (Context::new(Some(Arc::new(Runtime { library, context: Mutex::new(context) }))), ffx::OK)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -426,6 +450,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
     crate::overlay::perf::note_upscale(title.render, title.upscale);
+    let reset = ctx.reset_for(title.reset != 0);
     let Some(runtime) = ctx.runtime.clone() else {
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
@@ -460,6 +485,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         if missing.is_empty() {
             let mut d = title;
             d.header.next = std::ptr::null_mut();
+            d.reset = u8::from(reset);
             d.command_list = list.list.as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
                 let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
@@ -506,6 +532,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         }
         EVALUATED.fetch_add(1, Relaxed);
         code = ffx::OK;
+        ctx.recorded();
         // The frame's depth, motion vectors and camera, for the frame
         // generated at its present.
         crate::dlssfg::dispatched(
@@ -518,7 +545,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 upscale: title.upscale,
                 vectors_scale: title.vectors_scale,
                 jitter: title.jitter,
-                reset: title.reset != 0,
+                reset,
                 planes: title.planes,
                 fov: title.fov,
                 depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
@@ -553,7 +580,7 @@ pub(crate) fn report(frames: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_pre_exposure, parse_without_auto_exposure};
+    use super::{Context, parse_pre_exposure, parse_without_auto_exposure};
 
     #[test]
     fn auto_exposure_override_only_disables_explicitly() {
@@ -577,5 +604,20 @@ mod tests {
         assert_eq!(parse_pre_exposure(Some("NaN")), None);
         assert_eq!(parse_pre_exposure(Some("inf")), None);
         assert_eq!(parse_pre_exposure(Some("invalid")), None);
+    }
+
+    #[test]
+    fn a_reset_waits_for_a_dispatch_that_records_it() {
+        let ctx = Context::new(None);
+        assert!(!ctx.reset_for(false));
+        // Asked, then a dispatch that records nothing or fails.
+        assert!(ctx.reset_for(true));
+        assert!(ctx.reset_for(false));
+        ctx.recorded();
+        assert!(!ctx.reset_for(false));
+        // Asked again after a recorded one: one reset, not a backlog.
+        assert!(ctx.reset_for(true));
+        ctx.recorded();
+        assert!(!ctx.reset_for(false));
     }
 }
