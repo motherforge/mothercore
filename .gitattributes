@@ -9,3 +9,6 @@ linux/*.env text eol=lf
 
 # Compiled shaders the layer ships (rt_omm_bake/bake.dxil).
 *.dxil binary
+
+# Git hook scripts run under sh: LF whatever the checkout.
+.githooks/* text eol=lf
