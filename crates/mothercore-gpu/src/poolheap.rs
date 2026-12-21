@@ -249,10 +249,11 @@ fn prioritise(device: &ID3D12Device, heap: &ID3D12Heap, current: bool) {
     }
 }
 
-/// Lets go the spare heaps a layout change did not take: once the card has
-/// settled for the new placement (`settled`, [`place`] waits for it once
-/// before laying out), nothing in flight still reads them. Before then none
-/// are let go: they stay held at Low priority for a later layout to take.
+/// Lets go the spare heaps a layout change did not take, where the card has
+/// settled for the new placement (`settled`). The caller waits on the fence
+/// before dropping what this returns, so no list in flight still reads a
+/// heap being dropped. Before then none are let go: they stay held at Low
+/// priority for a later layout to take.
 fn release_unused_spares<T>(spares: &mut Vec<T>, settled: bool) -> Vec<T> {
     if settled { std::mem::take(spares) } else { Vec::new() }
 }
@@ -387,54 +388,68 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
             COUNT[SETTLED].fetch_add(1, Relaxed);
         }
     }
-    let mut g = state();
-    let s = g.as_mut()?;
-    if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
-        // The layouts of placements before this one go, and of reservations
-        // the title freed: their heaps are demoted to Low at once (the title
-        // has let those pools go; the system evicts them before the current
-        // layout's) and, with [`reuse`], stay as spares for the layout laid
-        // out below to take; what is still placed in them holds them.
-        let live = crate::regions::pool_ranges();
-        let (keep, gone): (Vec<Layout>, Vec<Layout>) =
-            std::mem::take(&mut s.layouts).into_iter().partition(|l| l.placement == placement && live.contains(&l.range));
-        s.layouts = keep;
-        let gone: Vec<ID3D12Heap> = gone.into_iter().flat_map(|l| l.heaps).collect();
-        if crate::residency::alias_pool() {
-            if let Some(host) = crate::host::host() {
-                for heap in &gone {
-                    prioritise(&host.device, heap, false);
+    // The spare heaps let go below go only once the card is done with them:
+    // they are taken out first, the pool's lock is let go, and the fence is
+    // waited for before every release (not just the once per placement
+    // change above), so no list in flight still reads a heap being dropped.
+    let mut released: Vec<ID3D12Heap> = Vec::new();
+    let mut refused = false;
+    {
+        let mut g = state();
+        let s = g.as_mut()?;
+        if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
+            // The layouts of placements before this one go, and of reservations
+            // the title freed: their heaps are demoted to Low at once (the title
+            // has let those pools go; the system evicts them before the current
+            // layout's) and, with [`reuse`], stay as spares for the layout laid
+            // out below to take; what is still placed in them holds them.
+            let live = crate::regions::pool_ranges();
+            let (keep, gone): (Vec<Layout>, Vec<Layout>) =
+                std::mem::take(&mut s.layouts)
+                    .into_iter()
+                    .partition(|l| l.placement == placement && live.contains(&l.range));
+            s.layouts = keep;
+            let gone: Vec<ID3D12Heap> = gone.into_iter().flat_map(|l| l.heaps).collect();
+            if crate::residency::alias_pool() {
+                if let Some(host) = crate::host::host() {
+                    for heap in &gone {
+                        prioritise(&host.device, heap, false);
+                    }
                 }
             }
-        }
-        if reuse() {
-            s.spares.extend(gone);
-            let extra = s.spares.len().saturating_sub(SPARES);
-            s.spares.drain(..extra);
-        } else {
-            drop(gone);
-        }
-        s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
-        if !s.refused.contains(&(range.0, range.1, placement)) {
-            match lay_out(&s.members, range, placement, &mut s.spares) {
-                Ok(layout) => s.layouts.push(layout),
-                Err(Why::Busy) => {
-                    COUNT[BUSY].fetch_add(1, Relaxed);
-                }
-                Err(Why::NoHeap) => {
-                    COUNT[NO_HEAP].fetch_add(1, Relaxed);
-                    s.refused.push((range.0, range.1, placement));
+            if reuse() {
+                s.spares.extend(gone);
+                let extra = s.spares.len().saturating_sub(SPARES);
+                released.extend(s.spares.drain(..extra));
+            } else {
+                drop(gone);
+            }
+            s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+            if !s.refused.contains(&(range.0, range.1, placement)) {
+                match lay_out(&s.members, range, placement, &mut s.spares) {
+                    Ok(layout) => s.layouts.push(layout),
+                    Err(Why::Busy) => {
+                        COUNT[BUSY].fetch_add(1, Relaxed);
+                    }
+                    Err(Why::NoHeap) => {
+                        COUNT[NO_HEAP].fetch_add(1, Relaxed);
+                        s.refused.push((range.0, range.1, placement));
+                    }
                 }
             }
-        }
-        // The spares this layout did not take go once the card has settled
-        // for this placement; none are kept for a later layout, which brings
-        // its own superseded heaps.
-        drop(release_unused_spares(&mut s.spares, s.settled == placement));
-        if s.refused.contains(&(range.0, range.1, placement)) {
-            return None;
+            released.extend(release_unused_spares(&mut s.spares, s.settled == placement));
+            refused = s.refused.contains(&(range.0, range.1, placement));
         }
     }
+    if !released.is_empty() {
+        crate::host::settle_now(crate::host::WHY_SYNC);
+    }
+    drop(released);
+    if refused {
+        return None;
+    }
+    let mut g = state();
+    let s = g.as_mut()?;
     let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
     if layout.apart {
         return None;
