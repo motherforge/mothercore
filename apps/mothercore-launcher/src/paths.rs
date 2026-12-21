@@ -234,12 +234,38 @@ pub fn folder_mb(dir: &Path) -> u64 {
     folder_stats(dir).1
 }
 
-/// Whether a process named `mothercore.exe` (the game) runs.
+/// The launcher's own short runs of `mothercore.exe` (`adapter`, `settings-catalog`, `zip-logs`) that
+/// have not ended ([`helper_output`]): the same program as the game, but never a running game.
+static HELPERS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+fn helpers() -> std::sync::MutexGuard<'static, Vec<u32>> {
+    HELPERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Runs `cmd`, a question to `mothercore.exe`, to its end and gives what it printed. Until it ends,
+/// [`game_running`] and [`game_processes_of`] pass over it: PLAY would turn into END GAME for it.
+pub fn helper_output(cmd: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    let child = {
+        // Held over the start, so no process list is read between it and the entry.
+        let mut helpers = helpers();
+        let child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        helpers.push(child.id());
+        child
+    };
+    let pid = child.id();
+    let out = child.wait_with_output();
+    helpers().retain(|p| *p != pid);
+    out
+}
+
+/// Whether a process named `mothercore.exe` (the game, not a [`helper_output`] run) runs.
 pub fn game_running() -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
     };
+    let helpers = helpers();
     // SAFETY: a snapshot of our own, walked with a sized entry, closed at the end.
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -252,7 +278,10 @@ pub fn game_running() -> bool {
         let mut more = Process32FirstW(snap, &mut entry) != 0;
         while more {
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-            if entry.th32ProcessID != self_pid && String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("mothercore.exe") {
+            if entry.th32ProcessID != self_pid
+                && !helpers.contains(&entry.th32ProcessID)
+                && String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("mothercore.exe")
+            {
                 found = true;
                 break;
             }
@@ -265,7 +294,7 @@ pub fn game_running() -> bool {
 
 /// The process ids of the running `mothercore.exe` processes whose program is `exe` (this folder's
 /// game): a session that did not close keeps its files open, and a second game started over it
-/// fails (the files in use).
+/// fails (the files in use). The launcher's own [`helper_output`] runs are not among them.
 pub fn game_processes_of(exe: &Path) -> Vec<u32> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -274,6 +303,7 @@ pub fn game_processes_of(exe: &Path) -> Vec<u32> {
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
     let want = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
     let mut found = Vec::new();
+    let helpers = helpers();
     // SAFETY: a snapshot of our own, walked with a sized entry; each process opened for a query
     // only and closed; all handles closed at the end.
     unsafe {
@@ -286,7 +316,10 @@ pub fn game_processes_of(exe: &Path) -> Vec<u32> {
         let mut more = Process32FirstW(snap, &mut entry) != 0;
         while more {
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-            if entry.th32ProcessID != self_pid && String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("mothercore.exe") {
+            if entry.th32ProcessID != self_pid
+                && !helpers.contains(&entry.th32ProcessID)
+                && String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("mothercore.exe")
+            {
                 let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
                 if !h.is_null() {
                     let mut buf = [0u16; 1024];
@@ -613,6 +646,41 @@ pub fn stamp_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The launcher's own question to the executable is no running game, a run it did not start
+    /// that way is: `cmd.exe` under the game's name waits about two seconds either way.
+    #[test]
+    fn a_helper_run_is_not_taken_for_the_game() {
+        use std::os::windows::process::CommandExt;
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("mothercore-helper-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let exe = dir.join("mothercore.exe");
+        std::fs::copy(system.join("cmd.exe"), &exe).unwrap();
+        let waits = || {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["/c", "ping -n 3 127.0.0.1 >nul"]).creation_flags(0x0800_0000);
+            cmd
+        };
+        let mut game = waits().spawn().unwrap();
+        assert_eq!(super::game_processes_of(&exe), [game.id()]);
+        game.wait().unwrap();
+
+        let helper = std::thread::spawn({
+            let mut cmd = waits();
+            move || super::helper_output(&mut cmd).unwrap()
+        });
+        let until = Instant::now() + Duration::from_secs(10);
+        while super::helpers().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!helper.is_finished());
+        assert!(super::game_processes_of(&exe).is_empty());
+        assert!(helper.join().unwrap().status.success());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn bytes_and_thousands() {

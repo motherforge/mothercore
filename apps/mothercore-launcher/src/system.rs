@@ -320,7 +320,7 @@ type AdapterLine = (String, f64, Option<bool>, Option<bool>, bool);
 /// What `mothercore.exe adapter` says: the card the layer runs on (`name\tMiB\t0xVVVV`).
 fn layer_adapter(layer: &Layer) -> Option<AdapterLine> {
     use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new(&layer.exe).arg("adapter").creation_flags(0x0800_0000).output().ok()?;
+    let out = crate::paths::helper_output(std::process::Command::new(&layer.exe).arg("adapter").creation_flags(0x0800_0000)).ok()?;
     adapter_line(&String::from_utf8_lossy(&out.stdout))
 }
 

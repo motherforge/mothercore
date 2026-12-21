@@ -184,12 +184,13 @@ fn mothercore_language(code: &str) -> &str {
 /// The catalogue as `layer`'s `mothercore.exe` gives it in the launcher's language `code`.
 pub fn load(layer: &Layer, code: &str) -> Option<Catalog> {
     use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new(&layer.exe)
-        .args(["--lang", mothercore_language(code), "settings-catalog"])
-        .current_dir(&layer.home)
-        .creation_flags(0x0800_0000)
-        .output()
-        .ok()?;
+    let out = crate::paths::helper_output(
+        std::process::Command::new(&layer.exe)
+            .args(["--lang", mothercore_language(code), "settings-catalog"])
+            .current_dir(&layer.home)
+            .creation_flags(0x0800_0000),
+    )
+    .ok()?;
     if !out.status.success() {
         return None;
     }
