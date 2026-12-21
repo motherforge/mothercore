@@ -4171,6 +4171,47 @@ pub fn dred_after_crash() {
     DRED_AFTER_CRASH.store(true, Ordering::Relaxed);
 }
 
+/// The debug name a list of ours carries while device-removed data is on
+/// ([`dred_name`]): the address we hold it at, so that a breadcrumb node
+/// whose list pointer is not that address still names the list.
+fn dred_list_name(list: *mut std::ffi::c_void) -> String {
+    format!("mothercore list {list:p}")
+}
+
+/// Names a new list of ours ([`dred_list_name`]) when device-removed data
+/// is on, for [`Host::removal_data`] to tell the breadcrumb nodes by.
+pub(crate) fn dred_name(list: &ID3D12GraphicsCommandList) {
+    if dred_on() {
+        // SAFETY: a plain call on a list of ours.
+        let _ = unsafe { list.SetName(&windows::core::HSTRING::from(dred_list_name(list.as_raw()))) };
+    }
+}
+
+/// Which of the lists `runs` (the addresses we hold them at) a breadcrumb
+/// node is of: by the node's list pointer, else by the name [`dred_name`]
+/// gave the list. User reports came back with no node matched by pointer,
+/// so with no program named where the card stopped.
+fn node_run(
+    pointer: Option<*mut std::ffi::c_void>,
+    name: Option<&str>,
+    runs: &[*mut std::ffi::c_void],
+) -> Option<usize> {
+    pointer
+        .and_then(|p| runs.iter().position(|&r| r == p))
+        .or_else(|| name.and_then(|n| runs.iter().position(|&r| dred_list_name(r) == n)))
+}
+
+/// The debug name of a breadcrumb node's list, if it has one.
+///
+/// # Safety
+/// `node` is a node of the runtime's breadcrumb output, valid while the device lives.
+unsafe fn node_name(node: &D3D12_AUTO_BREADCRUMB_NODE) -> Option<String> {
+    // SAFETY: the runtime's NUL-terminated name, or null.
+    (!node.pCommandListDebugNameW.is_null())
+        .then(|| unsafe { node.pCommandListDebugNameW.to_string() }.ok())
+        .flatten()
+}
+
 /// Indirect mesh dispatches since the last frame line: the largest group
 /// count a record asked for, and the groups asked in all (from the lists'
 /// budget buffers, a run late).
@@ -12335,11 +12376,12 @@ impl Host {
             };
             // Every list's progress (done/count), in the runtime's order.
             let mut progress = Vec::new();
+            let held: Vec<*mut std::ffi::c_void> = runs.iter().map(|r| r.list.as_raw()).collect();
             let mut node = crumbs.pHeadAutoBreadcrumbNode;
             while let Some(p) = node.as_ref() {
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
                 let ours = p.pCommandList.as_ref().map(|l| l.as_raw());
-                let index = runs.iter().position(|r| Some(r.list.as_raw()) == ours);
+                let index = node_run(ours, node_name(p).as_deref(), &held);
                 progress.push(format!("{done}/{} {index:?}", p.BreadcrumbCount));
                 node = p.pNext;
             }
@@ -12350,12 +12392,19 @@ impl Host {
                 if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
                     let history =
                         std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize);
+                    let list = p.pCommandList.as_ref().map(|l| l.as_raw());
+                    let name = node_name(p);
+                    let run = node_run(list, name.as_deref(), &held).map(|i| runs[i]);
+                    // A list of none of the runs (a prelude, a list behind, one
+                    // of the layer's own) says which list of ours it is by name.
+                    let named = match (run, &name) {
+                        (None, Some(name)) => format!(", list {name:?}"),
+                        _ => String::new(),
+                    };
                     text.push_str(&format!(
-                        "; a list stopped at command {done} of {} (op {})",
+                        "; a list stopped at command {done} of {} (op {}){named}",
                         p.BreadcrumbCount, history[done as usize].0
                     ));
-                    let list = p.pCommandList.as_ref().map(|l| l.as_raw());
-                    let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
                     // The k-th marker command is the k-th note.
                     let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
                         let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
@@ -18551,6 +18600,22 @@ static STOPPED_PIXEL_PROGRAMS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::ne
 #[cfg(test)]
 mod in_flight_tests {
     use super::*;
+
+    #[test]
+    fn breadcrumb_node_matched_by_pointer_then_by_name() {
+        let at = std::ptr::without_provenance_mut::<std::ffi::c_void>;
+        let runs = [at(0x1000), at(0x2000)];
+        // The node's list pointer is one we hold.
+        assert_eq!(node_run(Some(at(0x2000)), None, &runs), Some(1));
+        // Another pointer for the same list: the name we gave it tells.
+        let name = dred_list_name(at(0x1000));
+        assert_eq!(node_run(Some(at(0x3000)), Some(&name), &runs), Some(0));
+        // A list of ours of no run, or one with no name: none.
+        let other = dred_list_name(at(0x3000));
+        assert_eq!(node_run(Some(at(0x3000)), Some(&other), &runs), None);
+        assert_eq!(node_run(None, None, &runs), None);
+        assert_eq!(name, format!("mothercore list {:p}", at(0x1000)));
+    }
 
     #[test]
     fn enhanced_barrier_bounds_draw_window_and_records_only_stopped_pixel() {
