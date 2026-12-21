@@ -56,6 +56,20 @@ pub fn escape(text: &str) -> String {
     out
 }
 
+/// The version a crash report names: the release this launcher was built as
+/// (`MOTHERCORE_BUILD`, as the runtime's `build` line names it), else the
+/// tag its build script stamped (`MOTHERCORE_VERSION`, as `--version` and
+/// `zip-logs` name it), else `installed`. Betas kept the workspace's version
+/// in `VERSION`, so reports named it.
+pub fn report_version(installed: &str) -> &str {
+    stamped_or(&[option_env!("MOTHERCORE_BUILD"), option_env!("MOTHERCORE_VERSION")], installed)
+}
+
+/// The first of `stamps` that is set and not blank, trimmed, else `installed`.
+fn stamped_or<'a>(stamps: &[Option<&'a str>], installed: &'a str) -> &'a str {
+    stamps.iter().copied().flatten().map(str::trim).find(|s| !s.is_empty()).unwrap_or(installed)
+}
+
 /// The address of a new issue on GitHub filled in for `crash`.
 pub fn report_url(crash: &Crash, version: &str, gpu: &str, vram_gb: f64, ram_gb: f64, when: &str, zip: Option<&Path>) -> String {
     let mut what = crash.what.clone();
@@ -289,6 +303,15 @@ pub fn is_gpu_crash(what: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_report_names_the_build_stamp_before_the_installed_version() {
+        assert_eq!(stamped_or(&[Some("v0.4.1-beta"), Some("v0.4.1-beta-2-gabc1234")], "0.3.6"), "v0.4.1-beta");
+        assert_eq!(stamped_or(&[None, Some(" v0.4.1-beta-dirty ")], "0.3.6"), "v0.4.1-beta-dirty");
+        assert_eq!(stamped_or(&[Some("  "), Some("v0.4.1-beta")], "0.3.6"), "v0.4.1-beta");
+        assert_eq!(stamped_or(&[Some(""), None], "0.3.6"), "0.3.6");
+        assert_eq!(stamped_or(&[None, None], "0.3.6"), "0.3.6");
+    }
 
     #[test]
     fn legacy_saves_are_detected_in_the_build_folder_when_the_home_moved() {

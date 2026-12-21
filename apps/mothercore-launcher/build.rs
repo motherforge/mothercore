@@ -11,6 +11,16 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/logo_64.rgba");
     println!("cargo:rerun-if-changed=assets/logo_32.rgba");
 
+    // The build a crash report names (`services::report_version`), stamped
+    // as the runtime's build script does: MOTHERCORE_RELEASE_VERSION for a
+    // build whose sources have no git, else the tag the checkout is at, with
+    // -dirty for local changes (`git describe`); nothing otherwise.
+    println!("cargo:rerun-if-changed=../../.git/HEAD");
+    println!("cargo:rerun-if-env-changed=MOTHERCORE_RELEASE_VERSION");
+    if let Some(version) = release_version() {
+        println!("cargo:rustc-env=MOTHERCORE_VERSION={version}");
+    }
+
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         return;
     }
@@ -32,6 +42,23 @@ fn main() {
     {
         println!("cargo:rustc-link-arg-bin=mothercore-launcher={}", res_file.display());
     }
+}
+
+fn release_version() -> Option<String> {
+    std::env::var("MOTHERCORE_RELEASE_VERSION")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            let out = Command::new("git")
+                .args(["describe", "--tags", "--always", "--dirty"])
+                .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(".."))
+                .output()
+                .ok()?;
+            (out.status.success())
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })
 }
 
 fn find_rc() -> Option<PathBuf> {

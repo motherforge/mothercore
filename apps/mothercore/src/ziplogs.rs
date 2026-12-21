@@ -636,7 +636,8 @@ pub fn run() -> Result<()> {
     // one (the same version the `--version` line prints).
     entries.push((
         "version.txt".to_owned(),
-        format!("mothercore {}\n", env!("CARGO_PKG_VERSION")).into_bytes(),
+        format!("mothercore {}\n", option_env!("MOTHERCORE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")))
+            .into_bytes(),
     ));
     add_logs(&mut entries, root, bin_dir);
     let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
