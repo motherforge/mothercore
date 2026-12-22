@@ -80,7 +80,7 @@ Once configured, you can start the game simply with:
 ### NVIDIA
 
 - Enables `PROTON_FORCE_NVAPI=1`, `VKD3D_FILTER_DEVICE_NAME=NVIDIA`, `DXVK_FILTER_DEVICE_NAME=NVIDIA`, and persistent NVIDIA GL/Vulkan shader caches outside the repo.
-- Enables `MOTHERCORE_UPSCALER=dlss`, `MOTHERCORE_UPSCALER_SCALE=balanced`, and `MOTHERCORE_REFLEX=boost` when `nvngx_dlss.dll` is present, plus `MOTHERCORE_FRAME_GENERATION=2x` (`MOTHERCORE_FRAME_GENERATOR=dlss`) when `nvngx_dlssg.dll` is linked.
+- Enables `MOTHERCORE_UPSCALER=dlss`, `MOTHERCORE_UPSCALER_SCALE=balanced`, and `MOTHERCORE_REFLEX=boost` when `nvngx_dlss.dll` is present, plus `MOTHERCORE_FRAME_GENERATION=2x` (`MOTHERCORE_FRAME_GENERATOR=dlss`) when `nvngx_dlssg.dll` is linked. These are defaults: an option set in `settings.ini` (by hand or in the F10 menu) wins over them, `upscaler=off` included, and a variable you set yourself wins over both.
 - `VKD3D_CONFIG=pipeline_library_app_cache` keeps compiled pipelines in `mothercore`'s own disk cache instead of duplicating them in `vkd3d-proton.cache`.
 
 ### AMD

@@ -112,6 +112,37 @@ mothercore_load_config() {
   export MOTHERCORE_LINUX_LOG="${MOTHERCORE_LINUX_LOG:-$MOTHERCORE_LINUX_DATA/play.log}"
 }
 
+# Whether a settings.ini of the layer sets option $1 to something other than
+# `default`. A variable outranks the file, so a default of ours must stay unset then.
+mothercore_setting_saved() {
+  local key="$1" file line name value
+  for file in "$MOTHERCORE_LINUX_DATA"/data/*/settings.ini; do
+    [[ -f "$file" ]] || continue
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ "$line" == *=* && ! "$line" =~ ^[[:space:]]*[#\;] ]] || continue
+      name="${line%%=*}"
+      value="${line#*=}"
+      name="${name//[[:space:]]/}"
+      value="${value//[[:space:]]/}"
+      [[ "${name,,}" == "$key" && -n "$value" && "${value,,}" != "default" ]] && return 0
+    done <"$file"
+  done
+  return 1
+}
+
+# Exports variable $1 as $3 where neither the user (environment, linux.env) set it
+# nor settings.ini the option $2 it stands for.
+mothercore_default_unless_saved() {
+  local var="$1" key="$2" value="$3"
+  if [[ -n "${!var:-}" ]]; then
+    export "${var?}"
+  elif mothercore_setting_saved "$key"; then
+    unset "$var"
+  else
+    export "$var=$value"
+  fi
+}
+
 # Whether the Proton at $1 can run FSR 4 in place of FSR 3.1.
 mothercore_proton_has_fsr4() {
   [[ -f "$1/proton" ]] &&

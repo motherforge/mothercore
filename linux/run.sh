@@ -202,7 +202,8 @@ if [[ -d "$SHADER_REPLACE_DIR" && -z "${MOTHERCORE_SHADER_REPLACE:-}" ]]; then
   MOTHERCORE_SHADER_REPLACE="$(mothercore_to_wine_path "$SHADER_REPLACE_DIR")"
 fi
 
-export MOTHERCORE_FRAME_RATE="${MOTHERCORE_FRAME_RATE:-60}"
+# What settings.ini sets (by hand or in the F10 menu) wins over these defaults.
+mothercore_default_unless_saved MOTHERCORE_FRAME_RATE frame_rate 60
 # Leave MOTHERCORE_PRELOAD_THREADS unset unless the user chose one so mothercore's
 # RAM- and UMA-aware worker cap protects 16 GB systems and handhelds (#456, #755).
 export MOTHERCORE_DSTORAGE_WORKERS="${MOTHERCORE_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"
@@ -225,13 +226,13 @@ case "$GPU_VENDOR" in
 
     if [[ -e "$MOTHERCORE_LINUX_DLSS_DIR/nvngx_dlss.dll" ]]; then
       export MOTHERCORE_DLSS_PATH="${MOTHERCORE_DLSS_PATH:-$(mothercore_to_wine_path "$MOTHERCORE_LINUX_DLSS_DIR")}"
-      export MOTHERCORE_UPSCALER="${MOTHERCORE_UPSCALER:-dlss}"
-      export MOTHERCORE_UPSCALER_SCALE="${MOTHERCORE_UPSCALER_SCALE:-balanced}"
-      export MOTHERCORE_REFLEX="${MOTHERCORE_REFLEX:-boost}"
+      mothercore_default_unless_saved MOTHERCORE_UPSCALER upscaler dlss
+      mothercore_default_unless_saved MOTHERCORE_UPSCALER_SCALE upscaler_mode balanced
+      mothercore_default_unless_saved MOTHERCORE_REFLEX reflex boost
       dlss_symlinks+=("$MOTHERCORE_LINUX_DLSS_DIR/nvngx_dlss.dll")
       if [[ -e "$MOTHERCORE_LINUX_DLSS_DIR/nvngx_dlssg.dll" ]]; then
-        export MOTHERCORE_FRAME_GENERATION="${MOTHERCORE_FRAME_GENERATION:-2x}"
-        export MOTHERCORE_FRAME_GENERATOR="${MOTHERCORE_FRAME_GENERATOR:-dlss}"
+        mothercore_default_unless_saved MOTHERCORE_FRAME_GENERATION frame_generation 2x
+        mothercore_default_unless_saved MOTHERCORE_FRAME_GENERATOR frame_generator dlss
         dlss_symlinks+=("$MOTHERCORE_LINUX_DLSS_DIR/nvngx_dlssg.dll")
       fi
       if [[ -e "$MOTHERCORE_LINUX_DLSS_DIR/nvngx_dlssd.dll" ]]; then
@@ -264,8 +265,8 @@ case "$GPU_VENDOR" in
       esac
     fi
     if [[ -n "${MOTHERCORE_FSR_PATH:-}" ]]; then
-      export MOTHERCORE_UPSCALER="${MOTHERCORE_UPSCALER:-fsr}"
-      export MOTHERCORE_UPSCALER_SCALE="${MOTHERCORE_UPSCALER_SCALE:-balanced}"
+      mothercore_default_unless_saved MOTHERCORE_UPSCALER upscaler fsr
+      mothercore_default_unless_saved MOTHERCORE_UPSCALER_SCALE upscaler_mode balanced
     fi
     ;;
 esac

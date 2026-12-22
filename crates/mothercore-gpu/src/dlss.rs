@@ -224,7 +224,21 @@ fn stands(taken: u64, asked: u64) -> bool {
 
 #[cfg(test)]
 mod choice_tests {
-    use super::{AMD, DEFAULT, DITTO, DLSS, FSR, INTEL, NVIDIA, OWN, SETTLE_MS, UPSCALER_SHIFT, answer, missed, settled, stands};
+    use super::{
+        AMD, DEFAULT, DITTO, DLSS, FSR, INTEL, NVIDIA, OWN, SETTLE_MS, UPSCALER_SHIFT, answer, missed, settled, shown_as,
+        stands,
+    };
+
+    /// Off in the settings is the title's own on every card, though DLSS is ready; and an
+    /// upscaler not used in this run is not shown as on.
+    #[test]
+    fn off_is_the_titles_own_and_is_shown_so() {
+        for vendor in [NVIDIA, AMD, INTEL, 0] {
+            assert_eq!(shown_as(true, answer(OWN, vendor, |_| true)), OWN);
+            assert_eq!(shown_as(false, answer(DEFAULT, vendor, |_| true)), OWN);
+        }
+        assert_eq!(shown_as(true, answer(DEFAULT, NVIDIA, |_| true)), DLSS);
+    }
 
     /// With no upscaler set, the maker of the card decides.
     #[test]
@@ -455,10 +469,17 @@ pub fn render_frame_begins() {
 /// before it was told anything (for the settings menu): [`OWN`], [`DLSS`]
 /// or [`FSR`].
 pub(crate) fn upscaler() -> u32 {
-    upscaler_of(match TAKEN.load(Relaxed) {
+    let told = match TAKEN.load(Relaxed) {
         NOT_TAKEN => asked_for(),
         taken => taken,
-    })
+    };
+    shown_as(wanted() && NOT_USED.get().is_none(), upscaler_of(told))
+}
+
+/// The upscaler shown for `told`: the title's own where the layer's is not `used` in this
+/// run (off by the variable, or not hooked), whatever was asked, as [`answers`] has it.
+fn shown_as(used: bool, told: u32) -> u32 {
+    if used { told } else { OWN }
 }
 
 /// The upscaler that answers, for the performance panel: its name and, for
@@ -2108,7 +2129,7 @@ fn try_eval_rr(
                 unpacked.specular_hit_distance.is_some(),
                 reactive_src,
             );
-            crate::overlay::perf::note_upscale([render[0], render[1]], [0, 0]);
+            crate::overlay::perf::note_upscale(render, upscale);
             Some(rr_reset)
         }
         Err(rc) => {
@@ -2452,7 +2473,7 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            crate::overlay::perf::note_upscale([render[0], render[1]], [0, 0]);
+            crate::overlay::perf::note_upscale(render, upscale);
             let sr_pre_exposure = if pre_exposure.is_finite() && pre_exposure > 0.0 {
                 pre_exposure
             } else {
