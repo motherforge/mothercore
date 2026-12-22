@@ -821,7 +821,7 @@ enum Role {
 /// anything, and so does every worker of a preload run (`preload`,
 /// [`preload_run`]): its hold is let go only for the queue to drain to disk
 /// ([`release_hold_for_preload`]), with no play to leave room for, so the
-/// steady workers stay makers until it has.
+/// workers, also those only the hold has ([`leaves`]), stay makers until it has.
 fn role(index: usize, workers: usize, background: usize, after_drawn: bool, preload: bool) -> Role {
     if !after_drawn || workers < 2 || preload {
         return Role::Any;
@@ -1414,8 +1414,8 @@ fn claim(p: &Pending) -> bool {
 ///
 /// Its creation is counted towards the in-play split
 /// ([`super::blobs::in_play`]).
-/// Title threads making pipelines in `Create*PipelineState`, and a gate that keeps their
-/// host calls serial under Wine where vkd3d-proton serializes the driver compiler anyway.
+/// Title threads making pipelines in `Create*PipelineState`, and a gate that keeps the
+/// host calls serial under Wine during play ([`one_at_a_time`]).
 static FOREGROUND_MAKING: AtomicUsize = AtomicUsize::new(0);
 static FOREGROUND_GATE: Mutex<()> = Mutex::new(());
 
@@ -1438,15 +1438,27 @@ impl Drop for ForegroundMaking {
     }
 }
 
-/// Background workers pause while a foreground title thread is in a host pipeline create under
-/// Wine/vkd3d-proton: it is already on the title's critical path, and concurrent creates only
-/// queue behind the same driver compiler lock.
+/// Whether host pipeline creates go one at a time, a title thread's first: under Wine during
+/// play. Not while the title is held at its menu (`holding`, [`holding_input`]) nor in a
+/// preload run (`preload`, [`preload_run`]): there the gate would leave one worker compiling
+/// however many were started, with no play to leave room for.
+fn one_at_a_time(wine: bool, holding: bool, preload: bool) -> bool {
+    wine && !holding && !preload
+}
+
+/// [`one_at_a_time`] now.
+fn serial_now() -> bool {
+    one_at_a_time(crate::host::on_wine(), holding_input(), preload_run())
+}
+
+/// Background workers pause while a foreground title thread is in a host pipeline create, where
+/// creates go one at a time ([`serial_now`]): it is already on the title's critical path.
 fn wait_workers_paused() {
-    if !crate::host::on_wine() {
+    if !serial_now() {
         return;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    while FOREGROUND_MAKING.load(Ordering::SeqCst) > 0 && !crate::SHUTTING_DOWN.load(Ordering::Acquire) {
+    while serial_now() && FOREGROUND_MAKING.load(Ordering::SeqCst) > 0 && !crate::SHUTTING_DOWN.load(Ordering::Acquire) {
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
 }
@@ -1455,7 +1467,7 @@ fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     if crate::host::on_wine() {
         let _foreground = ForegroundMaking::enter();
-        let _gate = FOREGROUND_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let _gate = serial_now().then(|| FOREGROUND_GATE.lock().unwrap_or_else(|e| e.into_inner()));
         super::blobs::in_play(|| make_guarded(p));
     } else {
         super::blobs::in_play(|| make_guarded(p));
@@ -2618,7 +2630,7 @@ fn next(index: usize, workers: usize, slot: usize) -> Option<(Arc<Pending>, bool
         if crate::SHUTTING_DOWN.load(Ordering::Acquire) {
             return None;
         }
-        if crate::host::on_wine() && FOREGROUND_MAKING.load(Ordering::SeqCst) > 0 {
+        if serial_now() && FOREGROUND_MAKING.load(Ordering::SeqCst) > 0 {
             queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
             continue;
         }
@@ -2785,7 +2797,8 @@ fn headroom_workers(logical: usize, available_gib: Option<f64>) -> (usize, usize
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
-/// ([`headroom_workers`]), once the hold is over.
+/// ([`headroom_workers`]), once the hold is over (`holding`: it is not, or
+/// this is a preload run, which has no play after it).
 fn leaves(index: usize, steady: usize, holding: bool) -> bool {
     index >= steady && !holding
 }
@@ -3122,7 +3135,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
                 tracing::debug!(worker = slot, "host pipeline workers: one ends for shutdown");
                 return;
             }
-            if hold_role.is_some() && leaves(index, steady, holding_input()) {
+            if hold_role.is_some() && leaves(index, steady, holding_input() || preload_run()) {
                 QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
                 WORKERS.fetch_sub(1, Ordering::Relaxed);
                 return;
@@ -3154,16 +3167,14 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
             raised = set_own_priority(lock, mark, raised, want, |level| {
                 set_own_thread_level(level);
             });
-            if crate::host::on_wine() {
-                wait_workers_paused();
-            }
+            wait_workers_paused();
             if crate::SHUTTING_DOWN.load(Ordering::Acquire) {
                 p.maker.store(0, Ordering::Release);
                 QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
                 WORKERS.fetch_sub(1, Ordering::Relaxed);
                 return;
             }
-            let wine_gate = crate::host::on_wine().then(|| FOREGROUND_GATE.lock().unwrap_or_else(|e| e.into_inner()));
+            let wine_gate = serial_now().then(|| FOREGROUND_GATE.lock().unwrap_or_else(|e| e.into_inner()));
             let began = Instant::now();
             BUSY.fetch_add(1, Ordering::Relaxed);
             {
@@ -4198,6 +4209,27 @@ mod tests {
         assert!(in_drawn_lane("variant", Some("base"), &drawn));
         assert!(!in_drawn_lane("variant", None, &drawn));
         assert!(!in_drawn_lane("variant", Some("other-base"), &drawn));
+    }
+
+    #[test]
+    fn creates_go_one_at_a_time_only_under_wine_in_play() {
+        assert!(one_at_a_time(true, false, false));
+        // Held at the menu, or a preload run: every worker compiles at once.
+        assert!(!one_at_a_time(true, true, false));
+        assert!(!one_at_a_time(true, false, true));
+        for (holding, preload) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert!(!one_at_a_time(false, holding, preload));
+        }
+    }
+
+    #[test]
+    fn sixteen_threads_under_wine_all_compile_in_the_hold() {
+        // An 8 core, 16 thread PC with memory to spare; Wine takes no cap of its own.
+        assert_eq!(workers_for(16, Some(24.0), None, false), (12, 16));
+        assert_eq!(workers_for(16, Some(16.0), None, false), (12, 16));
+        // Short of memory the count follows it; an explicit one wins over that.
+        assert_eq!(workers_for(16, Some(5.5), None, false), (2, 2));
+        assert_eq!(workers_for(16, Some(5.5), asked_workers(16, Some("max")), false), (16, 16));
     }
 
     #[test]
