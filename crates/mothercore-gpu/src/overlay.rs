@@ -720,7 +720,7 @@ fn picture(
 /// `picture` made `fx` as wide and `fy` as high, each pixel the mean of what it covers:
 /// the window stretches the swap chain's buffer to another shape (a monitor wider than
 /// 16:9), and the title's picture is drawn narrower to make up for it
-/// (`planes::aspect_viewport`); so is a panel, or the window would stretch it.
+/// (`planes::unstretched_viewport`); so is a panel, or the window would stretch it.
 fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
     let (w, h) = (picture.width as usize, picture.height as usize);
     let nw = ((w as f32 * fx).round() as usize).clamp(1, w.max(1));
@@ -785,7 +785,7 @@ fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
 /// the window's stretch gives it back its shape, in 4096ths: `(4096, 4096)` when the
 /// window has the buffer's shape.
 fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
-    match crate::planes::aspect_viewport([width, height]) {
+    match crate::planes::unstretched_viewport([width, height]) {
         Some(vp) if width > 0 && height > 0 => (
             ((vp.Width / width as f32) * 4096.0).round().clamp(256.0, 4096.0) as u32,
             ((vp.Height / height as f32) * 4096.0).round().clamp(256.0, 4096.0) as u32,

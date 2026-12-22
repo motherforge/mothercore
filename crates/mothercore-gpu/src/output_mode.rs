@@ -1,6 +1,7 @@
 //! The output mode and the sizes of the display planes composited into it
 //! are independent. In particular a 1080p scene can carry a 4K UI plane.
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 type Size = (u32, u32);
 static SELECTED: OnceLock<Size> = OnceLock::new();
@@ -35,9 +36,72 @@ fn resolve(selected: Option<Size>, cap: Option<Size>, scene: Size, overlays: imp
     })
 }
 
+/// How long the window keeps one size before the back buffer is made at it: a window
+/// dragged by its edge changes size at every step, and each remake waits for the card.
+/// Until then the window stretches the buffer it has, with the bars already right.
+const SETTLED: Duration = Duration::from_millis(200);
+
+/// The window's client size the back buffer follows.
+struct Follow {
+    current: Option<Size>,
+    pending: Option<(Size, Instant)>,
+}
+
+impl Follow {
+    /// The size to follow, given the window's now (`None`: minimized or unknown, which
+    /// keeps the last one). A new size counts once it has stayed for [`SETTLED`].
+    fn step(&mut self, client: Option<Size>, now: Instant) -> Option<Size> {
+        let client = client.filter(|&(w, h)| (64..=16384).contains(&w) && (64..=16384).contains(&h));
+        self.pending = match (client, self.pending) {
+            (None, _) => None,
+            (Some(c), _) if self.current == Some(c) => None,
+            (Some(c), Some((p, since))) if p == c => {
+                if now.saturating_duration_since(since) >= SETTLED {
+                    self.current = Some(c);
+                    None
+                } else {
+                    Some((p, since))
+                }
+            }
+            (Some(c), _) => Some((c, now)),
+        };
+        self.current
+    }
+}
+
+/// The back buffer's size for a picture of size `output`: the client size of the window it
+/// is shown in, once that has settled, so a maximized window gets its own pixels; `output`
+/// before that. What the title renders does not change with it.
+pub(crate) fn back_buffer(output: Size, client: Option<Size>) -> Size {
+    static FOLLOW: Mutex<Follow> = Mutex::new(Follow { current: None, pending: None });
+    FOLLOW.lock().unwrap_or_else(|e| e.into_inner()).step(client, Instant::now()).unwrap_or(output)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_back_buffer_follows_a_window_size_that_stays() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let (small, large) = ((1920, 1080), (3440, 1369));
+        let mut f = Follow { current: None, pending: None };
+        assert_eq!(f.step(Some(small), at(0)), None);
+        assert_eq!(f.step(Some(small), at(200)), Some(small));
+        // Maximized: taken up once it has stayed.
+        assert_eq!(f.step(Some(large), at(300)), Some(small));
+        assert_eq!(f.step(Some(large), at(499)), Some(small));
+        assert_eq!(f.step(Some(large), at(500)), Some(large));
+        // Dragged by its edge: every step starts the wait again.
+        for i in 0..20 {
+            assert_eq!(f.step(Some((3000 - i, 1200)), at(600 + 100 * u64::from(i))), Some(large));
+        }
+        // Minimized, or a size no buffer is made at: the last one stays.
+        assert_eq!(f.step(None, at(5000)), Some(large));
+        assert_eq!(f.step(Some((160, 28)), at(6000)), Some(large));
+        assert_eq!(f.step(Some((160, 28)), at(7000)), Some(large));
+    }
 
     #[test]
     fn menus_gameplay_and_hud_toggles_do_not_resize_an_explicit_output() {

@@ -1334,6 +1334,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_pointer_follows_the_picture_in_a_maximized_window() {
+        // A 1920x1080 picture in a 3440x1440 window: columns 440 to 3000.
+        let client = [3440, 1440];
+        let (camera, ui) = map_areas(client, Some(((1920, 1080), (3840, 2160))));
+        for area in [camera, ui, map_areas(client, None).0] {
+            for ((x, y), want) in [
+                ((440, 0), [0.0, 0.0]),
+                ((1720, 720), [0.5, 0.5]),
+                ((3000, 1440), [1.0, 1.0]),
+                // On the bars: held at the picture's edge.
+                ((0, 720), [0.0, 0.5]),
+                ((3439, 720), [1.0, 0.5]),
+            ] {
+                let got = unit(area_norm(x, y, client, area));
+                assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-4), "{x},{y}: {got:?}");
+            }
+        }
+    }
+
+    #[test]
     fn map_mouse_is_full_unless_set_to_0_or_wheel() {
         assert_eq!(map_mouse(None), MapMouse::Full);
         assert_eq!(map_mouse(Some("")), MapMouse::Full);

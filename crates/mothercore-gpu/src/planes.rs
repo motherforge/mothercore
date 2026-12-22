@@ -25,7 +25,7 @@
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
@@ -400,12 +400,53 @@ fn fit_aspect(vp: D3D12_VIEWPORT, src: [u64; 2], shown: f32) -> D3D12_VIEWPORT {
     out
 }
 
+/// The picture's size where the back buffer has the window's instead (width in the upper
+/// half; 0: the back buffer has the picture's). Set at every present.
+static OUTPUT: AtomicU64 = AtomicU64::new(0);
+
+/// Says the picture's size for a back buffer of another ([`crate::output_mode::back_buffer`]).
+pub(crate) fn set_output(output: Option<(u32, u32)>) {
+    OUTPUT.store(output.map_or(0, |(w, h)| u64::from(w) << 32 | u64::from(h)), Ordering::Relaxed);
+}
+
+/// The size of the picture shown through a back buffer of size `buf`.
+fn output_of(buf: [u32; 2]) -> [u32; 2] {
+    match OUTPUT.load(Ordering::Relaxed) {
+        0 => buf,
+        packed => [(packed >> 32) as u32, packed as u32],
+    }
+}
+
+/// Where a picture of size `output` goes in a back buffer of size `buf` for a window of
+/// client size `win`: [`aspect_viewport_for`]'s place in the picture's own pixels, as the
+/// same shares of `buf`, on whole pixels. `None`: all of it.
+fn picture_viewport_for(buf: [u32; 2], output: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    let vp = aspect_viewport_for(output, win)?;
+    if buf == output {
+        return Some(vp);
+    }
+    let (sx, sy) = (buf[0] as f32 / output[0] as f32, buf[1] as f32 / output[1] as f32);
+    let (left, right) = ((vp.TopLeftX * sx).round(), ((vp.TopLeftX + vp.Width) * sx).round());
+    let (top, bottom) = ((vp.TopLeftY * sy).round(), ((vp.TopLeftY + vp.Height) * sy).round());
+    Some(D3D12_VIEWPORT { TopLeftX: left, TopLeftY: top, Width: right - left, Height: bottom - top, ..vp })
+}
+
+/// Where the picture goes in the back buffer of size `buf`; `None`: all of it.
 pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     if stretch_asked() {
         return None;
     }
     let win = crate::host::shown_client_size()?;
-    aspect_viewport_for(buf, win)
+    picture_viewport_for(buf, output_of(buf), win)
+}
+
+/// What undoes the window's stretch of a back buffer of size `buf`, for what is drawn over
+/// the picture in the buffer's own pixels (the layer's panels); `None`: no stretch to undo.
+pub(crate) fn unstretched_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    if stretch_asked() {
+        return None;
+    }
+    aspect_viewport_for(buf, crate::host::shown_client_size()?)
 }
 
 // The present path's inputs, passed as they are on every frame.
@@ -472,6 +513,8 @@ pub(crate) fn record_to(
         };
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
+        // The picture's size: the back buffer's, unless that follows the window.
+        let output = output_of(size);
         let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
@@ -482,10 +525,10 @@ pub(crate) fn record_to(
             MaxDepth: 1.0,
         });
         if blend && !crate::hud_layout::active()
-            && mothercore_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
+            && mothercore_core::NATIVE_OUTPUT.get() == Some(&(output[0], output[1])) {
             let source = plane.GetDesc();
             if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
-                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
+                let width = vp.Width * (output[1] as f32 * 16.0 / 9.0) / output[0] as f32;
                 vp.TopLeftX += (vp.Width - width) * 0.5;
                 vp.Width = width;
             }
@@ -494,10 +537,10 @@ pub(crate) fn record_to(
         // interface plane where the layer already places it (an ultrawide output's centred
         // 16:9 just above, or the HUD layout's spread) is left as placed.
         let placed = blend
-            && (crate::hud_layout::active() || mothercore_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])));
+            && (crate::hud_layout::active() || mothercore_core::NATIVE_OUTPUT.get() == Some(&(output[0], output[1])));
         if !placed && !stretch_asked() {
             let source = plane.GetDesc();
-            vp = fit_aspect(vp, [source.Width, u64::from(source.Height)], size[0] as f32 / size[1].max(1) as f32);
+            vp = fit_aspect(vp, [source.Width, u64::from(source.Height)], output[0] as f32 / output[1].max(1) as f32);
         }
         let whole = vp.TopLeftX <= 0.0 && vp.TopLeftY <= 0.0 && vp.Width >= size[0] as f32 && vp.Height >= size[1] as f32;
         if !blend && !whole {
@@ -571,6 +614,32 @@ mod tests {
         // the bars are the same share of it as without.
         let inner = fit_aspect(vp(0.0, 184.0, 3440.0, 1072.0), [1920, 1080], uw);
         assert!((inner.Width / 3440.0 - 2560.0 / 3440.0).abs() < 0.001 && inner.Height == 1072.0, "{inner:?}");
+    }
+
+    #[test]
+    fn a_back_buffer_of_the_windows_size_holds_the_picture_centred() {
+        let at = |buf, output, win| {
+            picture_viewport_for(buf, output, win).map(|v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height])
+        };
+        let (hd, uw) = ([1920, 1080], [3440, 1440]);
+        // 16:9 in 21:9: 2560x1440 with 440 columns of bar on each side.
+        assert_eq!(at(uw, hd, uw), Some([440.0, 0.0, 2560.0, 1440.0]));
+        // The same whatever size the picture is made at.
+        assert_eq!(at(uw, [3840, 2160], uw), Some([440.0, 0.0, 2560.0, 1440.0]));
+        // Maximized, less the title bar and taskbar: whole pixels, inside, still 16:9.
+        let max = [3440, 1369];
+        let [x, y, w, h] = at(max, hd, max).unwrap();
+        assert_eq!((y, h), (0.0, 1369.0));
+        assert!(x.fract() == 0.0 && w.fract() == 0.0 && x + w <= 3440.0);
+        assert!((w / h - 16.0 / 9.0).abs() < 0.001 && (x - (3440.0 - x - w)).abs() <= 1.0, "{x} {w}");
+        // 21:9 in 16:9: bars above and below.
+        assert_eq!(at(hd, uw, hd), Some([0.0, 138.0, 1920.0, 804.0]));
+        // The same aspect fills the window.
+        assert_eq!(at([2560, 1440], hd, [2560, 1440]), None);
+        assert_eq!(at([3840, 2160], hd, [3840, 2160]), None);
+        // Until the buffer is made again the window stretches the old one: the same shares of it.
+        let [x, _, w, _] = at(hd, hd, uw).unwrap();
+        assert!((x * 3440.0 / 1920.0 - 440.0).abs() < 0.01 && (w * 3440.0 / 1920.0 - 2560.0).abs() < 0.01);
     }
 
     #[test]

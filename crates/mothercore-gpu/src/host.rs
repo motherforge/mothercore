@@ -16915,8 +16915,17 @@ impl Host {
         crate::indirect::presented(own.0, own.1);
         // `MOTHERCORE_DISPLAY_SIZE` first (the back buffer at the screen's size),
         // else the output mode chosen at the start, else the largest plane.
-        let (width, height) = crate::dxgi::asked_display_size()
-            .unwrap_or_else(|| crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3))));
+        let asked = crate::dxgi::asked_display_size();
+        let output =
+            asked.unwrap_or_else(|| crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3))));
+        // The back buffer follows the window's client area (maximized, resized) while the
+        // title renders at the size it did; `crate::planes` scales the picture into it.
+        let (width, height) = if asked.is_none() && follows_window() {
+            crate::output_mode::back_buffer(output, shown_client_size().map(|[w, h]| (w, h)))
+        } else {
+            output
+        };
+        crate::planes::set_output((output != (width, height)).then_some(output));
         if mothercore_core::NATIVE_OUTPUT.get() == Some(&own) {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
@@ -17004,6 +17013,8 @@ impl Host {
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, width, height, "swap chain: not resized");
+                    // The next present asks for the picture's own size again.
+                    FOLLOW_REFUSED.store(true, Ordering::Relaxed);
                     return None;
                 }
             }
@@ -17558,15 +17569,45 @@ fn close_follows_the_presenter_during_startup_and_window_changes() {
     assert!(matches_title_window(title, &shown, || Some(title)));
 }
 
-/// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
+/// The swap chain could not be made at the window's size once: it is not asked again.
+static FOLLOW_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the back buffer may take the window's size. Not where a vendor's frame
+/// generation owns the swap chain (Streamline, XeSS, AMD's): those are given pictures of
+/// the back buffer's size, so there the window stretches it. Not in a headless run.
+fn follows_window() -> bool {
+    !crate::headless()
+        && !FOLLOW_REFUSED.load(Ordering::Relaxed)
+        && !crate::slfg::ready()
+        && !crate::xefg::presents()
+        && !crate::fsrfg::proxy()
+}
+
+/// Client-area dimensions (`[width, height]`) of the window the swap chain presents into,
+/// in the monitor's own pixels (as in [`shown_dpi`]).
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR: isize = -4;
     let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
     if hwnd.0.is_null() {
         return None;
     }
     let mut rc = RECT::default();
-    // SAFETY: plain client-rect query on the presentation window.
-    if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
+    // SAFETY: plain client-rect query on the presentation window; the thread's DPI context
+    // is put back as it was.
+    let known = unsafe {
+        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+        let known = GetClientRect(hwnd, &mut rc).is_ok();
+        if was != 0 {
+            SetThreadDpiAwarenessContext(was);
+        }
+        known
+    };
+    if !known {
         return None;
     }
     let w = (rc.right - rc.left).max(0) as u32;
