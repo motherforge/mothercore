@@ -20,6 +20,8 @@
 //! 3. Once the command list's GPU execution finishes, a background worker writes
 //!    raw `.bin` files and `manifest.json` (format, dimensions, row pitch,
 //!    pointer aliases) into the dump folder for offline channel inspection.
+//!
+//! [`sequence`] keeps a few upscaled frames in a row beside it, outputs included.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -37,6 +39,8 @@ use crate::barriers::{
 use crate::host::HostList;
 use crate::object::This;
 use crate::resource::HostTexture;
+
+pub(crate) mod sequence;
 
 /// Minimum upscale dispatches before triggering the one-shot G-buffer dump
 /// (skips boot/menu frames so the 3D world G-buffer is active).
@@ -855,6 +859,22 @@ fn copy_host_texture(
     role: &'static str,
     title_ptr: usize,
 ) -> Option<ReadbackEntry> {
+    copy_host_texture_from(device, list, copy, subresource, name, role, title_ptr, None)
+}
+
+/// As [`copy_host_texture`], with the layout the texture is in where the list
+/// does not know it (`assumed`), as the caller's own use of it requires.
+#[allow(clippy::too_many_arguments)]
+fn copy_host_texture_from(
+    device: &ID3D12Device,
+    list: &HostList,
+    copy: &Arc<HostTexture>,
+    subresource: u32,
+    name: String,
+    role: &'static str,
+    title_ptr: usize,
+    assumed: Option<u32>,
+) -> Option<ReadbackEntry> {
     if copy.rest().is_some() {
         tracing::warn!(
             name,
@@ -874,7 +894,8 @@ fn copy_host_texture(
         );
         return None;
     }
-    let Some(layout) = list.layout_of_now(copy, subresource) else {
+    let known = list.layout_of_now(copy, subresource).filter(|&l| assumed.is_none() || l != crate::barriers::LAYOUT_UNDEFINED);
+    let Some(layout) = known.or(assumed) else {
         tracing::warn!(name, subresource, "gbuffer: could not resolve current layout; skipped");
         return None;
     };
@@ -1103,6 +1124,28 @@ fn flush_dump_to_disk(out_dir: &Path, meta: &DumpMeta, entries: Vec<ReadbackEntr
         return;
     }
 
+    let (manifest_files, written_count) = write_entries(out_dir, entries);
+    let manifest_json = format_manifest_json(meta, &manifest_files);
+    let manifest_path = out_dir.join("manifest.json");
+    match std::fs::write(&manifest_path, manifest_json) {
+        Ok(()) => tracing::info!(
+            dir = %out_dir.display(),
+            manifest = %manifest_path.display(),
+            files_written = written_count,
+            files_total = manifest_files.len(),
+            "gbuffer: one-shot dump written"
+        ),
+        Err(e) => tracing::warn!(
+            error = %e,
+            manifest = %manifest_path.display(),
+            "gbuffer: failed to write manifest.json"
+        ),
+    }
+}
+
+/// Writes each readback as `<name>.bin` in `out_dir`: what the manifest says
+/// of them, and how many were written.
+fn write_entries(out_dir: &Path, entries: Vec<ReadbackEntry>) -> (Vec<ManifestFile>, usize) {
     let mut manifest_files = Vec::with_capacity(entries.len());
     let mut written_count = 0usize;
 
@@ -1162,23 +1205,7 @@ fn flush_dump_to_disk(out_dir: &Path, meta: &DumpMeta, entries: Vec<ReadbackEntr
             written,
         });
     }
-
-    let manifest_json = format_manifest_json(meta, &manifest_files);
-    let manifest_path = out_dir.join("manifest.json");
-    match std::fs::write(&manifest_path, manifest_json) {
-        Ok(()) => tracing::info!(
-            dir = %out_dir.display(),
-            manifest = %manifest_path.display(),
-            files_written = written_count,
-            files_total = manifest_files.len(),
-            "gbuffer: one-shot dump written"
-        ),
-        Err(e) => tracing::warn!(
-            error = %e,
-            manifest = %manifest_path.display(),
-            "gbuffer: failed to write manifest.json"
-        ),
-    }
+    (manifest_files, written_count)
 }
 
 /// Writes `bytes` to `path` and zero-pads the final row tail up to
@@ -1276,6 +1303,13 @@ fn format_manifest_json(meta: &DumpMeta, files: &[ManifestFile]) -> String {
         let _ = writeln!(out, "    }}{comma}");
     }
     let _ = writeln!(out, "  ],");
+    format_files_json(&mut out, files);
+    let _ = writeln!(out, "}}");
+    out
+}
+
+/// The `files` list, the last member of a manifest's object.
+fn format_files_json(out: &mut String, files: &[ManifestFile]) {
     let _ = writeln!(out, "  \"files\": [");
     for (fi, f) in files.iter().enumerate() {
         let _ = writeln!(out, "    {{");
@@ -1308,8 +1342,6 @@ fn format_manifest_json(meta: &DumpMeta, files: &[ManifestFile]) -> String {
         let _ = writeln!(out, "    }}{comma}");
     }
     let _ = writeln!(out, "  ]");
-    let _ = writeln!(out, "}}");
-    out
 }
 
 /// Human-readable DXGI format name for common G-buffer, depth, motion vector,

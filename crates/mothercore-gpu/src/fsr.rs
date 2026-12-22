@@ -482,7 +482,32 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             .collect();
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
+        let mut kept = None;
         if missing.is_empty() {
+            // `MOTHERCORE_GBUFFER_DUMP`: this frame's inputs, before the runtime runs on them.
+            kept = crate::gbuffer::sequence::begin(
+                list,
+                &crate::gbuffer::sequence::Inputs {
+                    color: named[0],
+                    depth: named[1],
+                    vectors: named[2],
+                    exposure: named[3],
+                    reactive: named[4],
+                    transparency: named[5],
+                },
+                crate::gbuffer::sequence::Numbers {
+                    context_flags: ctx_flags,
+                    render: title.render,
+                    upscale: title.upscale,
+                    jitter: title.jitter,
+                    vectors_scale: title.vectors_scale,
+                    pre_exposure: title.pre_exposure,
+                    frame_ms: title.frame_ms,
+                    planes: title.planes,
+                    fov: title.fov,
+                    reset_asked: title.reset != 0,
+                },
+            );
             let mut d = title;
             d.header.next = std::ptr::null_mut();
             d.reset = u8::from(reset);
@@ -533,6 +558,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         EVALUATED.fetch_add(1, Relaxed);
         code = ffx::OK;
         ctx.recorded();
+        if let Some(kept) = kept.take() {
+            kept.finish(list, named[OUTPUT], "FSR", reset);
+        }
         // The frame's depth, motion vectors and camera, for the frame
         // generated at its present.
         crate::dlssfg::dispatched(

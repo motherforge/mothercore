@@ -2220,7 +2220,7 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut ran = false;
-    let (title_color, title_depth, title_vectors) = (color, depth, vectors);
+    let (title_color, title_depth, title_vectors, title_out) = (color, depth, vectors, out);
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         // Resolve title inputs first so any alias refresh runs before a G-buffer dump copies them,
@@ -2270,6 +2270,30 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
         let transparency_res = input_resource(list, transparency);
         let planes = [read(desc, 0x19C), read(desc, 0x1A0)];
         let fov = read(desc, 0x1A4);
+        // `MOTHERCORE_GBUFFER_DUMP`: this frame's inputs, before anything runs on them.
+        let mut kept = crate::gbuffer::sequence::begin(
+            list,
+            &crate::gbuffer::sequence::Inputs {
+                color: title_color,
+                depth: title_depth,
+                vectors: title_vectors,
+                exposure,
+                reactive,
+                transparency,
+            },
+            crate::gbuffer::sequence::Numbers {
+                context_flags: ctx.flags,
+                render,
+                upscale,
+                jitter,
+                vectors_scale: scale,
+                pre_exposure,
+                frame_ms,
+                planes,
+                fov,
+                reset_asked: reset,
+            },
+        );
 
         if crate::dlssd::active() {
             let title_reactive_res = input_resource(list, reactive);
@@ -2301,6 +2325,9 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
                 EVALUATED.fetch_add(1, Relaxed);
                 RESETS.fetch_add(u64::from(rr_reset), Relaxed);
                 code = FFX_OK;
+                if let Some(kept) = kept.take() {
+                    kept.finish(list, title_out, "DLSS-RR", rr_reset);
+                }
                 crate::sharpen::record(list, state, out_res.as_raw(), ctx.flags & FFX_HDR != 0);
                 crate::dlssfg::dispatched(
                     list,
@@ -2447,6 +2474,9 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
+            if let Some(kept) = kept.take() {
+                kept.finish(list, title_out, "DLSS", reset);
+            }
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
