@@ -760,14 +760,14 @@ fn parse_hold_drawn(value: Option<&str>) -> bool {
 /// rest makers run at idle thread priority once the hold lifts, so they do not
 /// contend with gameplay recording threads, and every drawn pipeline is still
 /// compiled synchronously with zero dropped draws.
-/// Under Wine / vkd3d-proton the driver compiler serializes calls anyway, so the
-/// default there is what the steady workers leave beside the one for the title,
-/// 1 to 4: it follows the free memory as the makers do ([`headroom_workers`]).
+/// Under Wine a thread's priority may count for nothing, so the default there is
+/// one for every three steady workers, 1 to 4 (4 on 16 threads, 2 on 8): it
+/// follows the processors and the free memory as the makers do ([`headroom_workers`]).
 /// These are defaults only: an explicit `MOTHERCORE_PIPELINE_BACKGROUND_THREADS`
 /// ([`background_workers_for`]) or `MOTHERCORE_PRELOAD_THREADS` ([`worker_counts`])
 /// value always wins.
 fn wine_background_workers(steady: usize) -> usize {
-    BACKGROUND_WORKERS.min(steady.saturating_sub(1)).max(1)
+    BACKGROUND_WORKERS.min(steady / 3).max(1)
 }
 
 /// An explicit `MOTHERCORE_PIPELINE_BACKGROUND_THREADS` count (0 to 32), if one is set.
@@ -1414,10 +1414,9 @@ fn claim(p: &Pending) -> bool {
 ///
 /// Its creation is counted towards the in-play split
 /// ([`super::blobs::in_play`]).
-/// Title threads making pipelines in `Create*PipelineState`, and a gate that keeps the
-/// host calls serial under Wine during play ([`one_at_a_time`]).
+/// Title threads making pipelines in `Create*PipelineState` under Wine, which the
+/// background workers leave the driver's compiler to ([`takes_rest`]).
 static FOREGROUND_MAKING: AtomicUsize = AtomicUsize::new(0);
-static FOREGROUND_GATE: Mutex<()> = Mutex::new(());
 
 struct ForegroundMaking;
 
@@ -1438,38 +1437,27 @@ impl Drop for ForegroundMaking {
     }
 }
 
-/// Whether host pipeline creates go one at a time, a title thread's first: under Wine during
-/// play. Not while the title is held at its menu (`holding`, [`holding_input`]) nor in a
-/// preload run (`preload`, [`preload_run`]): there the gate would leave one worker compiling
-/// however many were started, with no play to leave room for.
-fn one_at_a_time(wine: bool, holding: bool, preload: bool) -> bool {
+/// Whether the rest gives way to title threads making pipelines: under Wine during play. Not
+/// while the title is held at its menu (`holding`, [`holding_input`]) nor in a preload run
+/// (`preload`, [`preload_run`]), where there is no play to leave room for.
+fn rest_yields(wine: bool, holding: bool, preload: bool) -> bool {
     wine && !holding && !preload
 }
 
-/// [`one_at_a_time`] now.
-fn serial_now() -> bool {
-    one_at_a_time(crate::host::on_wine(), holding_input(), preload_run())
-}
-
-/// Background workers pause while a foreground title thread is in a host pipeline create, where
-/// creates go one at a time ([`serial_now`]): it is already on the title's critical path.
-fn wait_workers_paused() {
-    if !serial_now() {
-        return;
-    }
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    while serial_now() && FOREGROUND_MAKING.load(Ordering::SeqCst) > 0 && !crate::SHUTTING_DOWN.load(Ordering::Acquire) {
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
-    }
+/// Whether a worker of `role` may take one of the rest now, `title_making` title threads
+/// making pipelines of their own. A worker gives way here, before it takes one, and never
+/// after: a pipeline taken is one no title thread can claim ([`claim`]), and a draw that
+/// needs it then waits for the worker. (Under Wine a worker used to take its pipeline and
+/// then stand in line for a gate all makers shared, title threads too: a dispatch waited
+/// 240 s for a compute shader of 82 instructions, the driver never asked for it.)
+fn takes_rest(role: Role, yields: bool, title_making: usize) -> bool {
+    role == Role::Any && !(yields && title_making > 0)
 }
 
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    if crate::host::on_wine() {
-        let _foreground = ForegroundMaking::enter();
-        let _gate = serial_now().then(|| FOREGROUND_GATE.lock().unwrap_or_else(|e| e.into_inner()));
-        super::blobs::in_play(|| make_guarded(p));
-    } else {
+    {
+        let _foreground = crate::host::on_wine().then(ForegroundMaking::enter);
         super::blobs::in_play(|| make_guarded(p));
     }
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
@@ -2630,16 +2618,15 @@ fn next(index: usize, workers: usize, slot: usize) -> Option<(Arc<Pending>, bool
         if crate::SHUTTING_DOWN.load(Ordering::Acquire) {
             return None;
         }
-        if serial_now() && FOREGROUND_MAKING.load(Ordering::SeqCst) > 0 {
-            queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
-            continue;
-        }
         let role =
             role(index, workers, background_workers(), DRAWN_RELEASED.load(Ordering::Relaxed), preload_run());
         if role == Role::Leave {
             return None;
         }
-        if let Some(job) = queue.pop(role == Role::Any, slot) {
+        // What the title asks for is taken at any time; the end of a title thread's making
+        // wakes the workers that gave way ([`ForegroundMaking`]).
+        let yields = rest_yields(crate::host::on_wine(), holding_input(), preload_run());
+        if let Some(job) = queue.pop(takes_rest(role, yields, FOREGROUND_MAKING.load(Ordering::SeqCst)), slot) {
             return Some(job);
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -3167,14 +3154,12 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
             raised = set_own_priority(lock, mark, raised, want, |level| {
                 set_own_thread_level(level);
             });
-            wait_workers_paused();
             if crate::SHUTTING_DOWN.load(Ordering::Acquire) {
                 p.maker.store(0, Ordering::Release);
                 QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
                 WORKERS.fetch_sub(1, Ordering::Relaxed);
                 return;
             }
-            let wine_gate = serial_now().then(|| FOREGROUND_GATE.lock().unwrap_or_else(|e| e.into_inner()));
             let began = Instant::now();
             BUSY.fetch_add(1, Ordering::Relaxed);
             {
@@ -3185,7 +3170,6 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
                 let _compile = Compile::begin(slot, &p);
                 make_guarded(&p);
             }
-            drop(wine_gate);
             BUSY.fetch_sub(1, Ordering::Relaxed);
             // Raised by a waiter: only the worker sets itself back, at its
             // next pipeline ([`after_made`]).
@@ -3210,7 +3194,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
 }
 
 /// Bounded teardown for the pipeline workers: stop them from taking new work,
-/// wake every worker waiting on the queue or the Wine foreground gate, and join
+/// wake every worker waiting on the queue, and join
 /// the ones that leave promptly. A thread stuck in a driver call past the short
 /// deadline is left detached so a hung driver cannot freeze process exit.
 pub(crate) fn shutdown() {
@@ -4212,14 +4196,52 @@ mod tests {
     }
 
     #[test]
-    fn creates_go_one_at_a_time_only_under_wine_in_play() {
-        assert!(one_at_a_time(true, false, false));
+    fn the_rest_gives_way_only_under_wine_in_play() {
+        assert!(rest_yields(true, false, false));
         // Held at the menu, or a preload run: every worker compiles at once.
-        assert!(!one_at_a_time(true, true, false));
-        assert!(!one_at_a_time(true, false, true));
+        assert!(!rest_yields(true, true, false));
+        assert!(!rest_yields(true, false, true));
         for (holding, preload) in [(false, false), (true, false), (false, true), (true, true)] {
-            assert!(!one_at_a_time(false, holding, preload));
+            assert!(!rest_yields(false, holding, preload));
         }
+        assert!(takes_rest(Role::Any, true, 0), "nobody to give way to");
+        assert!(!takes_rest(Role::Any, true, 1));
+        assert!(takes_rest(Role::Any, false, 3));
+        assert!(!takes_rest(Role::Foreground, false, 0));
+    }
+
+    /// A worker that gives way leaves the pipeline in the queue, where the title thread that
+    /// needs it makes it itself; one the title asked for is taken all the same.
+    #[test]
+    fn a_worker_that_gives_way_holds_no_pipeline() {
+        let mut queue = Queue::new();
+        let [rest, asked] = [pending("compute", "rest"), pending("compute", "asked")];
+        queue.push(&rest, QUEUED, false);
+        let giving_way = takes_rest(Role::Any, true, 1);
+        assert!(queue.pop(giving_way, 0).is_none());
+        assert_eq!(rest.queue_state.load(Ordering::Relaxed), QUEUED);
+        assert_eq!(rest.maker.load(Ordering::Relaxed), 0);
+        queue.push(&asked, REQUESTED, false);
+        let (p, of_rest) = queue.pop(giving_way, 0).expect("the one asked for");
+        assert!(Arc::ptr_eq(&p, &asked) && !of_rest);
+        assert!(claim(&rest), "a title thread takes it");
+        assert!(queue.pop(true, 1).is_none(), "and no worker after it");
+    }
+
+    /// Several background workers compile side by side in play under Wine: each takes its
+    /// own while the others hold theirs.
+    #[test]
+    fn background_workers_make_the_rest_side_by_side_under_wine() {
+        let mut queue = Queue::new();
+        for name in ["a", "b", "c", "d"] {
+            queue.push(&pending("compute", name), QUEUED, false);
+        }
+        let workers = background_workers_for(None, true, 12);
+        assert_eq!(workers, 4);
+        let taken = (1..=workers)
+            .filter(|&w| queue.pop(takes_rest(role(w, 12, workers, true, false), true, 0), w).is_some())
+            .count();
+        assert_eq!(taken, 4);
     }
 
     #[test]
@@ -4621,13 +4643,14 @@ mod tests {
         assert_eq!(workers_for(32, Some(64.0), None, false), (24, 24));
         assert_eq!(workers_for(32, Some(64.0), None, true), (8, 8));
         // Background workers: an explicit count is kept, also under Wine,
-        // where the default is what the steady workers leave beside the
-        // title's one, 1 to 4.
+        // where the default is one for every three steady workers, 1 to 4.
         assert_eq!(background_workers_for(None, false, 9), BACKGROUND_WORKERS);
-        assert_eq!(background_workers_for(None, true, 9), 4);
-        assert_eq!(background_workers_for(None, true, 3), 2);
+        assert_eq!(background_workers_for(None, true, 24), 4);
+        assert_eq!(background_workers_for(None, true, 12), 4);
+        assert_eq!(background_workers_for(None, true, 6), 2);
+        assert_eq!(background_workers_for(None, true, 3), 1);
         assert_eq!(background_workers_for(None, true, 1), 1);
-        assert_eq!(background_workers_for(Some("x"), true, 9), 4);
+        assert_eq!(background_workers_for(Some("x"), true, 9), 3);
         assert_eq!(background_workers_for(Some(" 4 "), true, 1), 4);
         assert_eq!(background_workers_for(Some("0"), true, 9), 0);
         assert_eq!(background_workers_for(Some("99"), true, 9), 32);
