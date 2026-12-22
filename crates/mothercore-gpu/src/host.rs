@@ -12768,6 +12768,14 @@ impl HostList {
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // The host copies the submission's card copies named. They were let go only at the
+        // list's next submission: a list given back waits in a stack (`crate::list` `IDLE`),
+        // in a quiet scene for minutes, and one copy placed in the title's alias pool holds
+        // the pool's whole heap (`crate::poolheap`), so after an upscaler change the old
+        // render targets' 1.4 GB stayed on the card beside the new ones.
+        self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
@@ -20457,6 +20465,26 @@ pub(crate) mod pix_test_support {
             barrier_marks: Mutex::default(),
         };
         (host_list, MockListLog { ops, failures })
+    }
+
+    /// A list given back holds none of the host copies its last submission named, so that an
+    /// idle one keeps no memory the title let go.
+    #[test]
+    fn a_list_given_back_holds_no_host_copy() {
+        let (host_list, _log) = mock_host_list();
+        let (other, _other_log) = mock_host_list();
+        // A resource the test only counts and lets go: any COM object stands for it.
+        // SAFETY: the mock answers `AddRef` and `Release`, all that is asked of it here.
+        let buffer = || unsafe { ID3D12Resource::from_raw(other.list.clone().into_raw()) };
+        let copies: Vec<_> = (0..4).map(|_| Arc::new(crate::shadow::Shadow::mock(buffer()))).collect();
+        host_list.card_fills.lock().unwrap().push((buffer(), 0, copies[0].clone(), 0, 4));
+        host_list.card_declared.lock().unwrap().push((copies[1].clone(), 0, 4));
+        host_list.card_closed.lock().unwrap().push((copies[2].clone(), 0, 4, copies[3].clone()));
+        assert!(copies.iter().all(|c| Arc::strong_count(c) == 2));
+        host_list.release();
+        for (n, copy) in copies.iter().enumerate() {
+            assert_eq!(Arc::strong_count(copy), 1, "copy {n} is still held by the list");
+        }
     }
 
     #[test]

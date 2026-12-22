@@ -2185,6 +2185,16 @@ impl Shadow {
         shadow
     }
 
+    /// A copy for tests that only count who holds it: nothing is asked of `buffer`, and it is
+    /// in no count.
+    #[cfg(test)]
+    pub(crate) fn mock(buffer: ID3D12Resource) -> Shadow {
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), 0, 0, 0);
+        LIVE[0].fetch_sub(1, Ordering::Relaxed);
+        shadow.pieces = true;
+        shadow
+    }
+
     /// Whether this is a buffer of pieces (`crate::pieces`).
     pub(crate) fn pieces_buffer(&self) -> bool {
         self.pieces
