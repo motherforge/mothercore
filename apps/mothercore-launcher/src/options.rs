@@ -87,7 +87,7 @@ pub struct Catalog {
 impl Catalog {
     /// Older `mothercore.exe` catalogues list the four untested option groups as top-level
     /// tabs (`look.tab.quality|shadows|textures|water`, each with one `look.section.untested`
-    /// section). Fold them under Advanced so the launcher always shows the five F10 tabs
+    /// section). Fold them under Advanced so the launcher always shows F10's tabs
     /// while keeping every group and option editable.
     fn fold_legacy_untested(&mut self) {
         let legacy = |tab: &Tab| {
@@ -121,6 +121,19 @@ impl Catalog {
         };
         tabs[advanced].sections.extend(folded);
         self.tabs = tabs;
+    }
+}
+
+/// The groups of the Settings page's tabs, F10's six, by their ids in the catalogue.
+pub const GROUPS: [&str; 6] =
+    ["look.nav.display", "look.nav.performance", "look.nav.picture", "look.nav.controls", "look.nav.overlay", "look.nav.advanced"];
+
+impl Catalog {
+    /// The sections shown in the group `id`. Tabs of no group (an older `mothercore.exe` has others) go
+    /// with Advanced, the last, so that every option it lists has a place.
+    pub fn sections_of(&self, id: &str) -> Vec<&Section> {
+        let last = GROUPS[GROUPS.len() - 1];
+        self.tabs.iter().filter(|t| t.id == id || (id == last && !GROUPS.contains(&t.id.as_str()))).flat_map(|t| &t.sections).collect()
     }
 }
 
@@ -217,7 +230,7 @@ pub fn managed(s: &Settings) -> Vec<&'static str> {
         "vsync",
         // shared settings.ini [layer], at each Play.
         "display_mode",
-        "output",
+        "hdr",
         "prompts",
         "controls",
         "ds_triggers",
@@ -228,11 +241,11 @@ pub fn managed(s: &Settings) -> Vec<&'static str> {
         "profile",
         "allow_gate_violations",
         "fg_backend",
-        // By variable or the command line.
+        "stream_budget",
+        // In controls.ini, or by variable.
         "sensitivity",
         "invert_y",
         "weather_fix",
-        "stream_budget",
     ];
     if s.on("quality_ultra") {
         keys.extend_from_slice(crate::play::ULTRA_KEYS);
@@ -508,6 +521,27 @@ mod tests {
             ["water_quality", "shadow_quality", "texture_quality", "water_reflections"]
         );
         assert!(advanced.sections[1..].iter().all(|s| s.opts[0].values.len() == 1));
+    }
+
+    #[test]
+    fn every_listed_option_is_in_one_group_even_from_an_older_mothercore() {
+        let option = |key: &str| format!("section\tlook.section.{key}\t{key}\noption\tsettings\tpicture\t{key}\tnow\tdefault\t{key}\t.\nvalue\tdefault\tTitle\n");
+        let tabs = |ids: &[&str]| {
+            let mut text = "catalog\t1\n".to_owned();
+            for id in ids {
+                text.push_str(&format!("tab\t{id}\t{id}\n{}", option(id.rsplit('.').next().unwrap())));
+            }
+            parse(&text).expect("read")
+        };
+        let keys = |cat: &Catalog, id: &str| cat.sections_of(id).iter().flat_map(|s| s.opts.iter().map(|o| o.key.clone())).collect::<Vec<_>>();
+        let now = tabs(&GROUPS);
+        for id in GROUPS {
+            assert_eq!(keys(&now, id), [id.rsplit('.').next().unwrap()]);
+        }
+        let old = tabs(&["look.nav.profiles", "look.nav.display", "look.nav.controls", "look.nav.diagnostics", "look.nav.advanced"]);
+        assert_eq!(keys(&old, "look.nav.display"), ["display"]);
+        assert!(keys(&old, "look.nav.picture").is_empty());
+        assert_eq!(keys(&old, "look.nav.advanced"), ["profiles", "diagnostics", "advanced"]);
     }
 
     #[test]

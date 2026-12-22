@@ -388,11 +388,6 @@ fn env_with(
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
-        Target::Borderless => match text.trim() {
-            "0" => Some(0.0),
-            "1" => Some(1.0),
-            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
-        },
         Target::Exposure => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
@@ -509,7 +504,6 @@ fn ours(target: Target, value: Option<f64>) {
         )),
         Target::Sharpening => mothercore_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => mothercore_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
-        Target::Borderless => mothercore_gpu::ask_borderless(value.map(|v| v >= 0.5)),
         Target::HdrOutput => mothercore_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
         Target::HdrPaperWhite => mothercore_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::HdrPeakNits => mothercore_gpu::hdr::ask_max_nits(value.map(|v| v as f32)),
@@ -579,7 +573,6 @@ fn ours_status(target: Target) -> String {
         Target::DlssRr => mothercore_gpu::dlssd::status(),
         Target::Sharpening => mothercore_gpu::sharpen::status(),
         Target::Exposure => mothercore_gpu::planes::exposure_status(),
-        Target::Borderless => mothercore_gpu::borderless_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => {
             let said = mothercore_gpu::dlssfg::status();
@@ -723,6 +716,39 @@ fn migrate_menu_file(settings: &Path, text: String) -> String {
         Err(e) => tracing::warn!("settings: legacy menu file not migrated ({e})"),
     }
     migrated
+}
+
+/// The two switches the file had twice, as the one each is now: `output` (HDR10 at the start) is
+/// `hdr`, and `borderless` is `display_mode`. The old key's line is taken out, and its value kept
+/// only where it was the one in effect: `output = 1` where `hdr` said nothing, so that an `hdr = off`
+/// always wins, and a `borderless` that said on or off, which went over `display_mode`. True when
+/// the file changed.
+fn merge_old_switches(file: &mut file::File) -> bool {
+    let last = |file: &file::File, key: &str| file.entries().filter(|e| e.key == key).last().map(|e| e.value.to_ascii_lowercase());
+    let (output, borderless) = (last(file, "output"), last(file, "borderless"));
+    if output.as_deref() == Some("1") && last(file, "hdr").is_none_or(|v| v == "default") {
+        file.set("hdr", "on", mothercore_game::settings::Page::Picture);
+    }
+    match borderless.as_deref() {
+        Some("on") => file.set_section("display_mode", "borderless", "layer"),
+        Some("off") => file.set_section("display_mode", "windowed", "layer"),
+        _ => {}
+    }
+    file.remove("output");
+    file.remove_with_note("borderless", "; Borderless fullscreen.");
+    output.is_some() || borderless.is_some()
+}
+
+/// [`merge_old_switches`] in the settings file at `settings`, before `mothercore run` reads its start
+/// options. A file that cannot be written is left as it is ([`load`] merges what it reads itself).
+pub fn merge_switches_of(settings: &Path) {
+    let Ok(text) = read_text(settings) else { return };
+    let mut file = file::File::parse(&text);
+    if merge_old_switches(&mut file)
+        && let Err(e) = save(settings, &file.text())
+    {
+        tracing::warn!("settings: {} not written ({e}), its old switches stay in it", settings.display());
+    }
 }
 
 /// A value of the shared menu/layer keys in `settings.ini`, falling back to the
@@ -986,7 +1012,12 @@ pub fn load(path: PathBuf) {
             );
         }
     }
-    let file = file::File::parse(&text);
+    let mut file = file::File::parse(&text);
+    if merge_old_switches(&mut file)
+        && let Err(e) = save(&path, &file.text())
+    {
+        tracing::warn!("settings: {} not written ({e})", path.display());
+    }
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| Opt {
@@ -1334,7 +1365,6 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
-            | Target::Borderless
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1397,7 +1427,6 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
-            | Target::Borderless
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -2201,6 +2230,43 @@ mod tests {
                 assert_eq!(from_env(key, VAR, junk), None, "{key}={junk:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_old_hdr_and_window_switches_become_the_one_of_each() {
+        let merged = |text: &str| {
+            let mut file = file::File::parse(text);
+            let changed = super::merge_old_switches(&mut file);
+            let last = |key: &str| file.entries().filter(|e| e.key == key).last().map(|e| e.value.to_owned());
+            assert_eq!((last("output"), last("borderless")), (None, None), "{text:?}");
+            (changed, last("hdr"), last("display_mode"))
+        };
+        let some = |v: &str| Some(v.to_owned());
+        // HDR off always wins, whatever the old switch said.
+        assert_eq!(merged("hdr = off\noutput = 1\n"), (true, some("off"), None));
+        assert_eq!(merged("hdr = on\noutput = 0\n"), (true, some("on"), None));
+        // The old switch alone turned it on.
+        assert_eq!(merged("hdr = default\noutput = 1\n"), (true, some("on"), None));
+        assert_eq!(merged("output = 1\n"), (true, some("on"), None));
+        assert_eq!(merged("output = 0\n"), (true, None, None));
+        // `borderless` went over `display_mode` where it said something.
+        assert_eq!(merged("borderless = off\ndisplay_mode = borderless\n"), (true, None, some("windowed")));
+        assert_eq!(merged("borderless = on\n"), (true, None, some("borderless")));
+        assert_eq!(merged("borderless = default\ndisplay_mode = borderless\n"), (true, None, some("borderless")));
+        // Nothing old: nothing changed.
+        assert_eq!(merged("hdr = on\ndisplay_mode = windowed\n"), (false, some("on"), some("windowed")));
+    }
+
+    #[test]
+    fn the_old_window_switch_goes_with_its_comment() {
+        let text = "[picture]\n\n; Exposure (EV). Live.\nexposure = default\n\n; Borderless fullscreen. The window.\n; Values: default, off, on.\nborderless = default\n\n; HDR10 output.\nhdr = default\n";
+        let mut file = file::File::parse(text);
+        assert!(super::merge_old_switches(&mut file));
+        assert_eq!(file.text(), "[picture]\n\n; Exposure (EV). Live.\nexposure = default\n\n; HDR10 output.\nhdr = default\n");
+        // A comment of the player's own above it stays.
+        let mut file = file::File::parse("; mine\nborderless = on\n");
+        assert!(super::merge_old_switches(&mut file));
+        assert!(file.text().starts_with("; mine\n"), "{}", file.text());
     }
 
     #[test]

@@ -35,7 +35,7 @@ The launcher installs it for you: **Mods** page → **Frame generation: OptiScal
 
 What it installed is listed with each file's SHA-256 in `bin\optiscaler-installed.txt`. Turning the switch off removes those files where they are unchanged; a file changed since (an `OptiScaler.ini` saved from OptiScaler's menu) is left and named. A `dxgi.dll`, `OptiScaler.ini`, `libxess_fg.dll`, `libxell.dll` or `winmm.dll` already in `bin\` that the launcher did not put there (an OptiScaler copied by hand, another mod) is never written over: the launcher says so and installs nothing. These files come from OptiScaler's and MFG Unlocker's own releases under their own licences; Mothercore's zip does not carry them.
 
-Then set F10 (or the launcher's Quality page) as in *In the game* below. The steps by hand follow, for other versions or another folder.
+Then set F10 (or the launcher's Display and Performance pages) as in *In the game* below. The steps by hand follow, for other versions or another folder.
 
 **By hand.** The file list below is the pack's, traced back to each file's own release (the pack's DLLs are byte-identical to OptiScaler 0.9.5 and MFG Unlocker 1.7.3). The pack's users report it working on v1.2.6 and v1.3.0 with RTX 2070, 2080, 3070 and 3080 at 1080p.
 
@@ -45,7 +45,7 @@ Close the game first. Everything goes into `Mothercore\bin\` (the folder of `mot
 
 1. **OptiScaler 0.9.5 or newer** — <https://github.com/optiscaler/OptiScaler/releases> (GPL-3.0). Copy the archive's contents into `Mothercore\bin\` (its DLLs, `OptiScaler.ini`, the `D3D12_Optiscaler\` and `Licenses\` folders), then rename `OptiScaler.dll` to **`dxgi.dll`**. The files this setup uses are `dxgi.dll`, `OptiScaler.ini`, and Intel's `libxess_fg.dll` and `libxell.dll`. You do not need its setup script.
 2. **MFG Unlocker 1.7.3 or newer** — <https://github.com/dashdogy/MFG-Unlocker/releases>. Copy `MFGUnlocker.dll`, renamed to **`winmm.dll`**. It is unsigned; security software may ask about it.
-3. **NVIDIA Streamline 2.14 or newer** (from 1.7 the launcher fetches 2.14.16 for you: *Tools > Status > NVIDIA Streamline > Get it*, signature and SHA-256 checked; or by hand:) — <https://github.com/NVIDIA-RTX/Streamline/releases>. Into **`Mothercore\bin\streamline\`**: `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll` (NVIDIA's signed production DLLs; mothercore checks the signature). If that folder already holds them, keep them.
+3. **NVIDIA Streamline 2.14 or newer** (from 1.7 the launcher fetches 2.14.16 for you: *Home > Status > NVIDIA Streamline > Get it*, signature and SHA-256 checked; or by hand): <https://github.com/NVIDIA-RTX/Streamline/releases>. Into **`Mothercore\bin\streamline\`**: `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll` (NVIDIA's signed production DLLs; mothercore checks the signature). If that folder already holds them, keep them.
 
 The pack also puts a newer `nvngx_dlss.dll` (DLSS 310.9.16, from <https://github.com/NVIDIA/DLSS>) beside `mothercore.exe`. mothercore's own DLSS model is the one in `bin\dlss\`; whether OptiScaler needs a copy beside it has not been tested here, so copy it too if DLSS does not come up.
 

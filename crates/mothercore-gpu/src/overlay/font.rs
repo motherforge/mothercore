@@ -183,13 +183,26 @@ pub(super) fn rasterize_unicode(
     height_px: u32,
     traditional_cjk: bool,
 ) -> Option<Vec<u8>> {
+    // Font height slightly below cell height so ascenders/descenders fit cleanly.
+    let font_px = ((height_px as f32 * 0.88).round() as u32).max(8);
+    rasterize_sized(c, width_px, height_px, font_px, traditional_cjk)
+}
+
+/// [`rasterize_unicode`] with a font `font_px` high in the middle of the cell.
+pub(super) fn rasterize_sized(
+    c: char,
+    width_px: u32,
+    height_px: u32,
+    font_px: u32,
+    traditional_cjk: bool,
+) -> Option<Vec<u8>> {
     #[cfg(windows)]
     {
-        windows_gdi::rasterize(c, width_px, height_px, traditional_cjk)
+        windows_gdi::rasterize(c, width_px, height_px, font_px, traditional_cjk)
     }
     #[cfg(not(windows))]
     {
-        let _ = (c, width_px, height_px, traditional_cjk);
+        let _ = (c, width_px, height_px, font_px, traditional_cjk);
         None
     }
 }
@@ -318,12 +331,13 @@ mod windows_gdi {
         }
     }
 
-    type CacheKey = (char, u32, u32, bool);
+    type CacheKey = (char, u32, u32, u32, bool);
 
     pub(super) fn rasterize(
         c: char,
         width_px: u32,
         height_px: u32,
+        font_px: u32,
         traditional_cjk: bool,
     ) -> Option<Vec<u8>> {
         if width_px == 0 || height_px == 0 {
@@ -331,7 +345,7 @@ mod windows_gdi {
         }
         static CACHE: OnceLock<Mutex<HashMap<CacheKey, Vec<u8>>>> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let key = (c, width_px, height_px, traditional_cjk);
+        let key = (c, width_px, height_px, font_px, traditional_cjk);
         if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Some(hit.clone());
         }
@@ -340,9 +354,6 @@ mod windows_gdi {
         let mut utf16 = [0u16; 2];
         let units = c.encode_utf16(&mut utf16);
         let count = units.len() as i32;
-
-        // Font height slightly below cell height so ascenders/descenders fit cleanly.
-        let font_px = ((height_px as f32 * 0.88).round() as i32).max(8);
 
         let info = BitmapInfo {
             header: BitmapInfoHeader {
@@ -378,7 +389,7 @@ mod windows_gdi {
                 return None;
             }
             let old_bmp = SelectObject(dc, bmp);
-            let font = CreateFontW(-font_px, 0, 0, 0, FW_NORMAL, 0, 0, 0, 1, 0, 0, ANTIALIASED_QUALITY, 0, face.as_ptr());
+            let font = CreateFontW(-(font_px as i32), 0, 0, 0, FW_NORMAL, 0, 0, 0, 1, 0, 0, ANTIALIASED_QUALITY, 0, face.as_ptr());
             if font.is_null() {
                 SelectObject(dc, old_bmp);
                 DeleteObject(bmp);

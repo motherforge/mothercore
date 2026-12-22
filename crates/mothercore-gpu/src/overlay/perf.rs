@@ -84,9 +84,8 @@ pub fn style() -> Style {
 /// Applies the shared `settings.ini` overlay keys at startup: `overlay_style`
 /// (`classic`/`wide`/`mini`) and `perf_overlay` (off/on or legacy `mini`).
 /// A `MOTHERCORE_OVERLAY_STYLE` that chooses ([`env_chooses_style`]; the
-/// launcher sets it on every Play) goes first: the file's style is then not
-/// applied, so an older file value cannot silently replace the launcher's
-/// choice. The in-game menu still changes the style at once ([`set_style`])
+/// launcher sets it only for a Play whose settings file it cannot find) goes
+/// first: the file's style is then not applied. The in-game menu still changes the style at once ([`set_style`])
 /// and keeps it in the file.
 pub fn configure(overlay_style: Option<&str>, perf_overlay: Option<&str>) {
     let env = std::env::var("MOTHERCORE_OVERLAY_STYLE").ok();

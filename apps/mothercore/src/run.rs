@@ -1157,6 +1157,15 @@ mod prompt_style_tests {
     }
 }
 
+/// The window mode a `MOTHERCORE_BORDERLESS` value (`0`, `1`, `off`, `on`) stands for.
+fn borderless_as_mode(value: &str) -> Option<&'static str> {
+    match value {
+        "1" | "on" => Some("borderless"),
+        "0" | "off" => Some("windowed"),
+        _ => None,
+    }
+}
+
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `mothercore_hle::settings`): each variable the
 /// environment does not set (or sets blank) is set from it, each budget the command line
@@ -1168,9 +1177,18 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let title = mothercore_hle::runtime::Title::from_manifest(&manifest);
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
+    mothercore_hle::settings::merge_switches_of(&settings);
+    // `MOTHERCORE_BORDERLESS`, the variable of the window switch `display_mode` took in: it fixes the
+    // mode as `MOTHERCORE_DISPLAY_MODE` does, which goes first.
+    let given = |var: &str| std::env::var(var).ok().map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty());
+    if given("MOTHERCORE_DISPLAY_MODE").is_none()
+        && let Some(mode) = given("MOTHERCORE_BORDERLESS").as_deref().and_then(borderless_as_mode)
+    {
+        // SAFETY: at the start, before any thread of ours reads the environment.
+        unsafe { std::env::set_var("MOTHERCORE_DISPLAY_MODE", mode) };
+    }
     let value = |key: &str| mothercore_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
-        ("output", "MOTHERCORE_HDR", |v| (v == "1").then_some("1")),
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
         ("controls", "MOTHERCORE_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),

@@ -1,6 +1,5 @@
-//! The window: the header (name, version, status, language), the pages on the left (Game,
-//! Display, Quality, Controls, Advanced, Mods, Tools), the footer (close on play, PLAY), as
-//! `launcher.ps1` drew them, and the work behind them (the update check, the downloads, the
+//! The window: the seven tabs on top (Home, Display, Performance, Picture, Input, Overlay, Advanced),
+//! the tools on the left (Mods, PC Setup, Logs), the footer (PLAY), and the work behind them (the update check, the downloads, the
 //! update) on threads of their own so that the window is never held.
 
 use std::collections::VecDeque;
@@ -27,9 +26,6 @@ fn pt(points: f32) -> f32 {
 fn body() -> FontId {
     FontId::new(pt(9.75), FontFamily::Proportional)
 }
-fn strong() -> FontId {
-    FontId::new(pt(9.0), FontFamily::Name("semibold".into()))
-}
 fn title_font() -> FontId {
     FontId::new(pt(10.0), FontFamily::Proportional)
 }
@@ -49,15 +45,31 @@ fn icon(points: f32) -> FontId {
     FontId::new(pt(points), FontFamily::Name("icons".into()))
 }
 
-/// The pages: id, text key, glyph.
-/// Dora's five tabs, in Dora's order (ids double as `last_tab` values).
-const PAGES: [(&str, &str, char); 5] = [
-    ("library", "tab_game", '\u{E7FC}'),
-    ("settings", "tab_options", '\u{E713}'),
-    ("mods", "tab_mods", '\u{EA86}'),
-    ("pcsetup", "tab_tools", '\u{E90F}'),
-    ("logs", "tab_display", '\u{E7F4}'),
+/// The tabs, in one row over the page: id (kept as `last_tab`), text, and the group of F10's menu
+/// ([`options::GROUPS`]) whose other options the tab shows after the launcher's own.
+const TABS: [(&str, &str, Option<&str>); 7] = [
+    ("home", "set_home", None),
+    ("display", "set_display", Some(options::GROUPS[0])),
+    ("performance", "set_performance", Some(options::GROUPS[1])),
+    ("picture", "set_picture", Some(options::GROUPS[2])),
+    ("input", "set_input", Some(options::GROUPS[3])),
+    ("overlay", "set_overlay", Some(options::GROUPS[4])),
+    ("advanced", "set_advanced", Some(options::GROUPS[5])),
 ];
+/// The pages of the sidebar, numbered on from the tabs: id, name, glyph.
+const TOOLS: [(&str, &str, char); 3] = [("mods", "Mods", '\u{EA86}'), ("pcsetup", "PC Setup", '\u{E90F}'), ("logs", "Logs", '\u{E7F4}')];
+const PAGES: usize = TABS.len() + TOOLS.len();
+const HOME: usize = 0;
+/// The tab the card's memory is on.
+const PERFORMANCE: usize = 2;
+const ADVANCED: usize = 6;
+const MODS: usize = 7;
+const LOGS: usize = 9;
+
+/// The id of page `n`: a tab's, then a tool's.
+fn page_id(n: usize) -> &'static str {
+    TABS.get(n).map(|t| t.0).or_else(|| TOOLS.get(n.wrapping_sub(TABS.len())).map(|t| t.0)).unwrap_or(TABS[HOME].0)
+}
 
 /// The system fonts the launcher draws with (Segoe UI Variable, then Segoe UI, then Inter
 /// where installed, Bahnschrift for the condensed faces, Segoe's icons), egui's own
@@ -448,7 +460,8 @@ pub struct App {
     hw_rx: Option<Receiver<Hardware>>,
     page: usize,
     /// Active Settings sub-tab: 0 Profiles, 1 Display & Overlay, 2 Launch, 3 Advanced.
-    settings_tab: usize,
+    /// The Advanced tab's part: the launcher's own settings, or the game's.
+    adv_launcher: bool,
     frames: u32,
     check: Check,
     task: Option<Task>,
@@ -519,20 +532,31 @@ enum PreloadState {
 
 type NvHeapRx = Receiver<(Option<u32>, Option<String>)>;
 
-/// The Game options page's state: F10's catalogue (asked of `mothercore.exe` once a language) and
+/// The options the tabs have from F10: its catalogue (asked of `mothercore.exe` once a language) and
 /// the values of its files (read again every second, as F10 may change them while the game runs).
 #[derive(Default)]
 struct OptionsView {
     /// The catalogue of a language: `None` when `mothercore.exe` gave none.
-    cat: Option<(Lang, Option<options::Catalog>)>,
+    cat: Option<(Lang, Option<Arc<options::Catalog>>)>,
     rx: Option<(Lang, Receiver<Option<options::Catalog>>)>,
     files: Option<options::Files>,
     values: options::Values,
     read: Option<std::time::Instant>,
     /// (length, modified) of `files.settings`, `.menu`, `.controls` at the last read.
     sig: Option<(Option<FileSig>, Option<FileSig>, Option<FileSig>)>,
-    tab: usize,
     error: Option<String>,
+    /// The page's sections drawn so far this frame, and the options in them.
+    placed: Vec<&'static str>,
+    shown: Vec<options::Opt>,
+}
+
+/// F10's options for the page being drawn ([`App::f10_state`]).
+enum F10State {
+    Ready(Arc<options::Catalog>, options::Files),
+    /// The catalogue is being asked for.
+    Waiting,
+    /// Why there are none: a text's key.
+    Without(&'static str),
 }
 
 fn options_sig(files: &options::Files) -> (Option<FileSig>, Option<FileSig>, Option<FileSig>) {
@@ -563,7 +587,7 @@ impl App {
             }
         }
         let lang = Self::lang_of(lang_arg.as_deref().unwrap_or(s.get("ui_language")));
-        let page = page_arg.filter(|&p| p < PAGES.len()).unwrap_or_else(|| PAGES.iter().position(|p| p.0 == s.get("last_tab")).unwrap_or(0));
+        let page = page_arg.filter(|&p| p < PAGES).unwrap_or_else(|| (0..PAGES).find(|&n| page_id(n) == s.get("last_tab")).unwrap_or(HOME));
         let layer = root.layer.clone();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -603,7 +627,7 @@ impl App {
             hw: None,
             hw_rx: Some(rx),
             page,
-            settings_tab: 0,
+            adv_launcher: false,
             frames: 0,
             check,
             task: None,
@@ -650,11 +674,15 @@ impl App {
     /// True when a choice was taken.
     fn take_f10_changes(&mut self) -> bool {
         let Some(layer) = self.root.layer.clone() else { return false };
+        let mut taken = false;
+        for (key, value) in play::first_shared_of(&layer, &self.s) {
+            self.s.set(key, value);
+            taken = true;
+        }
         if !play::launcher_in_sync(&self.s, &layer) && !play::f10_newer_than(&layer, self.s.get("game_dir"), &self.root.ini()) {
-            return false;
+            return taken;
         }
         let dlss = self.has_nvidia && play::has_dlss(Some(&layer));
-        let mut taken = false;
         for (key, value) in play::f10_changes_of(&layer, self.s.get("game_dir"), dlss) {
             let (values, _) = self.choices(key);
             let offered = if values.is_empty() { value == "on" || value == "off" } else { values.contains(&value) };
@@ -1420,18 +1448,27 @@ impl App {
                     }))
                     .collect()
             }
-            "frame_rate" => ["30", "40", "60"].iter().map(|v| ((*v).to_owned(), format!("{v} FPS"))).collect(),
+            "frame_rate" => std::iter::once(("default".to_owned(), t("v_default")))
+                .chain(["30", "40", "60", "120", "240"].iter().map(|v| ((*v).to_owned(), format!("{v} FPS"))))
+                .collect(),
+            "ds_triggers" => vec![("auto".into(), t("v_auto")), ("on".into(), t("v_on")), ("off".into(), t("v_off"))],
             "upscaler" => {
-                let mut v = Vec::new();
+                // The sizes have one name each, FSR's here: for the default upscaler (DLSS where the card
+                // has it, else FSR) and FidelityFX Direct with their own name in its place.
+                let sized = |by: &str, name: &str| {
+                    play::MODES.map(|m| (format!("{by} {m}"), self.t(&format!("v_fsr_{}", m.replace(' ', "_"))).replacen("FSR", name, 1)))
+                };
+                let mut v = vec![("default".to_owned(), t("v_default"))];
+                v.extend(sized("default", self.t("v_default")));
                 if self.has_nvidia {
-                    for m in ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"] {
+                    for m in play::MODES {
                         let key = format!("v_dlss_{}", m.replace(' ', "_"));
                         v.push((format!("dlss {m}"), self.t(&key).to_owned()));
                     }
                 }
-                for m in ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"] {
-                    let key = format!("v_fsr_{}", m.replace(' ', "_"));
-                    v.push((format!("fsr {m}"), self.t(&key).to_owned()));
+                v.extend(sized("fsr", "FSR"));
+                if self.ditto() {
+                    v.extend(sized("dittosr", "FidelityFX Direct"));
                 }
                 v.push(("game taa".into(), t("v_game_taa")));
                 v
@@ -1453,15 +1490,20 @@ impl App {
                     ("mvfg 2x".to_owned(), "Built-in FG 2×".to_owned()),
                     ("mvfg 3x".to_owned(), "Built-in FG 3×".to_owned()),
                     ("mvfg 4x".to_owned(), "Built-in FG 4×".to_owned()),
+                    ("mvfg 5x".to_owned(), "Built-in FG 5×".to_owned()),
+                    ("mvfg 6x".to_owned(), "Built-in FG 6×".to_owned()),
                 ];
+                if self.ditto() {
+                    v.push(("ditto 2x".to_owned(), "FidelityFX Direct 2×".to_owned()));
+                }
                 // On RTX 40 and 50 cards NVIDIA's own frame generation is the recommended one (it
                 // runs on their hardware); Intel XeSS on every other card (1.7.2).
                 let rtx = self.hw.as_ref().and_then(|h| system::rtx_series(&h.gpu)).unwrap_or(0);
                 let dlss_first = self.has_nvidia && rtx >= 4;
                 if self.has_nvidia {
-                    // 3x and 4x: NVIDIA's multi frame generation, RTX 50 cards' own (the driver's
-                    // DLSSG.MultiFrameCountMax; the layer keeps to it on any other card).
-                    let most: &[&str] = if rtx >= 5 { &["2", "3", "4"] } else { &["2"] };
+                    // 3x to 6x: NVIDIA's multi frame generation, RTX 50 cards' own (the driver's
+                    // DLSSG.MultiFrameCountMax; the layer keeps to it on any card).
+                    let most: &[&str] = if rtx >= 5 { &["2", "3", "4", "5", "6"] } else { &["2"] };
                     let note = if dlss_first { format!(" ({})", t("v_recommended")) } else { String::new() };
                     for &n in most {
                         v.push((format!("dlss {n}x"), format!("DLSS {n}×{note}")));
@@ -1480,7 +1522,7 @@ impl App {
             }
             "texture_detail" => vec![("full".into(), t("v_full")), ("1 level down".into(), t("v_1down")), ("2 levels down".into(), t("v_2down"))],
             "stream_budget" => std::iter::once(("default".to_owned(), t("v_default")))
-                .chain(["3977", "3500", "3000", "2800", "2500", "2200"].iter().map(|v| ((*v).to_owned(), format!("{v} MB"))))
+                .chain(play::STREAM_BUDGETS.iter().map(|v| ((*v).to_owned(), format!("{v} MB"))))
                 .collect(),
             "texture_upgrades" => std::iter::once(("default".to_owned(), t("v_upgrades_default")))
                 .chain(["10", "20", "40"].iter().map(|v| ((*v).to_owned(), (*v).to_owned())))
@@ -1491,13 +1533,31 @@ impl App {
                 .map(|v| ((*v).to_owned(), if *v == "1.0" { format!("{} ({})", self.num(v), t("v_sens_default")) } else { self.num(v) }))
                 .collect(),
             "audio_lock" => vec![("auto".into(), t("v_auto")), ("on".into(), t("v_on")), ("off".into(), t("v_off"))],
-            // The Display & Overlay chips' values, which no picker shows: listed so that a value F10
+            // The Overlay & Interface chips' values, which no picker shows: listed so that a value F10
             // picked is one the launcher offers ([`Self::take_f10_changes`]) and comes back to them.
             "overlay_style" => vec![("classic".into(), "Full".into()), ("wide".into(), "Medium".into()), ("mini".into(), "Small".into())],
-            "menu_style" => vec![("new".into(), "New".into()), ("modern".into(), "Modern".into())],
+            "menu_style" => vec![("new".into(), "Classic".into()), ("modern".into(), "MC Style".into())],
             _ => Vec::new(),
         };
         pairs.into_iter().unzip()
+    }
+
+    /// Whether FidelityFX Direct is offered: its library is here, or it is the choice already.
+    fn ditto(&self) -> bool {
+        play::has_dittosr(&self.s, self.root.layer.as_ref()) || self.s.get("upscaler").starts_with("dittosr ") || self.s.get("frame_generation").starts_with("ditto ")
+    }
+
+    /// Whether the chosen upscaler can run here (one of another family stands in for DLSS and
+    /// FidelityFX Direct); never for the game's own anti-aliasing.
+    fn upscaled(&self) -> bool {
+        let layer = self.root.layer.as_ref();
+        let fsr = play::has_fsr(layer);
+        match self.s.get("upscaler").split(' ').next() {
+            Some("dlss" | "default") => play::has_dlss(layer) || fsr,
+            Some("dittosr") => play::has_dittosr(&self.s, layer) || fsr,
+            Some("fsr") => fsr,
+            _ => false,
+        }
     }
 
     // ---- PLAY ----
@@ -1976,17 +2036,18 @@ impl App {
         let mut play = false;
         ctx.input(|i| {
             if i.modifiers.ctrl && !i.modifiers.alt {
-                let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5];
+                use egui::Key;
+                let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9, Key::Num0];
                 for (n, k) in keys.iter().enumerate() {
                     if i.key_pressed(*k) {
                         self.page = n;
                     }
                 }
                 if i.key_pressed(egui::Key::PageDown) {
-                    self.page = (self.page + 1) % PAGES.len();
+                    self.page = (self.page + 1) % PAGES;
                 }
                 if i.key_pressed(egui::Key::PageUp) {
-                    self.page = (self.page + PAGES.len() - 1) % PAGES.len();
+                    self.page = (self.page + PAGES - 1) % PAGES;
                 }
             } else if i.key_pressed(egui::Key::Enter) && !i.modifiers.any() {
                 play = true;
@@ -2009,9 +2070,8 @@ fn paint_text(ui: &egui::Ui, pos: egui::Pos2, anchor: Align2, s: &str, font: Fon
 /// the accent is kept for the active tab, primary buttons and status indicators only).
 fn head(ui: &mut egui::Ui, s: &str, first: bool) {
     if !first {
-        ui.add_space(14.0);
+        ui.add_space(8.0);
     }
-    ui.add_space(4.0);
     let text = s.to_uppercase();
     let font = cond(11.5);
     let tw = ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), font.clone(), c::sub()).size().x);
@@ -2022,37 +2082,62 @@ fn head(ui: &mut egui::Ui, s: &str, first: bool) {
     if line_x < rect.right() {
         p.hline(line_x..=rect.right(), rect.center().y, Stroke::new(1.0, c::line()));
     }
-    ui.add_space(4.0);
+}
+
+/// The room between two cards, over the row spacing.
+const CARD_GAP: f32 = 2.0;
+
+/// A card's frame: every card of every page has the same, and so the same edges.
+fn card_frame() -> egui::Frame {
+    egui::Frame::new().fill(c::card()).stroke(Stroke::new(1.0, c::card_line())).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::symmetric(14, 8))
+}
+
+/// What a card drew, for the tests: its title and the places of its frame, texts and control.
+#[cfg(test)]
+struct Drawn {
+    title: String,
+    card: Rect,
+    text: Rect,
+    control: Rect,
+}
+
+#[cfg(test)]
+thread_local! {
+    static DRAWN: std::cell::RefCell<Vec<Drawn>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// A content card: the title and note on top (full width, never squeezed by a wide control),
 /// and the control on its own full-width row below (for text fields, info rows and similar).
 fn card(ui: &mut egui::Ui, title: &str, note: &str, enabled: bool, control: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new()
-        .fill(c::card())
-        .stroke(Stroke::new(1.0, c::card_line()))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(14, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.vertical(|ui| {
-                ui.label(RichText::new(title).font(title_font()).color(if enabled { c::text() } else { c::dim() }));
-                if !note.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(note).font(desc()).color(c::sub())).wrap());
-                }
-                ui.add_space(4.0);
-                ui.add_enabled_ui(enabled, |ui| {
-                    ui.set_width(ui.available_width());
-                    control(ui);
-                });
+    let _drawn = card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.vertical(|ui| {
+            ui.label(RichText::new(title).font(title_font()).color(if enabled { c::text() } else { c::dim() }));
+            if !note.is_empty() {
+                ui.add(egui::Label::new(RichText::new(note).font(desc()).color(c::sub())).wrap());
+            }
+            let text = ui.min_rect();
+            ui.add_space(2.0);
+            let control = ui.add_enabled_ui(enabled, |ui| {
+                ui.set_width(ui.available_width());
+                control(ui);
             });
-        });
-    ui.add_space(5.0);
+            (text, control.response.rect)
+        })
+        .inner
+    });
+    #[cfg(test)]
+    DRAWN.with_borrow_mut(|d| d.push(Drawn { title: title.to_owned(), card: _drawn.response.rect, text: _drawn.inner.0, control: _drawn.inner.1 }));
+    ui.add_space(CARD_GAP);
 }
 
-/// A setting row: the label, description and `Why?` link in a left text column capped to leave
-/// room for the right control, and the control right-aligned on the same horizontal row.
-/// `control_w` is the width reserved for that control (toggle, dropdown or button group).
+/// The least room a setting's texts have beside its control: with less the control goes under them.
+const TEXT_ROOM: f32 = 250.0;
+
+/// A setting row: the label, description and `Why?` link on the left, and the control right-aligned
+/// and centred beside them, or right-aligned under them where it would leave them less than
+/// [`TEXT_ROOM`]. `control_w` is the width the control takes (toggle, dropdown or button group); it
+/// adds its widgets right to left.
 fn card_why(
     ui: &mut egui::Ui,
     title: &str,
@@ -2063,34 +2148,105 @@ fn card_why(
     control_w: f32,
     control: impl FnOnce(&mut egui::Ui),
 ) {
-    egui::Frame::new()
-        .fill(c::card())
-        .stroke(Stroke::new(1.0, c::card_line()))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(14, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let total_w = ui.available_width();
-            let gap = 24.0;
-            let left_w = (total_w - control_w - gap).max(160.0);
-            ui.horizontal(|ui| {
-                ui.allocate_ui_with_layout(vec2(left_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
-                    ui.set_width(left_w);
-                    ui.add(egui::Label::new(RichText::new(title).font(title_font()).color(if enabled { c::text() } else { c::dim() })).wrap());
-                    if !note.is_empty() {
-                        ui.add(egui::Label::new(RichText::new(note).font(desc()).color(c::sub())).wrap());
-                    }
-                    if !more.is_empty() {
-                        why_link(ui, title, why, more);
-                    }
-                });
-                let remaining = (total_w - left_w - ui.spacing().item_spacing.x).max(control_w);
-                ui.allocate_ui_with_layout(vec2(remaining, 0.0), Layout::right_to_left(Align::TOP), |ui| {
-                    ui.add_enabled_ui(enabled, |ui| control(ui));
-                });
-            });
-        });
-    ui.add_space(5.0);
+    const GAP: f32 = 24.0;
+    const ROW: f32 = 32.0;
+    let _drawn = card_frame().show(ui, |ui| {
+        let total = ui.available_width();
+        ui.set_width(total);
+        let beside = total - control_w - GAP >= TEXT_ROOM;
+        let top = ui.cursor().min;
+        // A title alone is less high than the control: in the row's middle.
+        let alone = beside && note.is_empty() && more.is_empty();
+        let title_h = ui.fonts_mut(|f| f.row_height(&title_font()));
+        let text_top = if alone { top.y + ((ROW - title_h) / 2.0).max(0.0) } else { top.y };
+        let text_room = Rect::from_min_size(pos2(top.x, text_top), vec2(if beside { total - control_w - GAP } else { total }, 10_000.0));
+        let mut texts = ui.new_child(egui::UiBuilder::new().max_rect(text_room).layout(Layout::top_down(Align::LEFT)));
+        texts.add(egui::Label::new(RichText::new(title).font(title_font()).color(if enabled { c::text() } else { c::dim() })).wrap());
+        if !note.is_empty() {
+            texts.add(egui::Label::new(RichText::new(note).font(desc()).color(c::sub())).wrap());
+        }
+        if !more.is_empty() {
+            why_link(&mut texts, title, why, more);
+        }
+        let text = texts.min_rect();
+        let room = if beside {
+            Rect::from_min_max(pos2(top.x + total - control_w, top.y), pos2(top.x + total, text.bottom().max(top.y + ROW)))
+        } else {
+            Rect::from_min_size(pos2(top.x, text.bottom() + 6.0), vec2(total, ROW))
+        };
+        let mut side = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(Layout::right_to_left(Align::Center)));
+        if !enabled {
+            side.disable();
+        }
+        control(&mut side);
+        let bottom = room.bottom().max(side.min_rect().bottom());
+        ui.allocate_rect(Rect::from_min_max(top, pos2(top.x + total, bottom)), Sense::hover());
+        (text, side.min_rect())
+    });
+    #[cfg(test)]
+    DRAWN.with_borrow_mut(|d| d.push(Drawn { title: title.to_owned(), card: _drawn.response.rect, text: _drawn.inner.0, control: _drawn.inner.1 }));
+    ui.add_space(CARD_GAP);
+}
+
+/// The font of a [`button`].
+fn button_font() -> FontId {
+    FontId::new(pt(10.5), FontFamily::Name("semibold".into()))
+}
+
+/// The width of a [`chip`] of `s`.
+fn chip_width(ui: &egui::Ui, s: &str, min_width: f32) -> f32 {
+    (ui.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), body(), c::text()).size().x) + 2.0 * ui.spacing().button_padding.x + 2.0).max(min_width)
+}
+
+/// The width of a [`button`] of `s`.
+fn button_width(ui: &egui::Ui, s: &str, min_width: f32) -> f32 {
+    (ui.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), button_font(), c::text()).size().x) + 2.0 * ui.spacing().button_padding.x + 2.0).ceil().max(min_width)
+}
+
+/// A setting row whose control is one or more buttons, all as wide as the widest: which was clicked.
+fn actions(ui: &mut egui::Ui, title: &str, note: &str, enabled: bool, labels: &[&str]) -> Option<usize> {
+    let w = labels.iter().map(|l| button_width(ui, l, 110.0)).fold(0.0, f32::max);
+    let gap = ui.spacing().item_spacing.x;
+    let mut hit = None;
+    card_why(ui, title, note, "", "", enabled, labels.len() as f32 * (w + gap) - gap, |ui| {
+        for (i, label) in labels.iter().enumerate().rev() {
+            if button(ui, label, false, w, 32.0).clicked() {
+                hit = Some(i);
+            }
+        }
+    });
+    hit
+}
+
+/// A row of tabs that is always one line: the padding of the tabs, then their font, gives way until
+/// all of them fit the width. The tab clicked, if any.
+fn tab_row(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<usize> {
+    const GAP: f32 = 6.0;
+    let n = labels.len() as f32;
+    let room = ui.available_width() - GAP * (n - 1.0) - 2.0;
+    let widths = |ui: &egui::Ui, font: &FontId| -> f32 { labels.iter().map(|l| ui.fonts_mut(|f| f.layout_no_wrap((*l).to_owned(), font.clone(), c::text()).size().x).ceil()).sum() };
+    let mut font = body();
+    while widths(ui, &font) + 2.0 * 6.0 * n > room && font.size > 8.0 {
+        font.size -= 0.5;
+    }
+    let pad = ((room - widths(ui, &font)) / (2.0 * n)).floor().clamp(2.0, 16.0);
+    let mut hit = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = GAP;
+        ui.spacing_mut().button_padding.x = pad;
+        for (i, label) in labels.iter().enumerate() {
+            let on = i == selected;
+            let tab = egui::Button::new(RichText::new(*label).font(font.clone()).color(if on { c::text() } else { c::sub() }))
+                .fill(c::field())
+                .stroke(Stroke::new(if on { 1.5 } else { 1.0 }, if on { c::accent() } else { c::field_line() }))
+                .corner_radius(CornerRadius::same(5))
+                .min_size(vec2(0.0, 32.0));
+            if ui.add(tab).clicked() {
+                hit = Some(i);
+            }
+        }
+    });
+    hit
 }
 
 /// "Why?" under a short note: a click opens the rest of what the note said, and closes it again.
@@ -2173,7 +2329,7 @@ fn picker(ui: &mut egui::Ui, id: &str, values: &[String], labels: &[String], cur
     let index = values.iter().position(|v| v == current);
     let shown = index.and_then(|i| labels.get(i).cloned()).unwrap_or_else(|| current.clone());
     let mut picked = index.unwrap_or(usize::MAX);
-    egui::ComboBox::from_id_salt(id).width(width).height(400.0).selected_text(RichText::new(shown).font(body())).show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt(id).width(width).height(400.0).truncate().selected_text(RichText::new(shown).font(body())).show_ui(ui, |ui| {
         for (i, l) in labels.iter().enumerate() {
             ui.selectable_value(&mut picked, i, RichText::new(l).font(body()));
         }
@@ -2199,7 +2355,7 @@ fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, height: f32
     } else {
         (if enabled { c::field() } else { c::field_off() }, Stroke::new(1.0, c::field_line()), if enabled { c::text() } else { c::dim() })
     };
-    let font = FontId::new(pt(10.5), FontFamily::Name("semibold".into()));
+    let font = button_font();
     let b = egui::Button::new(RichText::new(s).color(color).font(font))
         .fill(fill)
         .stroke(stroke)
@@ -2235,18 +2391,6 @@ fn banner(ui: &mut egui::Ui, s: &str, warn: bool) {
         paint_text(ui, pos2(left + 24.0, outer.center().y), Align2::CENTER_CENTER, if warn { "\u{E7BA}" } else { "\u{E946}" }, icon(11.0), if warn { c::warn() } else { c::sub() });
     });
     ui.add_space(4.0);
-}
-
-/// A sidebar block: 10 in from the sidebar's left and as wide as its navigation rows, laid out
-/// top down. A frame shown straight in a row lays its texts side by side, past the sidebar's edge.
-fn column(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
-        ui.add_space(10.0);
-        ui.vertical(|ui| {
-            ui.set_width((ui.available_width() - 10.0).max(120.0));
-            add(ui);
-        });
-    });
 }
 
 /// `s` with its end kept and a leading ellipsis where it was cut, to fit `max_w` in `font`:
@@ -2359,128 +2503,23 @@ impl App {
     fn console_picker_card(&mut self, ui: &mut egui::Ui) -> bool {
         let (values, labels) = self.choices("console");
         let mut cur = self.s.get("console").to_owned();
-        let desc = crate::profiles::get(&cur).map_or("", |p| p.description);
+        let mut desc = crate::profiles::get(&cur).map_or("", |p| p.description).to_owned();
+        if let Some(def) = crate::profiles::get(&cur).filter(|p| !p.hooks.is_empty()) {
+            let hooks: Vec<String> = def.hooks.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+            desc = format!("{desc} Preset over {}: {}.", def.base_console, hooks.join(", "));
+        }
         let mut changed = false;
-        card_why(ui, self.t("console"), desc, "", "", true, 270.0, |ui| {
+        card_why(ui, self.t("console"), &desc, "", "", true, 270.0, |ui| {
             changed = picker(ui, "console", &values, &labels, &mut cur, 250.0);
         });
         if changed {
-            self.s.set("console", cur.as_str());
-            self.apply_profile_hooks(&cur);
+            self.set_profile(&cur);
         }
         changed
     }
-    fn header(&mut self, ui: &mut egui::Ui) {
-        let rect = ui.max_rect();
-        let cy = rect.center().y;
-        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, c::line()));
 
-        // Left: subtle current page label & build version.
-        let page_title = self.t(PAGES[self.page].1).to_uppercase();
-        paint_text(ui, pos2(rect.left() + 24.0, cy), Align2::LEFT_CENTER, &page_title, cond(12.5), c::text());
-        let ver_text = match &self.check {
-            Check::New(r) => format!("v{}  ·  {}", self.root.version, fmt(self.t("upd_banner"), &[&r.version_text()])),
-            _ => format!("v{}", self.root.version),
-        };
-        let ver_col = if matches!(self.check, Check::New(_)) { c::accent() } else { c::dim() };
-        let tw = ui.fonts_mut(|f| f.layout_no_wrap(page_title, cond(12.5), c::text()).size().x);
-        paint_text(ui, pos2(rect.left() + 36.0 + tw, cy), Align2::LEFT_CENTER, &ver_text, small(), ver_col);
-
-        // Right: compact language picker and spaced uppercase quick navigation.
-        let mut lang_value = self.lang.code().to_owned();
-        let langs: Vec<String> = Lang::ALL.iter().map(|l| l.code().to_owned()).collect();
-        let names: Vec<String> = Lang::ALL.iter().map(|l| l.name().to_owned()).collect();
-        let lang_rect = Rect::from_min_size(pos2(rect.right() - 20.0 - 118.0, cy - 13.0), vec2(118.0, 26.0));
-        let mut changed = false;
-        ui.scope_builder(egui::UiBuilder::new().max_rect(lang_rect), |ui| {
-            changed = picker(ui, "ui_language", &langs, &names, &mut lang_value, 114.0);
-        })
-        .response
-        .on_hover_text(self.t("lang_tip"));
-        if changed {
-            self.s.set("ui_language", lang_value.as_str());
-            self.lang = App::lang_of(&lang_value);
-            if matches!(self.lang, Lang::ZhCn | Lang::ZhTw) {
-                fonts(ui.ctx(), true);
-            }
-            self.lang_arg = None;
-        }
-
-        let quick_tabs: [(&str, usize); 5] = [
-            ("HOME", 0),
-            ("QUALITY", 2),
-            ("MEMORY", 2),
-            ("MODS", 6),
-            ("TOOLS", 7),
-        ];
-        let nav_font = FontId::new(11.0, FontFamily::Name("semibold".into()));
-        let mut x = lang_rect.left() - 24.0;
-        for (label, target_page) in quick_tabs.iter().rev() {
-            let tracked = label.chars().map(|ch| ch.to_string()).collect::<Vec<_>>().join(" ");
-            let w = ui.fonts_mut(|f| f.layout_no_wrap(tracked.clone(), nav_font.clone(), c::text()).size().x);
-            let r = Rect::from_min_size(pos2(x - w - 12.0, cy - 13.0), vec2(w + 12.0, 26.0));
-            let resp = ui.interact(r, ui.scope_id().with(("top_nav", *label)), Sense::click());
-            let active = self.page == *target_page && *label != "MEMORY";
-            let col = if active {
-                c::white()
-            } else if resp.hovered() {
-                c::cyan_hover()
-            } else {
-                c::sub()
-            };
-            paint_text(ui, r.center(), Align2::CENTER_CENTER, &tracked, nav_font.clone(), col);
-            if active {
-                ui.painter().hline(r.left() + 6.0..=r.right() - 6.0, rect.bottom() - 1.5, Stroke::new(1.5, c::cyan()));
-            }
-            if resp.clicked() {
-                self.page = *target_page;
-                if *label == "MEMORY" {
-                    self.scroll_to_memory = true;
-                }
-            }
-            x = r.left() - 14.0;
-        }
-
-        // What setup lacks, named (the Status list's words), and a click leads to where it is
-        // put right; "Ready to play" when nothing lacks. The pill grows left from the quick
-        // tabs; a long text is cut to fit (the tooltip has all of it).
-        let t = ui.input(|i| i.time);
-        let missing = self.setup;
-        let full = match missing {
-            Some(m) => self.missing_text(m),
-            None => self.t("ready").to_owned(),
-        };
-        let room = x - 12.0 - (rect.left() + 340.0);
-        if room > 40.0 {
-            let label = crate::theme_fx::fit_text(ui, &full, &strong(), room.max(120.0));
-            let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), strong(), c::text()).size().x);
-            let w = tw + if missing.is_some() { 62.0 } else { 44.0 };
-            let pill = Rect::from_min_size(pos2(x - 12.0 - w, cy - 15.0), vec2(w, 30.0));
-            let resp = ui.interact(pill, ui.scope_id().with("pill"), if missing.is_some() { Sense::click() } else { Sense::hover() });
-            let p = ui.painter();
-            if let Some(m) = missing {
-                p.rect_filled(pill, CornerRadius::same(15), if resp.hovered() { c::accent_hover() } else { c::accent() });
-                p.circle_filled(pos2(pill.left() + 16.0, cy), 3.8, c::white());
-                paint_text(ui, pos2(pill.left() + 28.0, cy), Align2::LEFT_CENTER, &label, strong(), c::white());
-                crate::theme_fx::paint_chevron(ui.painter(), pos2(pill.right() - 18.0, cy), c::white());
-                let tip = self.t(if matches!(m, Missing::Game(_)) { "missing_tip_game" } else { "missing_tip" });
-                if resp.on_hover_text(format!("{full}\n{tip}")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    self.fix_setup();
-                }
-            } else {
-                p.rect_filled(pill, CornerRadius::same(15), c::card());
-                p.rect_stroke(pill, CornerRadius::same(15), Stroke::new(1.0, c::alpha(c::good(), 85)), StrokeKind::Inside);
-                crate::theme_fx::paint_pulse_dot(ui, pos2(pill.left() + 16.0, cy), c::good(), t);
-                paint_text(ui, pos2(pill.left() + 28.0, cy), Align2::LEFT_CENTER, &label, strong(), c::text());
-            }
-        }
-    }
-
-    /// Dora's top bar: the mark and wordmark, the divider, the five tabs, then the
-
-
-    /// The left sidebar: navigation, the console and bench profiles, and the language selector
-    /// fixed at the bottom. Game path, cache numbers and game actions live on the Library page.
+    /// The left sidebar: the emblem, the tools (what is no setting) and the language selector fixed at
+    /// the bottom. The settings are all in the tabs.
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
         ui.painter().vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0, c::line()));
@@ -2543,8 +2582,9 @@ impl App {
             });
         });
         ui.add_space(14.0);
-        // Primary navigation: a vertical stack (Ctrl+1-5 and PageUp/PageDown still cycle).
-        for (n, label) in ["Library", "Settings", "Mods", "PC Setup", "Logs"].iter().enumerate() {
+        // The tools: a vertical stack (Ctrl+8, 9 and 0, after the tabs' 1 to 7; PageUp/PageDown go through all).
+        for (i, (_, label, glyph)) in TOOLS.iter().enumerate() {
+            let n = TABS.len() + i;
             let active = self.page == n;
             ui.horizontal(|ui| {
                 ui.add_space(10.0);
@@ -2557,7 +2597,7 @@ impl App {
                     ui.painter().rect_filled(r, CornerRadius::same(5), c::nav_hover());
                 }
                 let col = if active { c::text() } else { c::sub() };
-                let glyph = PAGES[n].2.to_string();
+                let glyph = glyph.to_string();
                 paint_text(ui, pos2(r.left() + 16.0, r.center().y), Align2::CENTER_CENTER, &glyph, icon(13.0), col);
                 paint_text(
                     ui,
@@ -2573,29 +2613,6 @@ impl App {
             });
             ui.add_space(2.0);
         }
-        ui.add_space(14.0);
-        // Profile dropdown: Series S/X keep existing behaviour; PS5 Pro/Performance apply presets.
-        column(ui, |ui| {
-            ui.label(RichText::new("Profile").font(small()).color(c::dim()));
-            let room = ui.available_width();
-            let (values, labels) = self.choices("console");
-            let mut profile = self.s.get("console").to_owned();
-            if picker(ui, "console", &values, &labels, &mut profile, room) {
-                self.set_profile(&profile);
-            }
-        });
-        ui.add_space(10.0);
-        // The bench profile as a compact dropdown.
-        column(ui, |ui| {
-            ui.label(RichText::new("Bench profile").font(small()).color(c::dim()));
-            let room = ui.available_width();
-            let mut bench = self.s.get("bench_mode").to_owned();
-            let values: Vec<String> = ["off", "series-s", "series-x"].iter().map(|s| (*s).to_owned()).collect();
-            let labels: Vec<String> = ["Off", "Series S", "Series X"].iter().map(|s| (*s).to_owned()).collect();
-            if picker(ui, "bench_mode", &values, &labels, &mut bench, room) {
-                self.s.set("bench_mode", &bench);
-            }
-        });
     }
 
     /// Starts counting the on-disk shader cache (files and megabytes) on a worker thread, so a
@@ -2649,60 +2666,39 @@ impl App {
         self.cache_mb = None;
     }
 
-    /// Settings: four clean sub-tabs - Profiles, Display & Overlay, Launch, Advanced.
-    fn page_settings(&mut self, ui: &mut egui::Ui) {
-        let tabs = ["Profiles", "Display & Overlay", "Launch", "Advanced"];
-        ui.horizontal_wrapped(|ui| {
-            for (i, label) in tabs.iter().enumerate() {
-                if chip(ui, label, self.settings_tab == i, 140.0, 32.0).clicked() {
-                    self.settings_tab = i;
+    /// The page of tab `n`: the launcher's cards with F10's options of the same sections among them, then
+    /// F10's other sections of its group.
+    fn page_tab(&mut self, ui: &mut egui::Ui, n: usize) {
+        self.opts.placed.clear();
+        self.opts.shown.clear();
+        match n {
+            1 => self.settings_display(ui),
+            PERFORMANCE => self.settings_performance(ui),
+            3 => self.settings_picture(ui),
+            4 => self.settings_input(ui),
+            5 => self.settings_overlay(ui),
+            _ => {
+                let parts = [self.t("adv_game"), self.t("adv_launcher")];
+                if let Some(part) = tab_row(ui, &parts, usize::from(self.adv_launcher)) {
+                    self.adv_launcher = part == 1;
                 }
+                ui.add_space(4.0);
+                if self.adv_launcher {
+                    self.settings_launcher(ui);
+                    return;
+                }
+                self.settings_advanced(ui);
             }
-        });
-        ui.add_space(10.0);
-        match self.settings_tab {
-            0 => self.settings_profiles(ui),
-            1 => self.settings_display_overlay(ui),
-            2 => self.settings_launch(ui),
-            _ => self.settings_advanced(ui),
+        }
+        if let Some((_, _, Some(group))) = TABS.get(n) {
+            self.page_options(ui, group);
         }
     }
 
-    /// Profiles tab: Console/Profile dropdown with dynamic subtitle, active preset summary and
-    /// the explicit Allow Gate Violations override (default Off, Performance only).
-    fn settings_profiles(&mut self, ui: &mut egui::Ui) {
-        head(ui, "Profiles", true);
-        self.console_picker_card(ui);
-        let id = self.s.get("console").to_owned();
-        if let Some(def) = crate::profiles::get(&id) {
-            let mut parts: Vec<String> = Vec::new();
-            for (k, v) in def.hooks {
-                parts.push(format!("{k}: {v}"));
-            }
-            let mut summary = format!("Base console: {}. ", def.base_console);
-            if parts.is_empty() {
-                summary.push_str("No preset overrides.");
-            } else {
-                summary.push_str("Preset: ");
-                summary.push_str(&parts.join("  |  "));
-            }
-            if def.id == "performance" {
-                summary.push_str(". Allow Gate Violations: ");
-                summary.push_str(if self.s.on("allow_gate_violations") {
-                    "ON (preset hooks only; non-parity tag)"
-                } else {
-                    "OFF (parity)"
-                });
-            }
-            let title = format!("Active profile: {}", def.label);
-            card(ui, &title, &summary, true, |_ui| {});
-        }
-        self.profile_card(ui);
-    }
-
-    /// Display & Overlay tab: overlay style, theme chips, language choices and display/quality.
-    fn settings_display_overlay(&mut self, ui: &mut egui::Ui) {
-        head(ui, "Display & Overlay", true);
+    /// Overlay tab: the performance panel, the menu's look, languages and button icons.
+    fn settings_overlay(&mut self, ui: &mut egui::Ui) {
+        head(ui, self.t("set_overlay"), true);
+        self.toggle_card(ui, "perf_panel", "perf", "perf_note", true);
         {
             // As the game takes it: `steam`, Medium's value until 0.3.6-beta, is Medium here too.
             let style_now = play::overlay_style_of(self.s.get("overlay_style"));
@@ -2731,12 +2727,45 @@ impl App {
                 },
             );
         }
+        self.f10_here(ui, &["look.section.panels", "look.section.panel_small"]);
+        {
+            let menu_style_now = self.s.get("menu_style").to_owned();
+            let set_style = &mut self.s;
+            card_why(
+                ui,
+                "Menu style",
+                "The look of the F10 menu: Classic (dark card with round corners) or MC Style (square stone blocks and pixel letters).",
+                "",
+                "",
+                true,
+                350.0,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        if chip(ui, "MC Style", menu_style_now == "modern", 110.0, 32.0).clicked() {
+                            set_style.set("menu_style", "modern");
+                        }
+                        if chip(ui, "Classic", menu_style_now != "modern", 110.0, 32.0).clicked() {
+                            set_style.set("menu_style", "new");
+                        }
+                    });
+                },
+            );
+        }
+        self.picker_card(ui, "language", "game_language", "game_language_note", true);
+        self.picker_card(ui, "prompts", "prompts", "prompts_note", true);
+        self.f10_here(ui, &["look.section.language"]);
+    }
+
+    /// Advanced tab, the launcher's settings: its window, updates, the shader cache's folder, saves and
+    /// backups, the add-ons it starts, and variables and arguments for the game.
+    fn settings_launcher(&mut self, ui: &mut egui::Ui) {
+        head(ui, self.t("grp_launcher"), true);
         {
             let theme_now = self.theme().to_owned();
             let themes: Vec<(String, String)> = crate::theme::catalogue().iter().map(|e| (e.id.clone(), e.name.clone())).collect();
             let (theme_title, theme_note) = (self.t("t_theme").to_owned(), self.t("t_theme_note").to_owned());
             let set_theme = &mut self.s;
-            card_why(ui, &theme_title, &theme_note, "", "", true, 476.0, |ui| {
+            card_why(ui, &theme_title, &theme_note, "", "", true, themes.len() as f32 * 118.0 - 8.0, |ui| {
                 ui.horizontal(|ui| {
                     // Added right to left so the row keeps the catalogue's left-to-right order.
                     for (id, name) in themes.iter().rev() {
@@ -2747,132 +2776,66 @@ impl App {
                 });
             });
         }
-        {
-            let menu_style_now = self.s.get("menu_style").to_owned();
-            let set_style = &mut self.s;
-            card_why(
-                ui,
-                "Menu style",
-                "F10 renderer shared with settings.ini: New (GDI centered card) or Modern (pure-Rust centered card).",
-                "",
-                "",
-                true,
-                350.0,
-                |ui| {
-                    ui.horizontal(|ui| {
-                        if chip(ui, "Modern", menu_style_now == "modern", 110.0, 32.0).clicked() {
-                            set_style.set("menu_style", "modern");
-                        }
-                        if chip(ui, "New", menu_style_now != "modern", 110.0, 32.0).clicked() {
-                            set_style.set("menu_style", "new");
-                        }
-                    });
-                },
-            );
+        self.toggle_card(ui, "close_on_play", "close_on_play", "", true);
+        self.toggle_card(ui, "tray", "t_tray", "t_tray_note", true);
+        self.page_tools(ui, 1);
+        self.saves_section(ui);
+        head(ui, self.t("grp_preload"), false);
+        self.toggle_card(ui, "rpc", "m_rpc_auto", "m_rpc_note", true);
+        self.toggle_card(ui, "owned_dlc", "m_owned_dlc", "m_owned_dlc_note", true);
+        head(ui, self.t("grp_extra"), false);
+        let field = |ui: &mut egui::Ui, text: &mut String| {
+            ui.add_sized(vec2(ui.available_width(), 32.0), egui::TextEdit::singleline(text).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0))).changed()
+        };
+        let mut extra = self.s.get("extra").to_owned();
+        card(ui, self.t("extra_title"), self.t("extra"), true, |ui| {
+            field(ui, &mut extra);
+        });
+        self.s.set("extra", extra.trim());
+        let mut args = self.s.get("custom_args").to_owned();
+        let mut changed = false;
+        card(ui, "Custom launch args", "Extra mothercore.exe arguments, split on whitespace.", true, |ui| changed = field(ui, &mut args));
+        if changed {
+            self.s.set("custom_args", &args);
         }
-        self.picker_card(ui, "language", "game_language", "game_language_note", true);
-        self.picker_card(ui, "prompts", "prompts", "prompts_note", true);
-        self.page_display(ui);
-        self.page_quality(ui);
+        head(ui, self.t("t_reset"), false);
+        if actions(ui, self.t("t_reset"), self.t("t_reset_note"), true, &[self.t("b_reset")]).is_some() {
+            self.ask(self.t("m_reset"), Kind::Question, Then::Reset);
+        }
+        if actions(ui, self.t("t_page"), self.t("t_page_note"), true, &[self.t("b_open")]).is_some() {
+            paths::open(paths::REPO_URL);
+        }
     }
 
-    /// Launch tab: Game folder (Browse/Find game), close-on-play, Bench profile, custom args.
-    fn settings_launch(&mut self, ui: &mut egui::Ui) {
-        head(ui, "Launch", true);
-        let folder_title = self.t("game_folder").to_owned();
-        let browse_desc = self.t("browse_desc").to_owned();
-        let browse_label = self.t("browse").to_owned();
-        let mut dir = self.s.get("game_dir").to_owned();
-        let mut browse = false;
-        let mut find_game = false;
-        let mut field = None;
-        let lacks_folder = matches!(self.setup, Some(Missing::Game(_)));
-        let game_note = if lacks_folder { "No usable game executable in this folder." } else { "The folder with your game executable (your own copy of the game)." };
-        card(ui, &folder_title, game_note, true, |ui| {
-            ui.horizontal(|ui| {
-                let bw = ui.fonts_mut(|f| f.layout_no_wrap(browse_label.clone(), body(), c::text()).size().x) + 36.0;
-                let fw = ui.fonts_mut(|f| f.layout_no_wrap("Find game".to_owned(), body(), c::text()).size().x) + 36.0;
-                field = Some(ui.add_sized(vec2((ui.available_width() - bw - fw - 20.0).max(120.0), 32.0), egui::TextEdit::singleline(&mut dir).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0))));
-                browse = button(ui, &browse_label, false, bw, 32.0).clicked();
-                find_game = button(ui, "Find game", false, fw, 32.0).clicked();
-            });
-        });
-        let typing = field.as_ref().is_some_and(egui::Response::has_focus);
-        self.s.set("game_dir", if typing { dir.as_str() } else { dir.trim_end_matches('\\') });
-        if browse && self.folder_rx.is_none() {
-            let (tx, rx) = channel();
-            let start = dir.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(paths::pick_folder(&browse_desc, &start, false));
-            });
-            self.folder_rx = Some((rx, "game_dir"));
-        }
-        if find_game && self.folder_rx.is_none() {
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(crate::paths::find_game());
-            });
-            self.folder_rx = Some((rx, "game_dir"));
-        }
-        self.toggle_card(ui, "close_on_play", "close_on_play", "", true);
-        // Bench profile dropdown.
+    /// Advanced tab, the game's part: the console profile and its gates, the start, and the experimental,
+    /// processor and diagnostics switches; F10's own follow.
+    fn settings_advanced(&mut self, ui: &mut egui::Ui) {
+        head(ui, "Profiles", true);
+        self.console_picker_card(ui);
+        self.profile_card(ui);
+        self.toggle_card(ui, "skip_intro", "skip_intro", "skip_intro_note", true);
+        self.page_advanced(ui);
+    }
+
+    /// Home: the launch-only bench console.
+    fn bench_card(&mut self, ui: &mut egui::Ui) {
         let mut bench = self.s.get("bench_mode").to_owned();
         let values: Vec<String> = ["off", "series-s", "series-x"].iter().map(|s| (*s).to_owned()).collect();
         let labels: Vec<String> = ["Off", "Series S", "Series X"].iter().map(|s| (*s).to_owned()).collect();
-        let mut bench_changed = false;
-        card_why(ui, "Bench profile", "Launch-only console override for benchmark passes; leaves the saved Console profile unchanged.", "", "", true, 240.0, |ui| {
-            bench_changed = picker(ui, "bench_mode", &values, &labels, &mut bench, 220.0);
+        let mut changed = false;
+        card_why(ui, "Bench profile", "Launch-only console override for benchmark passes; leaves the saved Console profile unchanged.", "", "", true, 270.0, |ui| {
+            changed = picker(ui, "bench_mode", &values, &labels, &mut bench, 250.0);
         });
-        if bench_changed {
+        if changed {
             self.s.set("bench_mode", &bench);
         }
-        // Custom launch args: label/description on top, full-width field below.
-        {
-            let mut args = self.s.get("custom_args").to_owned();
-            let mut changed = false;
-            card(ui, "Custom launch args", "Extra mothercore.exe arguments, split on whitespace.", true, |ui| {
-                changed = ui.add(egui::TextEdit::singleline(&mut args).desired_width(f32::INFINITY)).changed();
-            });
-            if changed {
-                self.s.set("custom_args", &args);
-            }
-        }
-        self.page_controls(ui);
     }
 
-    /// Advanced tab: diagnostics/logging toggles, pagefile info, experimental flags, game and
-    /// launcher maintenance.
-    fn settings_advanced(&mut self, ui: &mut egui::Ui) {
-        head(ui, "Advanced", true);
-        let hw = self.hw.clone();
-        let (ram, pagefile, vram) = match &hw {
-            Some(h) => (
-                format!("{:.1} GB", h.ram_gb),
-                format!("{:.1} of {:.1} GB free", h.pagefile_avail_gb, h.pagefile_total_gb),
-                format!("{:.1} GB", h.vram_gb),
-            ),
-            None => ("Probing...".to_owned(), "Probing...".to_owned(), "Probing...".to_owned()),
-        };
-        card(ui, "Memory & pagefile", "System memory, pagefile headroom and video memory read from this PC.", true, |ui| {
-            for (cap, val) in [("System RAM", ram.as_str()), ("Pagefile", pagefile.as_str()), ("VRAM", vram.as_str())] {
-                ui.horizontal(|ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(RichText::new(cap).font(desc()).color(c::dim()));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(val).font(body()).color(c::text()));
-                    });
-                });
-            }
-        });
-        self.page_advanced(ui);
-        self.page_options(ui);
-        self.page_tools(ui, 1);
-    }
-
-    /// Dora's PC Setup tab: what the PC has (from the hardware probe), then the
+    /// Dora's PC Setup page: what the PC has (from the hardware probe), then the
     /// memory/cache diagnostics from Tools.
     fn page_pcsetup(&mut self, ui: &mut egui::Ui) {
         fn row(ui: &mut egui::Ui, cap: &str, val: &str, col: egui::Color32) {
+            ui.spacing_mut().interact_size.y = 20.0;
             ui.horizontal(|ui| {
                 ui.label(RichText::new(cap.to_owned()).font(desc()).color(c::dim()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3017,68 +2980,7 @@ impl App {
         self.page_tools(ui, 0);
     }
 
-    fn nav(&mut self, ui: &mut egui::Ui) {
-        let rect = ui.max_rect();
-        let p = ui.painter();
-        p.vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0, c::line()));
-
-        // Top: Mothercore logo emblem with ready/setup dot.
-        let logo_center = pos2(rect.center().x, rect.top() + 34.0);
-        if let Some(tex) = &self.textures {
-            crate::theme_fx::paint_rail_logo(ui, &tex.logo, logo_center, 38.0, self.setup.is_none());
-        }
-        let logo_r = Rect::from_center_size(logo_center, vec2(44.0, 44.0));
-        let logo_tip = match self.setup {
-            Some(m) => self.missing_text(m),
-            None => self.t("ready").to_owned(),
-        };
-        if ui.interact(logo_r, ui.scope_id().with("rail_logo"), Sense::click()).on_hover_text(logo_tip).clicked() {
-            if self.setup.is_some() {
-                self.fix_setup();
-            } else {
-                self.page = 0;
-            }
-        }
-
-        // Main icon stack (pages 0..=4 + 6) and bottom utility stack (pages 5, 7).
-        let mid_pages = [0usize, 1, 2, 3, 4, 6];
-        let bot_pages = [5usize, 7];
-
-        let mut draw_icon = |n: usize, cy: f32| {
-            let (_, key, glyph) = PAGES[n];
-            let r = Rect::from_center_size(pos2(rect.center().x, cy), vec2(44.0, 38.0));
-            let tip = format!("{}  (Ctrl+{})", self.t(key), n + 1);
-            let resp = ui.interact(r, ui.scope_id().with(("nav", n)), Sense::click()).on_hover_text(tip);
-            if resp.clicked() {
-                self.page = n;
-            }
-            let sel = self.page == n;
-            let p = ui.painter();
-            if sel {
-                p.rect_filled(r, CornerRadius::same(8), c::nav_sel());
-                p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, Color32::from_rgba_unmultiplied(232, 69, 124, 65)), StrokeKind::Inside);
-                let bar = Rect::from_min_size(pos2(rect.left() + 1.0, r.top() + 8.0), vec2(2.5, r.height() - 16.0));
-                p.rect_filled(bar, CornerRadius::same(2), c::cyan());
-            } else if resp.hovered() {
-                p.rect_filled(r, CornerRadius::same(8), c::nav_hover());
-            }
-            let col = if sel { c::white() } else if resp.hovered() { c::cyan_hover() } else { c::dim() };
-            paint_text(ui, r.center(), Align2::CENTER_CENTER, &glyph.to_string(), icon(13.5), col);
-        };
-
-        let start_y = rect.top() + 92.0;
-        for (i, &n) in mid_pages.iter().enumerate() {
-            draw_icon(n, start_y + i as f32 * 46.0);
-        }
-
-        let div_y = rect.bottom() - 108.0;
-        ui.painter().hline(rect.left() + 18.0..=rect.right() - 18.0, div_y, Stroke::new(1.0, c::line()));
-        for (i, &n) in bot_pages.iter().enumerate() {
-            draw_icon(n, rect.bottom() - 78.0 + i as f32 * 44.0);
-        }
-    }
-
-    fn footer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, nav_w: f32) {
+    fn footer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let rect = ui.max_rect();
         let cy = rect.center().y;
         ui.painter().hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, c::line()));
@@ -3121,14 +3023,6 @@ impl App {
                                 self.play(ctx, 0);
                             }
                             ui.separator();
-                            let current_profile = self.s.get("console").to_owned();
-                            for (id, label) in [("series-s", "Series S"), ("series-x", "Series X"), ("ps5-pro", "PS5 Pro"), ("performance", "Performance")] {
-                                if ui.selectable_label(current_profile == id, label).clicked() {
-                                    self.set_profile(id);
-                                    ui.close();
-                                }
-                            }
-                            ui.separator();
                             if ui.button("Open logs folder").clicked() {
                                 ui.close();
                                 if let Some(l) = self.root.layer.clone() {
@@ -3139,7 +3033,7 @@ impl App {
                             }
                             if ui.button("Logs & diagnostics").clicked() {
                                 ui.close();
-                                self.page = 4;
+                                self.page = LOGS;
                             }
                         })
                         .0
@@ -3172,34 +3066,13 @@ impl App {
         ui.painter().line_segment([pos2(cx - 4.0, cy_glyph - 2.0), pos2(cx, cy_glyph + 2.0)], glyph);
         ui.painter().line_segment([pos2(cx, cy_glyph + 2.0), pos2(cx + 4.0, cy_glyph - 2.0)], glyph);
 
-        let mut close = self.s.on("close_on_play");
-        let cap = self.t("close_on_play");
-        let cap_w = ui.fonts_mut(|f| f.layout_no_wrap(cap.to_owned(), body(), c::text()).size().x);
-        let tx = rect.left() + nav_w + 20.0;
-        let tr = Rect::from_min_size(pos2(tx, cy - 15.0), vec2(44.0 + 12.0 + cap_w + 4.0, 30.0));
-        let resp = ui.interact(tr, ui.scope_id().with("close_on_play"), Sense::click());
-        if resp.clicked() {
-            close = !close;
-        }
-        let sw = Rect::from_min_size(pos2(tr.left() + 2.0, cy - 10.0), vec2(38.0, 20.0));
-        let p = ui.painter();
-        if close {
-            p.rect_filled(sw, CornerRadius::same(10), if resp.hovered() { c::cyan_hover() } else { c::cyan() });
-            p.circle_filled(pos2(sw.right() - 10.0, cy), 6.0, c::base());
-        } else {
-            p.rect_stroke(sw, CornerRadius::same(10), Stroke::new(1.2, if resp.hovered() { c::cyan() } else { c::field_line() }), StrokeKind::Inside);
-            p.circle_filled(pos2(sw.left() + 10.0, cy), 6.0, if resp.hovered() { c::text() } else { c::sub() });
-        }
-        paint_text(ui, pos2(sw.right() + 10.0, cy), Align2::LEFT_CENTER, cap, desc(), c::sub());
-        self.s.set("close_on_play", if close { "on" } else { "off" });
-
         // Status indicator and the Enter keycap left of PLAY, both only where the row has
-        // room for them (the toggle's caption, the status and the keycap must not collide).
+        // room for them.
         let t = ui.input(|i| i.time);
         let kw = ui.fonts_mut(|f| f.layout_no_wrap("Enter".to_owned(), small(), c::sub()).size().x) + 16.0;
         let key = Rect::from_min_size(pos2(play_rect.left() - 12.0 - kw, cy - 11.0), vec2(kw, 22.0));
         let ok = self.setup.is_none();
-        let dot_pos = pos2(tr.right() + 18.0, cy);
+        let dot_pos = pos2(rect.left() + 28.0, cy);
         let status_w = if ok { 150.0 } else { 120.0 };
         if dot_pos.x + 12.0 + status_w + 12.0 < key.left() {
             if ok {
@@ -3246,7 +3119,7 @@ impl App {
             );
             match action {
                 crate::theme_fx::HomeAction::OpenMemory => {
-                    self.page = 1;
+                    self.page = PERFORMANCE;
                     self.scroll_to_memory = true;
                 }
                 crate::theme_fx::HomeAction::Fix => self.fix_setup(),
@@ -3272,7 +3145,8 @@ impl App {
             let gap = 8.0_f32;
             let w = ((ui.available_width() - 2.0 * gap) / 3.0).max(80.0);
             let value_font = FontId::new(pt(11.0), FontFamily::Name("semibold".into()));
-            let inner_w = (w - 28.0).max(20.0);
+            // The frame's margins and its line, both sides.
+            let inner_w = (w - 30.0).max(20.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for (cap, val) in [
@@ -3350,7 +3224,7 @@ impl App {
                 self.start_preload();
             }
         }
-        head(ui, self.t("grp_game"), true);
+        head(ui, self.t("grp_game"), false);
         // The game folder: a field and Browse.
         let mut dir = self.s.get("game_dir").to_owned();
         let mut browse = false;
@@ -3359,23 +3233,23 @@ impl App {
         // Outlined in the accent while this is what setup lacks.
         let lacks_folder = matches!(self.setup, Some(Missing::Game(_)));
         let line = if lacks_folder { c::accent() } else { c::card_line() };
-        let folder = egui::Frame::new().fill(c::card()).stroke(Stroke::new(1.0, line)).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+        let folder = card_frame().stroke(Stroke::new(1.0, line)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new(self.t("game_folder")).font(title_font()));
                 ui.add_space(14.0);
                 ui.label(RichText::new(self.t("browse_desc")).font(desc()).color(c::sub()));
             });
-            ui.add_space(6.0);
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
-                let bw = ui.fonts_mut(|f| f.layout_no_wrap(self.t("browse").to_owned(), body(), c::text()).size().x) + 36.0;
-                let fw = ui.fonts_mut(|f| f.layout_no_wrap("Find game".to_owned(), body(), c::text()).size().x) + 36.0;
+                let bw = button_width(ui, self.t("browse"), 0.0);
+                let fw = button_width(ui, "Find game", 0.0);
                 field = Some(ui.add_sized(vec2(ui.available_width() - bw - fw - 20.0, 32.0), egui::TextEdit::singleline(&mut dir).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0))));
                 browse = button(ui, self.t("browse"), false, bw, 32.0).clicked();
                 find_game = button(ui, "Find game", false, fw, 32.0).clicked();
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(CARD_GAP);
         let typing = field.as_ref().is_some_and(egui::Response::has_focus);
         // Sent here by the header's pill or the hero's note: the field in view, the cursor in it.
         if self.goto == Some(Goto::GameFolder) {
@@ -3414,12 +3288,7 @@ impl App {
             ),
             None => self.t("reco_wait").to_owned(),
         };
-        let mut reco = false;
-        let has_hw = self.hw.is_some();
-        card(ui, self.t("reco"), &note, true, |ui| {
-            ui.add_enabled_ui(has_hw, |ui| reco = button(ui, self.t("b_reco"), false, 120.0, 32.0).clicked());
-        });
-        if reco {
+        if actions(ui, self.t("reco"), &note, self.hw.is_some(), &[self.t("b_reco")]).is_some() {
             self.recommend(false, false);
         }
         if let Check::New(r) = &self.check {
@@ -3429,16 +3298,10 @@ impl App {
             }
             let b = fmt(self.t("b_update"), &[&r.version_text()]);
             let url = r.notes_url();
-            let (mut go, mut notes) = (false, false);
-            card(ui, &title, self.t("home_upd_note"), self.task.is_none(), |ui| {
-                go = button(ui, &b, false, 120.0, 32.0).clicked();
-                notes = button(ui, self.t("b_notes"), false, 120.0, 32.0).clicked();
-            });
-            if notes {
-                paths::open(&url);
-            }
-            if go {
-                self.on_update();
+            match actions(ui, &title, self.t("home_upd_note"), self.task.is_none(), &[&b, self.t("b_notes")]) {
+                Some(0) => self.on_update(),
+                Some(_) => paths::open(&url),
+                None => {}
             }
         }
         // A driver of the card older than half a year: said, with the maker's page, until the
@@ -3448,16 +3311,10 @@ impl App {
             && self.s.get("driver_dismissed") != d.version
         {
             let note = fmt(self.t("drv_old_note"), &[&d.month_year(), &d.version]);
-            let (mut open, mut dismiss) = (false, false);
-            card(ui, self.t("drv_old"), &note, true, |ui| {
-                open = button(ui, self.t("b_driver"), false, 120.0, 32.0).clicked();
-                dismiss = button(ui, self.t("b_driver_dismiss"), false, 120.0, 32.0).clicked();
-            });
-            if open {
-                paths::open(d.page);
-            }
-            if dismiss {
-                self.s.set("driver_dismissed", d.version.as_str());
+            match actions(ui, self.t("drv_old"), &note, true, &[self.t("b_driver"), self.t("b_driver_dismiss")]) {
+                Some(0) => paths::open(d.page),
+                Some(_) => self.s.set("driver_dismissed", d.version.as_str()),
+                None => {}
             }
         }
         // Windows holding the PC below its speed (battery saver, the battery, a saving plan or
@@ -3468,12 +3325,14 @@ impl App {
         if let Some(why) = self.power.1 {
             banner(ui, &fmt(self.t("power_note"), &[self.t(why)]), true);
         }
-        self.console_picker_card(ui);
-        self.profile_card(ui);
-        self.picker_card(ui, "language", "game_language", "game_language_note", true);
-        self.picker_card(ui, "prompts", "prompts", "prompts_note", true);
-        self.toggle_card(ui, "skip_intro", "skip_intro", "skip_intro_note", true);
-        self.saves_section(ui);
+        // The profile named, with the way to where it is chosen.
+        let profile = format!("{}: {}", self.t("console"), self.profile_label());
+        let about = crate::profiles::get(self.s.get("console")).map_or("", |p| p.description);
+        if actions(ui, &profile, about, true, &[self.t("b_change")]).is_some() {
+            self.page = ADVANCED;
+            self.adv_launcher = false;
+        }
+        self.bench_card(ui);
         let status_top = ui.cursor().top();
         head(ui, self.t("grp_status"), false);
         self.status(ui);
@@ -3575,7 +3434,7 @@ impl App {
         }
         let busy = self.task.is_some();
         let mut get: Option<deps::Set> = None;
-        egui::Frame::new().fill(c::card()).stroke(Stroke::new(1.0, c::card_line())).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::symmetric(16, 6)).show(ui, |ui| {
+        egui::Frame::new().fill(c::card()).stroke(Stroke::new(1.0, c::card_line())).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::symmetric(14, 6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let name_w = rows.iter().map(|r| ui.fonts_mut(|f| f.layout_no_wrap(self.t(r.0).to_owned(), body(), c::text()).size().x)).fold(0.0, f32::max) + 24.0;
             for (key, dot, value, tip, set) in &rows {
@@ -3627,7 +3486,8 @@ impl App {
         }
     }
 
-    fn page_display(&mut self, ui: &mut egui::Ui) {
+    /// Display & Scaling tab: the window, HDR and the upscaler.
+    fn settings_display(&mut self, ui: &mut egui::Ui) {
         head(ui, self.t("grp_window"), true);
         self.picker_card(ui, "window_mode", "window", "window_note", true);
         if system::displays().len() > 1 || self.s.get("monitor") != "primary" {
@@ -3635,26 +3495,50 @@ impl App {
         }
         self.picker_card(ui, "resolution", "resolution", "resolution_note", true);
         self.toggle_card(ui, "screen_size", "screen", "screen_note", true);
-        head(ui, self.t("grp_frame"), false);
-        // The cap: any whole number of frames a second. 30 and 60 are chips; any other number is
-        // typed, dragged or stepped one by one in a field that shows beside them while it is the
-        // cap, or once Custom is clicked: the number is shown by one control at a time, not by a
-        // chip and a field both.
-        let mut rate = play::frame_rate(self.s.get("frame_rate"));
+        self.toggle_card(ui, "hdr", "hdr", "hdr_note", true);
+        self.f10_here(ui, &["look.section.output", "look.section.hdr"]);
+        self.page_upscaler(ui);
+        self.f10_here(ui, &["look.section.upscaler"]);
+    }
+
+    /// Performance tab: frames, frame generation, the card's memory and the pipelines.
+    fn settings_performance(&mut self, ui: &mut egui::Ui) {
+        head(ui, self.t("rate"), true);
+        // The cap: any whole number of frames a second. Default (the game's own rate), 30,
+        // 40 and 60 are chips; any other number is typed, dragged or stepped one by one in a field
+        // that shows beside them while it is the cap, or once Custom is clicked: the number is shown
+        // by one control at a time, not by a chip and a field both.
+        let saved = play::rate_choice(self.s.get("frame_rate"));
+        let mut rate = saved.unwrap_or(60);
         let mut custom = self.rate_custom || ![30, 40, 60].contains(&rate);
+        let mut own = saved.is_none() && !custom;
         let custom_label = self.t("rate_custom");
-        card_why(ui, self.t("rate"), self.t("rate_note"), self.more("rate_note"), self.t("why"), true, 430.0, |ui| {
+        let own_label = self.t("v_default");
+        let chips = chip_width(ui, own_label, 0.0) + chip_width(ui, custom_label, 0.0) + 3.0 * chip_width(ui, "60", 44.0) + 4.0 * 8.0;
+        let room = chips + if custom { 8.0 + 2.0 * 46.0 + 90.0 + 4.0 * 8.0 } else { 0.0 };
+        // The least window with long words (Russian): the chips give up padding.
+        let tight = room > ui.available_width() - 30.0;
+        card_why(ui, self.t("rate"), self.t("rate_note"), self.more("rate_note"), self.t("why"), true, room, |ui| {
+            if tight {
+                ui.spacing_mut().button_padding.x = 8.0;
+            }
             // One horizontal row, right-aligned against the card edge. (The row comes before the
-            // right region, so chips are added right to left to read 30, 40, 60, Custom.)
+            // right region, so chips are added right to left to read Default, 30, 40, 60, Custom.)
             ui.horizontal(|ui| {
                 if chip(ui, custom_label, custom, 0.0, 32.0).clicked() {
                     custom = true;
+                    own = false;
                 }
                 for v in [60, 40, 30] {
-                    if chip(ui, &v.to_string(), rate == v && !custom, 44.0, 32.0).clicked() {
+                    if chip(ui, &v.to_string(), rate == v && !custom && !own, 44.0, 32.0).clicked() {
                         rate = v;
                         custom = false;
+                        own = false;
                     }
+                }
+                if chip(ui, own_label, own, 0.0, 32.0).clicked() {
+                    own = true;
+                    custom = false;
                 }
                 if custom {
                     ui.add_space(8.0);
@@ -3670,33 +3554,64 @@ impl App {
         });
         self.rate_custom = custom;
         let rate = rate.clamp(*play::RATE_RANGE.start(), *play::RATE_RANGE.end());
-        self.s.set("frame_rate", rate.to_string());
+        self.s.set("frame_rate", if own { "default".to_owned() } else { rate.to_string() });
         self.toggle_card(ui, "vsync", "vsync", "vsync_note", true);
         self.toggle_card(ui, "even_pacing", "pacing", "pacing_note", true);
-        self.toggle_card(ui, "hdr", "hdr", "hdr_note", true);
+        // Frame generation takes its pictures from the upscaler: off with the game's own anti-aliasing.
+        let upscaled = self.upscaled();
+        self.picker_card(ui, "frame_generation", "framegen", "framegen_note", upscaled);
+        self.f10_here(ui, &["look.section.frames", "look.section.generation"]);
+        head(ui, self.t("grp_memory"), false);
+        if self.scroll_to_memory {
+            ui.scroll_to_cursor(Some(Align::TOP));
+            self.scroll_to_memory = false;
+        }
+        self.picker_card(ui, "texture_detail", "texture", "texture_note", true);
+        self.picker_card(ui, "stream_budget", "budget", "budget_note", true);
+        self.picker_card(ui, "texture_upgrades", "upgrades", "upgrades_note", true);
+        if self.has_nvidia {
+            self.nv_heap_card(ui);
+        }
+        self.f10_here(ui, &["look.section.detail", "look.section.memory"]);
+        head(ui, self.t("grp_pipelines"), false);
+        self.toggle_card(ui, "pipelines_all", "all_pipes", "all_pipes_note", true);
+    }
+
+    /// Picture tab: exposure, the view and Ultra quality.
+    fn settings_picture(&mut self, ui: &mut egui::Ui) {
+        head(ui, self.t("set_picture"), true);
+        self.toggle_card(ui, "first_person", "first_person", "first_person_note", true);
         let mut tenths = (self.s.get("exposure").parse::<f64>().unwrap_or(0.0) * 10.0).round() as i32;
         let lang = self.lang;
-        card(ui, self.t("exposure"), self.t("exposure_note"), true, |ui| {
+        card_why(ui, self.t("exposure"), self.t("exposure_note"), "", "", true, 270.0, |ui| {
             let v = f64::from(tenths) / 10.0;
             let mut shown = if tenths == 0 { "0.0".to_owned() } else { format!("{v:+.1}") };
             if lang.decimal_comma() {
                 shown = shown.replace('.', ",");
             }
-            ui.label(RichText::new(shown).font(body()));
-            let r = ui.add_sized(vec2(194.0, 32.0), egui::Slider::new(&mut tenths, -20..=20).show_value(false).handle_shape(egui::style::HandleShape::Circle).trailing_fill(true));
+            ui.spacing_mut().slider_width = 194.0;
+            let r = ui.add(egui::Slider::new(&mut tenths, -20..=20).show_value(false).handle_shape(egui::style::HandleShape::Circle).trailing_fill(true));
             if r.double_clicked() {
                 tenths = 0;
             }
+            ui.label(RichText::new(shown).font(body()));
         });
         let v = f64::from(tenths) / 10.0;
         self.s.set("exposure", if tenths == 0 { "0".to_owned() } else { format!("{v:.1}") });
+        self.f10_here(ui, &["look.section.image", "look.section.camera"]);
         banner(ui, self.t("live_note"), false);
+        head(ui, self.t("grp_ultra"), false);
+        let was_ultra = self.s.on("quality_ultra");
+        self.toggle_card(ui, "quality_ultra", "ultra", "ultra_note", true);
+        if was_ultra && !self.s.on("quality_ultra") {
+            self.ultra_back();
+        }
     }
 
-    fn page_quality(&mut self, ui: &mut egui::Ui) {
+    fn page_upscaler(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(8.0);
         let fsr = play::has_fsr(self.root.layer.as_ref());
         ui.horizontal(|ui| {
-            ui.add_space(0.0);
             ui.label(RichText::new(self.t("grp_aa").to_uppercase()).font(cond(11.5)).color(c::sub()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 for (key, value, label) in [("pre_fps", "fsr performance", "v_fsr_performance"), ("pre_balanced", "fsr quality", "v_fsr_quality"), ("pre_best", "fsr native", "v_fsr_native")] {
@@ -3718,44 +3633,59 @@ impl App {
                 ui.label(RichText::new(self.t("presets")).font(desc()).color(c::sub()));
             });
         });
-        ui.add_space(4.0);
-        // One card for the upscaler: the family as chips, then that family's quality in the
-        // dropdown (the mode word carries across a family switch), and below only the options
+        // One card for the upscaler, its controls under the texts: the family as chips, then that family's
+        // quality in a dropdown (the mode word carries across a family switch), and below only the options
         // that belong to the chosen family. "game taa" is the title's own anti-aliasing with no
         // upscaler at all, so it has no quality dropdown and no upscaler options under it.
         let dlss = play::has_dlss(self.root.layer.as_ref());
         let chosen = self.s.get("upscaler").to_owned();
-        let family = if chosen.starts_with("dlss ") { "dlss" } else if chosen.starts_with("fsr ") { "fsr" } else { "game taa" };
-        // "game taa" has no mode word (its tail is "taa", not a quality), so a family switch
-        // from it starts at native instead of writing an invalid "fsr taa"/"dlss taa".
-        let mode = if family == "game taa" {
-            "native".to_owned()
-        } else {
-            chosen.split_once(' ').map_or("native", |(_, m)| m).to_owned()
+        let family = match chosen.split(' ').next() {
+            Some(by @ ("dlss" | "fsr" | "dittosr" | "default")) => by,
+            _ => "game taa",
         };
-        let upscaled = if chosen.starts_with("dlss ") { dlss || fsr } else { chosen.starts_with("fsr ") && fsr };
+        // "game taa" has no mode word (its tail is "taa", not a quality), so a family switch
+        // from it starts at native instead of writing an invalid "fsr taa"/"dlss taa". The default alone
+        // renders at the layer's own size, performance.
+        let mode = match family {
+            "game taa" => "native",
+            _ => chosen.split_once(' ').map_or("performance", |(_, m)| m),
+        }
+        .to_owned();
+        let upscaled = self.upscaled();
         let (all_values, all_labels) = self.choices("upscaler");
         let fam_prefix = format!("{family} ");
-        let fam_values: Vec<String> = all_values.iter().filter(|v| v.starts_with(&fam_prefix)).cloned().collect();
-        let fam_labels: Vec<String> = all_values.iter().zip(&all_labels).filter(|(v, _)| v.starts_with(&fam_prefix)).map(|(_, l)| l.clone()).collect();
-        let has_nvidia = self.has_nvidia;
-        let taa_label = self.t("v_game_taa").to_owned();
+        let of_family = |v: &str| v == family || v.starts_with(&fam_prefix);
+        let fam_values: Vec<String> = all_values.iter().filter(|v| of_family(v)).cloned().collect();
+        let fam_labels: Vec<String> = all_values.iter().zip(&all_labels).filter(|(v, _)| of_family(v)).map(|(_, l)| l.clone()).collect();
+        let (has_nvidia, ditto) = (self.has_nvidia, self.ditto());
+        let families: Vec<(&str, &str)> = [
+            ("default", self.t("v_default"), true),
+            ("dlss", "DLSS", has_nvidia),
+            ("fsr", "FSR", true),
+            ("dittosr", "FidelityFX Direct", ditto),
+            ("game taa", "TAA", true),
+        ]
+        .into_iter()
+        .filter(|&(by, _, shown)| shown || by == family)
+        .map(|(by, label, _)| (by, label))
+        .collect();
         let mut quality = chosen.clone();
-        card_why(ui, self.t("upscaler"), self.t("upscaler_note"), "", "", true, 560.0, |ui| {
-            ui.horizontal(|ui| {
-                // Added right to left: quality at the card edge, then the family chips to its left.
-                if family != "game taa" && !fam_values.is_empty() {
-                    picker(ui, "upscaler", &fam_values, &fam_labels, &mut quality, 250.0);
-                    ui.add_space(8.0);
+        card(ui, self.t("upscaler"), self.t("upscaler_note"), true, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for &(by, label) in &families {
+                    if chip(ui, label, by == family, 64.0, 32.0).clicked() && by != family {
+                        quality = match by {
+                            "default" | "game taa" => by.to_owned(),
+                            _ => format!("{by} {mode}"),
+                        };
+                    }
                 }
-                if chip(ui, &taa_label, family == "game taa", 110.0, 32.0).clicked() {
-                    quality = "game taa".to_owned();
-                }
-                if chip(ui, "FSR", family == "fsr", 76.0, 32.0).clicked() {
-                    quality = format!("fsr {mode}");
-                }
-                if has_nvidia && chip(ui, "DLSS", family == "dlss", 76.0, 32.0).clicked() {
-                    quality = format!("dlss {mode}");
+                // The game's own has one entry, so no quality.
+                if fam_values.len() > 1 {
+                    let mut of_the_family = chosen.clone();
+                    if picker(ui, "upscaler", &fam_values, &fam_labels, &mut of_the_family, 230.0) {
+                        quality = of_the_family;
+                    }
                 }
             });
         });
@@ -3776,17 +3706,10 @@ impl App {
                 });
             }
         }
-        // Sharpening and frame generation belong to the upscaler's dispatch: with the game's own
-        // anti-aliasing there is nothing for them to attach to, so they are not shown at all.
+        // Sharpening belongs to the upscaler's dispatch: with the game's own anti-aliasing there is
+        // nothing for it to attach to, so it is not shown at all.
         if family != "game taa" {
             self.picker_card(ui, "sharpening", "sharpening", "sharpening_note", upscaled);
-            self.picker_card(ui, "frame_generation", "framegen", "framegen_note", upscaled);
-        }
-        // DLSS frame generation's backend: Streamline only on an NVIDIA card with it fetched and
-        // DLSS's frames asked for; otherwise the picker is off and Mothercore's own is used.
-        if self.has_nvidia && self.s.get("frame_generation").starts_with("dlss") {
-            let usable = play::streamline_usable(&self.s, self.root.layer.as_ref());
-            self.picker_card(ui, "fg_backend", "fg_backend", "fg_backend_note", usable);
         }
         let up = self.s.get("upscaler");
         if !fsr && !dlss {
@@ -3798,23 +3721,6 @@ impl App {
             banner(ui, self.t("native_series_s"), true);
         } else if !up.ends_with(" native") && up != "game taa" {
             banner(ui, self.t("upscaling_note"), false);
-        }
-        head(ui, self.t("grp_memory"), false);
-        if self.scroll_to_memory {
-            ui.scroll_to_cursor(Some(Align::TOP));
-            self.scroll_to_memory = false;
-        }
-        self.picker_card(ui, "texture_detail", "texture", "texture_note", true);
-        self.picker_card(ui, "stream_budget", "budget", "budget_note", true);
-        self.picker_card(ui, "texture_upgrades", "upgrades", "upgrades_note", true);
-        if self.has_nvidia {
-            self.nv_heap_card(ui);
-        }
-        head(ui, self.t("grp_ultra"), false);
-        let was_ultra = self.s.on("quality_ultra");
-        self.toggle_card(ui, "quality_ultra", "ultra", "ultra_note", true);
-        if was_ultra && !self.s.on("quality_ultra") {
-            self.ultra_back();
         }
     }
 
@@ -3828,8 +3734,8 @@ impl App {
         egui::Frame::new()
             .fill(c::card())
             .stroke(Stroke::new(1.0, c::card_line()))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::symmetric(16, 12))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(14, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 egui::Sides::new().shrink_left().spacing(20.0).show(
@@ -3881,7 +3787,12 @@ impl App {
                     |ui| {
                         ui.add_enabled_ui(enabled, |ui| {
                             ui.horizontal(|ui| {
-                                for (mb, label) in [(512u32, "512 MB"), (1024u32, "1024 MB"), (2048u32, "2048 MB")] {
+                                // Added right to left.
+                                let apply_label = if self.nv_heap_busy { "Applying..." } else { "Apply (Admin)" };
+                                if button(ui, apply_label, false, 108.0, 30.0).clicked() {
+                                    apply_clicked = true;
+                                }
+                                for (mb, label) in [(2048u32, "2048 MB"), (1024u32, "1024 MB"), (512u32, "512 MB")] {
                                     let sel = choice == mb;
                                     let btn = egui::Button::new(
                                         RichText::new(label).font(small()).color(if sel { c::cyan_hover() } else { c::sub() }),
@@ -3895,16 +3806,12 @@ impl App {
                                         choice = mb;
                                     }
                                 }
-                                let apply_label = if self.nv_heap_busy { "Applying..." } else { "Apply (Admin)" };
-                                if button(ui, apply_label, false, 108.0, 30.0).clicked() {
-                                    apply_clicked = true;
-                                }
                             });
                         });
                     },
                 );
             });
-        ui.add_space(5.0);
+        ui.add_space(CARD_GAP);
         self.nv_heap_choice = choice;
 
         if apply_clicked && let Some(layer) = self.root.layer.clone() {
@@ -3930,17 +3837,18 @@ impl App {
         }
     }
 
-    fn page_controls(&mut self, ui: &mut egui::Ui) {
+    /// Input & Audio tab: the input mode, the mouse, controllers and the game's audio.
+    fn settings_input(&mut self, ui: &mut egui::Ui) {
         head(ui, self.t("grp_input"), true);
         self.picker_card(ui, "input", "input", "input_note", true);
-        self.toggle_card(ui, "first_person", "first_person", "first_person_note", true);
         head(ui, self.t("grp_mouse"), false);
         self.picker_card(ui, "mouse_sens", "sens", "", true);
         self.toggle_card(ui, "invert_y", "invert", "invert_note", true);
+        self.f10_here(ui, &["look.section.mouse"]);
         head(ui, self.t("grp_pad"), false);
         // Under SDL the DualSense's trigger effects and light bar are not sent: the switch is off there.
         let sdl = self.s.on("sdl_pads");
-        self.toggle_card(ui, "ds_triggers", "triggers", if sdl { "triggers_sdl" } else { "triggers_note" }, !sdl);
+        self.picker_card(ui, "ds_triggers", "triggers", if sdl { "triggers_sdl" } else { "triggers_note" }, !sdl);
         let was = self.s.on("sdl_pads");
         self.toggle_card(ui, "sdl_pads", "sdl", "sdl_note", true);
         // Turned on with SDL3 not here: fetched at once (as the status row's Get would).
@@ -3953,24 +3861,23 @@ impl App {
             let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
             banner(ui, &format!("… {p}"), false);
         }
+        self.f10_here(ui, &["look.section.pad"]);
         banner(ui, self.t("pad_note"), false);
+        head(ui, self.t("grp_audio"), false);
+        self.picker_card(ui, "audio_lock", "audio_lock", "audio_lock_note", true);
     }
 
-    /// GAME OPTIONS: the options of the menu over the game (F10) that the other pages do not
-    /// choose, by F10's tabs; a change written to F10's file at once ([`options`]).
-    fn page_options(&mut self, ui: &mut egui::Ui) {
-        let Some(layer) = self.root.layer.clone() else {
-            banner(ui, self.t("opt_no_layer"), true);
-            return;
-        };
+    /// F10's options: the catalogue in the launcher's language, asked for where it is not here yet, and
+    /// the values of its files, read again where they changed.
+    fn f10_state(&mut self, ui: &egui::Ui) -> F10State {
+        let Some(layer) = self.root.layer.clone() else { return F10State::Without("opt_no_layer") };
         let lang = self.lang;
-        let (unavailable, not_written, next_start) = (self.t("opt_unavailable"), self.t("opt_not_written"), self.t("opt_next_start"));
         self.flush_save();
         let o = &mut self.opts;
         if let Some((l, rx)) = &o.rx
             && let Ok(cat) = rx.try_recv()
         {
-            o.cat = Some((*l, cat));
+            o.cat = Some((*l, cat.map(Arc::new)));
             o.rx = None;
             o.read = None;
         }
@@ -3985,20 +3892,13 @@ impl App {
         }
         let cat = match &o.cat {
             Some((l, Some(cat))) if *l == lang => cat.clone(),
-            Some((l, None)) if *l == lang => {
-                banner(ui, unavailable, true);
-                return;
-            }
+            Some((l, None)) if *l == lang => return F10State::Without("opt_unavailable"),
             _ => {
-                ui.label(RichText::new("…").font(body()).color(c::sub()));
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-                return;
+                return F10State::Waiting;
             }
         };
-        let Some(files) = options::Files::of(&layer, self.s.get("game_dir")) else {
-            banner(ui, self.t("opt_no_game"), true);
-            return;
-        };
+        let Some(files) = options::Files::of(&layer, self.s.get("game_dir")) else { return F10State::Without("opt_no_game") };
         let o = &mut self.opts;
         let sig = options_sig(&files);
         if o.files.as_ref() != Some(&files) || o.read.is_none() {
@@ -4015,69 +3915,80 @@ impl App {
             }
         }
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
-        o.tab = o.tab.min(cat.tabs.len().saturating_sub(1));
-        banner(ui, self.t("opt_intro"), false);
-        // F10's tabs, as buttons that wrap.
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            for (n, tab) in cat.tabs.iter().enumerate() {
-                let sel = self.opts.tab == n;
-                let b = egui::Button::new(RichText::new(&tab.name).font(body()).color(if sel { c::white() } else { c::text() }))
-                    .fill(if sel { c::accent() } else { c::field() })
-                    .stroke(if sel { Stroke::NONE } else { Stroke::new(1.0, c::field_line()) })
-                    .corner_radius(CornerRadius::same(5));
-                if ui.add(b).clicked() {
-                    self.opts.tab = n;
-                }
+        F10State::Ready(cat, files)
+    }
+
+    /// The options of `section` the launcher's own cards do not choose, as cards: a change is written to
+    /// F10's file at once ([`options`]).
+    fn f10_cards(&mut self, ui: &mut egui::Ui, section: &options::Section, files: &options::Files) {
+        let (not_written, next_start) = (self.t("opt_not_written"), self.t("opt_next_start"));
+        let managed = options::managed(&self.s);
+        for opt in section.opts.iter().filter(|o| !managed.contains(&o.key.as_str())) {
+            let values: Vec<String> = opt.values.iter().map(|v| v.0.clone()).collect();
+            let labels: Vec<String> = opt.values.iter().map(|v| v.1.clone()).collect();
+            let mut cur = self.opts.values.get(opt).to_owned();
+            // The catalogue says when a change counts; only what waits for the next start says so.
+            let note = if opt.when == options::When::Start { format!("{} {next_start}", opt.help) } else { opt.help.clone() };
+            let mut changed = false;
+            card_why(ui, &opt.name, &note, "", "", true, 270.0, |ui| {
+                changed = picker(ui, &format!("opt_{}", opt.key), &values, &labels, &mut cur, 250.0);
+            });
+            let o = &mut self.opts;
+            if changed {
+                o.error = options::write(files, &mut o.values, opt, &cur).err().map(|e| format!("{not_written}: {e}"));
             }
-        });
-        ui.add_space(6.0);
-        let tab = &cat.tabs[self.opts.tab];
-        if tab.untested() {
-            banner(ui, self.t("opt_untested"), true);
+            o.shown.push(opt.clone());
         }
-        let group_banners = !tab.untested();
+    }
+
+    /// F10's sections `ids` under the launcher's heading they belong to, with no heading of their own.
+    /// Nothing while the catalogue is not here: [`App::page_options`], at the page's end, says why.
+    fn f10_here(&mut self, ui: &mut egui::Ui, ids: &[&'static str]) {
+        self.opts.placed.extend_from_slice(ids);
+        if let F10State::Ready(cat, files) = self.f10_state(ui) {
+            for section in cat.tabs.iter().flat_map(|t| &t.sections).filter(|s| ids.contains(&s.id.as_str())) {
+                self.f10_cards(ui, section, &files);
+            }
+        }
+    }
+
+    /// The rest of F10's group `group`: its sections no launcher heading took in ([`App::f10_here`]), each
+    /// under its own, and the page's F10 options back to their defaults.
+    fn page_options(&mut self, ui: &mut egui::Ui, group: &str) {
+        let (cat, files) = match self.f10_state(ui) {
+            F10State::Ready(cat, files) => (cat, files),
+            F10State::Waiting => {
+                ui.label(RichText::new("…").font(body()).color(c::sub()));
+                return;
+            }
+            F10State::Without(why) => {
+                banner(ui, self.t(why), true);
+                return;
+            }
+        };
+        let managed = options::managed(&self.s);
+        for section in cat.sections_of(group) {
+            if self.opts.placed.contains(&section.id.as_str()) || section.opts.iter().all(|o| managed.contains(&o.key.as_str())) {
+                continue;
+            }
+            head(ui, &section.title, false);
+            if section.untested() {
+                banner(ui, self.t("opt_untested"), true);
+            }
+            self.f10_cards(ui, section, &files);
+        }
         if let Some(e) = &self.opts.error {
             banner(ui, e, true);
         }
-        let managed = options::managed(&self.s);
-        let mut first = true;
-        let mut shown: Vec<&options::Opt> = Vec::new();
-        for section in &tab.sections {
-            let opts: Vec<&options::Opt> = section.opts.iter().filter(|o| !managed.contains(&o.key.as_str())).collect();
-            if opts.is_empty() {
-                continue;
-            }
-            head(ui, &section.title, first);
-            if group_banners && section.untested() {
-                banner(ui, self.t("opt_untested"), true);
-            }
-            first = false;
-            for opt in opts {
-                let values: Vec<String> = opt.values.iter().map(|v| v.0.clone()).collect();
-                let labels: Vec<String> = opt.values.iter().map(|v| v.1.clone()).collect();
-                let mut cur = self.opts.values.get(opt).to_owned();
-                let note = if opt.when == options::When::Start { format!("{} {next_start}", opt.help) } else { opt.help.clone() };
-                let mut changed = false;
-                card_why(ui, &opt.name, &note, "", "", true, 270.0, |ui| {
-                    changed = picker(ui, &format!("opt_{}", opt.key), &values, &labels, &mut cur, 250.0);
-                });
-                if changed {
-                    let o = &mut self.opts;
-                    o.error = options::write(&files, &mut o.values, opt, &cur).err().map(|e| format!("{not_written}: {e}"));
-                }
-                shown.push(opt);
-            }
-        }
-        if shown.is_empty() {
-            banner(ui, self.t("opt_all_elsewhere"), false);
+        if self.opts.shown.is_empty() {
             return;
         }
         ui.add_space(8.0);
         if button(ui, self.t("opt_reset"), false, 0.0, 30.0).on_hover_text(self.t("opt_reset_tip")).clicked() {
+            let not_written = self.t("opt_not_written");
             let o = &mut self.opts;
             o.error = None;
-            for opt in shown {
+            for opt in &o.shown {
                 if o.values.get(opt) != opt.default
                     && let Err(e) = options::write(&files, &mut o.values, opt, &opt.default)
                 {
@@ -4088,30 +3999,22 @@ impl App {
     }
 
     fn page_advanced(&mut self, ui: &mut egui::Ui) {
-        head(ui, self.t("grp_debug"), true);
-        self.toggle_card(ui, "perf_panel", "perf", "perf_note", true);
-        self.toggle_card(ui, "metrics", "metrics", "metrics_note", true);
-        head(ui, self.t("grp_audio"), false);
-        self.picker_card(ui, "audio_lock", "audio_lock", "audio_lock_note", true);
+        // DLSS frame generation's backend: Streamline only on an NVIDIA card with it fetched and
+        // DLSS's frames asked for; otherwise the picker is off and Mothercore's own is used.
+        if self.has_nvidia && self.s.get("frame_generation").starts_with("dlss") {
+            let usable = play::streamline_usable(&self.s, self.root.layer.as_ref());
+            self.picker_card(ui, "fg_backend", "fg_backend", "fg_backend_note", usable);
+        }
         head(ui, self.t("grp_weather"), false);
         self.toggle_card(ui, "weather_fix", "weather", "weather_note", true);
+        self.f10_here(ui, &["look.section.weather"]);
         head(ui, self.t("grp_rt"), false);
         self.toggle_card(ui, "rt_omm", "rt_omm", "rt_omm_note", true);
-        head(ui, self.t("grp_pipelines"), false);
-        self.toggle_card(ui, "pipelines_all", "all_pipes", "all_pipes_note", true);
         head(ui, self.t("grp_cpu"), false);
         self.toggle_card(ui, "priority", "prio", "prio_note", true);
         self.toggle_card(ui, "mmcss", "mmcss", "mmcss_note", true);
-        head(ui, self.t("grp_extra"), false);
-        let mut extra = self.s.get("extra").to_owned();
-        egui::Frame::new().fill(c::card()).stroke(Stroke::new(1.0, c::card_line())).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(self.t("extra_title")).font(title_font()));
-            ui.add(egui::Label::new(RichText::new(self.t("extra")).font(desc()).color(c::sub())).wrap());
-            ui.add_space(6.0);
-            ui.add_sized(vec2(ui.available_width(), 32.0), egui::TextEdit::singleline(&mut extra).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)));
-        });
-        self.s.set("extra", extra.trim());
+        head(ui, self.t("grp_debug"), false);
+        self.toggle_card(ui, "metrics", "metrics", "metrics_note", true);
     }
 
     /// Where the shader cache lives: Mothercore's own `cache` folder by default, or one chosen (another
@@ -4120,11 +4023,7 @@ impl App {
         let Some(layer) = self.root.layer.clone() else { return };
         let mut dir = paths::cache_dir(&layer.home, self.s.get("cache_dir")).display().to_string();
         let (mut browse, mut default, mut typed) = (false, false, None);
-        egui::Frame::new().fill(c::card()).stroke(Stroke::new(1.0, c::card_line())).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(self.t("cache_folder")).font(title_font()));
-            ui.add(egui::Label::new(RichText::new(self.t("cache_folder_note")).font(desc()).color(c::sub())).wrap());
-            ui.add_space(6.0);
+        card(ui, self.t("cache_folder"), self.t("cache_folder_note"), true, |ui| {
             ui.horizontal(|ui| {
                 let field = ui.available_width() - 2.0 * bw - 20.0;
                 let edit = ui.add_sized(vec2(field, 32.0), egui::TextEdit::singleline(&mut dir).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)));
@@ -4137,7 +4036,6 @@ impl App {
                 }
             });
         });
-        ui.add_space(4.0);
         if let Some(t) = typed
             && t != paths::cache_dir(&layer.home, self.s.get("cache_dir"))
         {
@@ -4219,19 +4117,13 @@ impl App {
         self.preload_cards(ui, &layer);
         head(ui, self.t("grp_mods"), false);
         self.toggle_card(ui, "mods", "mods_load", "mods_load_note", true);
-        let keys = ["b_open", "b_refresh"];
-        let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::text()).size().x) + 36.0).fold(100.0, f32::max);
         let folders: Vec<String> = view.dirs.iter().map(|d| d.display().to_string()).collect();
         let note = fmt(self.t("mods_folders_note"), &[&folders.join("\n")]);
-        let mut act = "";
-        card(ui, self.t("mods_folders"), &note, true, |ui| {
-            if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
-                act = "open";
-            }
-            if button(ui, self.t("b_refresh"), false, bw, 32.0).clicked() {
-                act = "refresh";
-            }
-        });
+        let act = match actions(ui, self.t("mods_folders"), &note, true, &[self.t("b_open"), self.t("b_refresh")]) {
+            Some(0) => "open",
+            Some(_) => "refresh",
+            None => "",
+        };
         banner(ui, self.t("mods_trust"), true);
         if view.list.is_empty() {
             banner(ui, self.t("mods_none"), false);
@@ -4313,8 +4205,8 @@ impl App {
 
     /// Preloaded mods (SixM, Kerosene, VISE and the Discord Rich Presence bridge): each downloads
     /// from its own GitHub release, SHA-256 checked, and is put where its installer puts it. When
-    /// the bridge is installed the launcher also starts it with the game (`rpc` switch, in `play`);
-    /// the owned-DLC switch declares the two add-on packs owned (`MOTHERCORE_OWNED`).
+    /// the bridge is installed the launcher also starts it with the game (the `rpc` switch, in the
+    /// launcher's settings, as the owned-DLC one is).
     fn preload_cards(&mut self, ui: &mut egui::Ui, layer: &paths::Layer) {
         head(ui, self.t("grp_preload"), false);
         banner(ui, self.t("m_preload_note"), false);
@@ -4333,7 +4225,7 @@ impl App {
             };
             let mut ticked = self.preload_sel.contains(&p.kind);
             let before = ticked;
-            card(ui, p.name, &note, true, |ui| {
+            card_why(ui, p.name, &note, "", "", true, 160.0, |ui| {
                 if done {
                     ui.label(RichText::new(done_word.as_str()).font(body()).color(c::good()));
                 } else {
@@ -4363,8 +4255,6 @@ impl App {
             let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
             banner(ui, &format!("… {p}"), false);
         }
-        self.toggle_card(ui, "owned_dlc", "m_owned_dlc", "m_owned_dlc_note", true);
-        self.toggle_card(ui, "rpc", "m_rpc_auto", "m_rpc_note", true);
         if start && !self.preload_sel.is_empty() {
             if paths::game_running() {
                 self.say(self.t("m_close_game"), Kind::Warning);
@@ -4466,17 +4356,14 @@ impl App {
     /// Windows' GPU timeout: how long a card may take before Windows resets it (the run then
     /// ends with a device removal), read from the registry; raised to 10 s, or back to Windows'
     /// own, by `mothercore.exe tdr` run as Administrator.
-    fn tdr_card(&mut self, ui: &mut egui::Ui, bw: f32) {
+    fn tdr_card(&mut self, ui: &mut egui::Ui) {
         let now = *self.tdr.0.get_or_insert_with(paths::tdr_delay);
         let note = fmt(self.t("t_tdr_note"), &[&now.unwrap_or(2).to_string()]);
         let busy = self.tdr.1.is_some();
         let mut run: Option<&'static str> = None;
-        card(ui, self.t("t_tdr"), &note, true, |ui| {
-            ui.add_enabled_ui(!busy && now.is_none_or(|s| s < 10), |ui| {
-                if button(ui, self.t("b_tdr_raise"), false, bw, 32.0).clicked() {
-                    run = Some("tdr --delay 10");
-                }
-            });
+        let bw = ["b_tdr_raise", "b_tdr_reset"].iter().map(|k| button_width(ui, self.t(k), 110.0)).fold(0.0, f32::max);
+        card_why(ui, self.t("t_tdr"), &note, "", "", true, 2.0 * bw + 8.0, |ui| {
+            // Added right to left.
             if now.is_some() {
                 ui.add_enabled_ui(!busy, |ui| {
                     if button(ui, self.t("b_tdr_reset"), false, bw, 32.0).clicked() {
@@ -4484,6 +4371,11 @@ impl App {
                     }
                 });
             }
+            ui.add_enabled_ui(!busy && now.is_none_or(|s| s < 10), |ui| {
+                if button(ui, self.t("b_tdr_raise"), false, bw, 32.0).clicked() {
+                    run = Some("tdr --delay 10");
+                }
+            });
         });
         if let (Some(args), Some(layer)) = (run, &self.root.layer) {
             let exe = layer.exe.clone();
@@ -4497,12 +4389,10 @@ impl App {
         }
     }
 
-    /// Saves in the Library: open the saves folder, import saves from another build or
+    /// Saves: open the saves folder, import saves from another build or
     /// launcher (backed up first), and the pre-launch backup switch.
     fn saves_section(&mut self, ui: &mut egui::Ui) {
         let layer = self.root.layer.clone();
-        let keys = ["b_open", "b_import"];
-        let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::text()).size().x) + 36.0).fold(120.0, f32::max);
         let saves_target = self.current_title_data().map(|(_, _, data)| data);
         let legacy = self.current_title_data().and_then(|(_, id, data)| {
             services::legacy_saves(&self.root, &id).map(|legacy| (legacy, data))
@@ -4517,16 +4407,12 @@ impl App {
         } else {
             self.t("t_saves_note").to_owned()
         };
-        head(ui, self.t("t_saves"), true);
-        let mut act = "";
-        card(ui, self.t("t_saves"), &note, true, |ui| {
-            if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
-                act = "saves";
-            }
-            if button(ui, self.t("b_import"), false, bw, 32.0).clicked() {
-                act = "import";
-            }
-        });
+        head(ui, self.t("t_saves"), false);
+        let act = match actions(ui, self.t("t_saves"), &note, true, &[self.t("b_open"), self.t("b_import")]) {
+            Some(0) => "saves",
+            Some(_) => "import",
+            None => "",
+        };
         self.toggle_card(ui, "save_backup", "save_backup", "save_backup_note", true);
         if (act == "saves" || act == "import") && layer.is_none() {
             self.say(self.t("m_no_layer"), Kind::Warning);
@@ -4555,93 +4441,73 @@ impl App {
         }
     }
 
+    /// The launcher's own work, by where it is: 0 the Logs page's, 1 the launcher's settings (updates and
+    /// the shader cache), 2 the PC Setup page's.
     fn page_tools(&mut self, ui: &mut egui::Ui, part: u8) {
-        let keys = ["b_open", "b_zip", "b_clear", "b_reset", "b_check", "b_tdr_raise", "b_tdr_reset"];
-        let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::text()).size().x) + 36.0).fold(120.0, f32::max);
         let layer = self.root.layer.clone();
-        if part != 1 {
-            head(ui, self.t("grp_files"), true);
-        }
-        if part == 2 {
-            self.toggle_card(ui, "memory_check", "mem_check", "mem_check_note", true);
-        }
         let mut act = "";
         if part == 0 {
-        card(ui, self.t("t_logs"), self.t("t_logs_note"), true, |ui| {
-            if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
+            head(ui, self.t("grp_files"), false);
+            if actions(ui, self.t("t_logs"), self.t("t_logs_note"), true, &[self.t("b_open")]).is_some() {
                 act = "logs";
             }
-        });
-        card(ui, self.t("t_zip"), self.t("t_zip_note"), true, |ui| {
-            if button(ui, self.t("b_zip"), false, bw, 32.0).clicked() {
+            if actions(ui, self.t("t_zip"), self.t("t_zip_note"), true, &[self.t("b_zip")]).is_some() {
                 act = "zip";
             }
-        });
         }
         if part == 2 {
-        card(ui, self.t("t_cache"), self.t("t_cache_note"), true, |ui| {
-            if button(ui, self.t("b_clear"), false, bw, 32.0).clicked() {
-                act = "cache";
-            }
-        });
-        self.cache_folder_card(ui, bw);
-        self.tdr_card(ui, bw);
+            head(ui, self.t("t_tdr"), false);
+            self.tdr_card(ui);
         }
         if part == 1 {
-        head(ui, self.t("grp_launcher"), false);
-        self.toggle_card(ui, "tray", "t_tray", "t_tray_note", true);
-        card(ui, self.t("t_reset"), self.t("t_reset_note"), true, |ui| {
-            if button(ui, self.t("b_reset"), false, bw, 32.0).clicked() {
-                act = "reset";
-            }
-        });
-        card(ui, self.t("t_page"), self.t("t_page_note"), true, |ui| {
-            if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
-                act = "page";
-            }
-        });
-        let note = format!(
-            "{}{}",
-            fmt(self.t("upd_current"), &[&self.root.version]),
-            match &self.check {
-                Check::Idle => String::new(),
-                Check::Checking(_) => self.t("upd_checking").to_owned(),
-                Check::Latest => self.t("upd_latest").to_owned(),
-                Check::New(r) => fmt(self.t("upd_new"), &[&r.version_text()]),
-                Check::Failed(e) => fmt(self.t("upd_failed"), &[e]),
-                Check::Dev => self.t("upd_dev").to_owned(),
-            }
-        );
-        let upd_label = match &self.check {
-            Check::New(r) => fmt(self.t("b_update"), &[&r.version_text()]),
-            _ => self.t("b_check").to_owned(),
-        };
-        let can = !matches!(self.check, Check::Dev | Check::Checking(_)) && self.task.is_none();
-        card(ui, self.t("t_update"), &note, true, |ui| {
-            ui.add_enabled_ui(can, |ui| {
-                if button(ui, &upd_label, false, bw, 32.0).clicked() {
-                    act = "update";
+            self.toggle_card(ui, "memory_check", "mem_check", "mem_check_note", true);
+            head(ui, self.t("t_update"), false);
+            let note = format!(
+                "{}{}",
+                fmt(self.t("upd_current"), &[&self.root.version]),
+                match &self.check {
+                    Check::Idle => String::new(),
+                    Check::Checking(_) => self.t("upd_checking").to_owned(),
+                    Check::Latest => self.t("upd_latest").to_owned(),
+                    Check::New(r) => fmt(self.t("upd_new"), &[&r.version_text()]),
+                    Check::Failed(e) => fmt(self.t("upd_failed"), &[e]),
+                    Check::Dev => self.t("upd_dev").to_owned(),
                 }
-            });
-            if let Check::New(r) = &self.check
-                && button(ui, self.t("b_notes"), false, bw, 32.0).clicked()
-            {
-                paths::open(&r.notes_url());
+            );
+            let can = !matches!(self.check, Check::Dev | Check::Checking(_)) && self.task.is_none();
+            let mut labels = vec![match &self.check {
+                Check::New(r) => fmt(self.t("b_update"), &[&r.version_text()]),
+                _ => self.t("b_check").to_owned(),
+            }];
+            let notes = if let Check::New(r) = &self.check { Some(r.notes_url()) } else { None };
+            if notes.is_some() {
+                labels.push(self.t("b_notes").to_owned());
             }
-        });
-        // The test channel: test builds (pre-releases) offered as updates too; a check again
-        // when it changes.
-        let tests_were = self.s.on("update_tests");
-        self.toggle_card(ui, "update_tests", "upd_tests", "upd_tests_note", true);
-        if tests_were != self.s.on("update_tests") && self.task.is_none() && !matches!(self.check, Check::Dev) {
-            self.start_check();
-        }
-        if let Some(task) = &self.task
-            && let Work::Update(_) = task.work
-        {
-            let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
-            banner(ui, &format!("… {p}"), false);
-        }
+            let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+            match (actions(ui, self.t("t_update"), &note, can, &labels), notes) {
+                (Some(0), _) => act = "update",
+                (Some(_), Some(url)) => paths::open(&url),
+                _ => {}
+            }
+            // The test channel: test builds (pre-releases) offered as updates too; a check again
+            // when it changes.
+            let tests_were = self.s.on("update_tests");
+            self.toggle_card(ui, "update_tests", "upd_tests", "upd_tests_note", true);
+            if tests_were != self.s.on("update_tests") && self.task.is_none() && !matches!(self.check, Check::Dev) {
+                self.start_check();
+            }
+            if let Some(task) = &self.task
+                && let Work::Update(_) = task.work
+            {
+                let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
+                banner(ui, &format!("… {p}"), false);
+            }
+            head(ui, self.t("t_cache"), false);
+            let bw = ["browse", "b_default"].iter().map(|k| button_width(ui, self.t(k), 110.0)).fold(0.0, f32::max);
+            self.cache_folder_card(ui, bw);
+            if actions(ui, self.t("t_cache"), self.t("t_cache_note"), true, &[self.t("b_clear")]).is_some() {
+                act = "cache";
+            }
         }
         if matches!(act, "logs" | "zip" | "cache") && layer.is_none() {
             self.say(self.t("m_no_layer"), Kind::Warning);
@@ -4673,8 +4539,6 @@ impl App {
                     }
                 }
             }
-            "reset" => self.ask(self.t("m_reset"), Kind::Question, Then::Reset),
-            "page" => paths::open(paths::REPO_URL),
             "update" => self.on_update(),
             _ => {}
         }
@@ -4706,25 +4570,35 @@ impl eframe::App for App {
         self.poll_cache_stats();
         let enter = self.keys(&ctx);
         egui::Panel::left("sidebar").exact_size(232.0).resizable(false).frame(egui::Frame::new().fill(c::side())).show(ui, |ui| self.sidebar(ui));
-        egui::Panel::bottom("footer").exact_size(56.0).resizable(false).frame(egui::Frame::new().fill(c::base())).show(ui, |ui| self.footer(ui, &ctx, 0.0));
+        egui::Panel::bottom("footer").exact_size(56.0).resizable(false).frame(egui::Frame::new().fill(c::base())).show(ui, |ui| self.footer(ui, &ctx));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(c::page())).show(ui, |ui| {
-            // Each page keeps its own place: the Display page scrolled down no longer leaves Quality half way.
-            egui::ScrollArea::vertical().id_salt(("page", self.page)).auto_shrink([false, false]).show(ui, |ui| {
-                egui::Frame::new().inner_margin(egui::Margin { left: 24, right: 24, top: 14, bottom: 16 }).show(ui, |ui| {
-                    ui.set_width((ui.available_width()).max(360.0));
+            // The tabs stay over the page, which scrolls under them.
+            egui::Frame::new().inner_margin(egui::Margin { left: 24, right: 24, top: 12, bottom: 6 }).show(ui, |ui| {
+                let labels = TABS.map(|(_, label, _)| self.t(label));
+                if let Some(n) = tab_row(ui, &labels, self.page) {
+                    self.page = n;
+                }
+            });
+            // Each page keeps its own place: one scrolled down leaves the others where they were. Its cards
+            // are as wide with the scroll bar as without: the bar has its room beside them on every page.
+            let gutter = ui.spacing().scroll.allocated_width();
+            let width = (ui.available_width() - 48.0).max(360.0);
+            egui::ScrollArea::vertical().id_salt(("page", self.page, self.adv_launcher)).auto_shrink([false, false]).show(ui, |ui| {
+                egui::Frame::new().inner_margin(egui::Margin { left: 24, right: (24.0 - gutter).max(0.0) as i8, top: 4, bottom: 16 }).show(ui, |ui| {
+                    ui.set_width(width);
                     match self.page {
-                        0 => self.page_game(ui, &ctx),
-                        1 => self.page_settings(ui),
-                        2 => self.page_mods(ui),
-                        3 => self.page_pcsetup(ui),
-                        _ => self.page_logs(ui),
+                        HOME => self.page_game(ui, &ctx),
+                        n if n < TABS.len() => self.page_tab(ui, n),
+                        MODS => self.page_mods(ui),
+                        LOGS => self.page_logs(ui),
+                        _ => self.page_pcsetup(ui),
                     }
                 });
             });
         });
-        self.s.set("last_tab", PAGES[self.page].0);
+        self.s.set("last_tab", page_id(self.page));
         // The mods folders read again when the Mods page is next shown.
-        if PAGES[self.page].0 != "mods" {
+        if self.page != MODS {
             self.mods_view = None;
         }
         // Ctrl+Alt+P toggles play (Dora's hotkey): ends the game when one is running.
@@ -4899,12 +4773,152 @@ mod tests {
         for (name, agility, game) in [("pages-lacking", false, false), ("pages-done", true, true)] {
             let dir = folder(name, agility, game);
             let (mut app, ctx) = app_in(&dir);
-            for page in 0..PAGES.len() {
+            for page in 0..PAGES {
                 app.page = page;
                 frames(&mut app, &ctx, 3);
             }
+            // Every tab, for each family of upscaler and either kind of rate.
+            for (upscaler, rate) in [("default", "default"), ("dittosr quality", "45"), ("fsr quality", "60"), ("dlss native", "120"), ("game taa", "default")] {
+                app.s.set("upscaler", upscaler);
+                app.s.set("frame_rate", rate);
+                app.rate_custom = false;
+                for (tab, launcher) in (1..TABS.len()).map(|t| (t, false)).chain([(ADVANCED, true)]) {
+                    (app.page, app.adv_launcher) = (tab, launcher);
+                    frames(&mut app, &ctx, 3);
+                }
+                // Shown, a choice stays what it was.
+                assert_eq!((app.s.get("upscaler"), app.s.get("frame_rate")), (upscaler, rate));
+            }
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// The page drawn once in a window `width` wide, once settled: its cards.
+    fn cards(app: &mut App, ctx: &egui::Context, width: f32) -> Vec<Drawn> {
+        let mut frame = eframe::Frame::_new_kittest();
+        for _ in 0..3 {
+            DRAWN.with_borrow_mut(Vec::clear);
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 760.0))), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+            output.textures_delta.clear();
+        }
+        DRAWN.with_borrow_mut(std::mem::take)
+    }
+
+    /// In every language, at the window's first width and at its least: no setting on two pages, all cards
+    /// with the same left and right edges, and no control over its texts or out of its card.
+    #[test]
+    fn every_setting_has_one_place_and_a_clean_row() {
+        let dir = folder("one-place", true, true);
+        std::fs::create_dir_all(dir.join("bin").join("dittosr")).unwrap();
+        let (mut app, ctx) = app_in(&dir);
+        app.has_nvidia = true;
+        app.s.set("upscaler", "dittosr quality");
+        app.s.set("frame_generation", "dlss 2x");
+        std::fs::write(dir.join("game").join("MicrosoftGame.config"), "<TitleId>ABCDEF01</TitleId>").unwrap();
+        // F10's: one the launcher has a card for, one for a launcher's heading, one with its own.
+        let option = |key: &str, name: &str| format!("option\tsettings\t-\t{key}\tnow\t0\t{name}\thelp\nvalue\t0\toff\nvalue\t1\ton\n");
+        let catalogue = format!(
+            "catalog\t1\ntab\t{}\tInput\nsection\tlook.section.mouse\tMouse\n{}{}section\tlook.section.vehicle\tVehicle\n{}",
+            options::GROUPS[3],
+            option("invert_y", "F10 invert"),
+            option("wheel_invert", "F10 wheel"),
+            option("vehicle_auto_center", "F10 vehicle"),
+        );
+        let catalogue = Arc::new(options::parse(&catalogue).unwrap());
+        let mut wrong = Vec::new();
+        for lang in Lang::ALL {
+            app.lang = lang;
+            app.opts.cat = Some((lang, Some(catalogue.clone())));
+            for width in [1100.0, 840.0] {
+                let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+                let mut edges: Option<(f32, f32)> = None;
+                for (page, launcher) in (0..PAGES).map(|p| (p, false)).chain([(ADVANCED, true)]) {
+                    (app.page, app.adv_launcher) = (page, launcher);
+                    app.s.set("frame_rate", "75");
+                    for d in cards(&mut app, &ctx, width) {
+                        let at = format!("{} at {width}, {}: {}", lang.code(), page_id(page), d.title);
+                        if let Some(other) = seen.insert(d.title.clone(), page) {
+                            wrong.push(format!("{at}: on {} too", page_id(other)));
+                        }
+                        let (left, right) = *edges.get_or_insert((d.card.left(), d.card.right()));
+                        if (d.card.left() - left).abs() > 1.0 || (d.card.right() - right).abs() > 1.0 {
+                            wrong.push(format!("{at}: from {} to {}, not {left} to {right}", d.card.left(), d.card.right()));
+                        }
+                        let cross = d.text.intersect(d.control);
+                        if cross.width() > 1.0 && cross.height() > 1.0 {
+                            wrong.push(format!("{at}: the control {} is over the texts {}", d.control, d.text));
+                        }
+                        if !d.card.expand(1.0).contains_rect(d.control) {
+                            wrong.push(format!("{at}: the control {} is out of the card {}", d.control, d.card));
+                        }
+                    }
+                }
+                assert!(seen.len() > 50, "{} cards", seen.len());
+                let on = |name: &str| seen.get(name).copied();
+                assert_eq!((on("F10 invert"), on("F10 wheel"), on("F10 vehicle")), (None, Some(4), Some(4)));
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The seven tabs are one row in every language, in the window at its least width too.
+    #[test]
+    fn the_tabs_fit_one_row_in_every_language() {
+        let ctx = egui::Context::default();
+        fonts(&ctx, true);
+        style(&ctx, "mothercore");
+        for lang in Lang::ALL {
+            // The least window (840) and the first (1100) without the sidebar and the margins.
+            for room in [840.0 - 232.0 - 48.0, 1100.0 - 232.0 - 48.0] {
+                let mut row = Rect::NOTHING;
+                for _ in 0..2 {
+                    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        ui.set_max_width(room);
+                        row = ui.scope(|ui| tab_row(ui, &TABS.map(|(_, label, _)| text(lang, label)), 0)).response.rect;
+                    });
+                    output.textures_delta.clear();
+                }
+                assert!(row.width() <= room && row.height() < 40.0, "{}: {row} in {room}", lang.code());
+            }
+        }
+    }
+
+    /// Every value F10 can set of a choice both menus have is one the launcher offers, so that it shows
+    /// it ([`App::take_f10_changes`] passes over any other).
+    #[test]
+    fn what_f10_offers_the_launcher_offers_too() {
+        let dir = folder("f10-values", true, true);
+        std::fs::create_dir_all(dir.join("bin").join("dittosr")).unwrap();
+        let (mut app, _ctx) = app_in(&dir);
+        app.has_nvidia = true;
+        app.hw = Some(Hardware { gpu: "NVIDIA GeForce RTX 5070".into(), vram_gb: 12.0, screen_w: 2560, screen_h: 1440, hz: 240, ram_gb: 32.0, pagefile_total_gb: 48.0, pagefile_avail_gb: 40.0, driver: None, rebar: None, bar: None, bar_none: false });
+        let offers = |key: &str, value: &str| assert!(app.choices(key).0.iter().any(|v| v == value), "{key} = {value}");
+        for value in ["auto", "on", "off"] {
+            offers("ds_triggers", value);
+        }
+        for value in ["default", "30", "40", "60", "120", "240"] {
+            offers("frame_rate", value);
+        }
+        for value in ["windowed", "borderless"] {
+            offers("window_mode", value);
+        }
+        offers("upscaler", "default");
+        offers("upscaler", "game taa");
+        for by in ["default", "dlss", "fsr", "dittosr"] {
+            for mode in play::MODES {
+                offers("upscaler", &format!("{by} {mode}"));
+            }
+        }
+        for value in play::FRAME_GENERATIONS {
+            offers("frame_generation", value);
+        }
+        offers("stream_budget", "default");
+        for value in play::STREAM_BUDGETS {
+            offers("stream_budget", value);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4918,7 +4932,7 @@ mod tests {
         // Not a first start: the saved choice (here the default) stays.
         app.nv_default_pending = false;
         app.nvidia_default();
-        assert_eq!(app.s.get("upscaler"), "game taa");
+        assert_eq!(app.s.get("upscaler"), "default");
         // A first start: the suggestion's DLSS mode, once.
         app.nv_default_pending = true;
         app.nvidia_default();

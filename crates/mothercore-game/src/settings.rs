@@ -52,9 +52,6 @@ pub enum Target {
     Sharpening,
     /// Live exposure brightness offset in EV (`mothercore_gpu::planes`): -2.0 to +2.0.
     Exposure,
-    /// The window as a borderless one over its monitor (`mothercore_gpu::host::ask_borderless`):
-    /// 0 off, 1 on.
-    Borderless,
     /// HDR10 output (`mothercore_gpu::hdr`): 0 off, 1 on.
     HdrOutput,
     /// The SDR picture's white on an HDR10 output, in nits
@@ -119,7 +116,6 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
-            Target::Borderless => Some("as the window is (Alt+Enter switches)"),
             Target::HdrOutput => Some("off"),
             Target::HdrPaperWhite => Some("150 nits"),
             Target::HdrPeakNits => Some("the display's own"),
@@ -157,7 +153,6 @@ impl Target {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
-            | Target::Borderless
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
@@ -328,6 +323,11 @@ pub const RENAMED_KEYS: &[(&str, &str)] = &[
     ("vehicle_max_texture_quality", "vehicle_texture_limit"),
     ("weapon_max_texture_quality", "weapon_texture_limit"),
 ];
+
+/// Options of the title no reader was found for: the title keeps them and nothing takes them. They
+/// stay in [`SETTINGS`], so a file or an import that names them is still read and kept, but neither
+/// the menu nor the launcher shows them.
+pub const UNUSED: &[&str] = &["desired_fps", "graphics_quality_preset", "texture_quality", "sharpen_intensity"];
 
 /// The current key of a renamed option's old key; none for any other key.
 pub fn renamed_key(key: &str) -> Option<&'static str> {
@@ -526,16 +526,6 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("MOTHERCORE_EXPOSURE"),
-    },
-    Setting {
-        key: "borderless",
-        page: Page::Picture,
-        label: "Borderless fullscreen",
-        about: "The window as a borderless one over its whole monitor (on), or a window with its frame (off). Alt+Enter switches too.",
-        target: Target::Borderless,
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: Some("MOTHERCORE_BORDERLESS"),
     },
     Setting {
         key: "hdr",
@@ -922,7 +912,14 @@ mod weather_fix_tests {
 
 #[cfg(test)]
 mod when_tests {
-    use super::{SETTINGS, When};
+    use super::{Page, SETTINGS, UNUSED, When};
+
+    #[test]
+    fn the_unused_options_are_the_ones_no_reader_was_found_for() {
+        let said: Vec<&str> = SETTINGS.iter().filter(|s| s.about.contains("no reader of it was found")).map(|s| s.key).collect();
+        assert_eq!(said, UNUSED);
+        assert!(SETTINGS.iter().filter(|s| UNUSED.contains(&s.key)).all(|s| s.page == Page::Untested));
+    }
 
     #[test]
     fn ray_traced_local_shadows_do_not_claim_to_take_effect_at_once() {

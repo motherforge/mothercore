@@ -135,8 +135,8 @@ Confirm the hash matches exactly. On first launch, let the Cyber-Glass Launcher 
 
 ## Reporting Issues
 
-1. Check [Troubleshooting & Crashes](docs/troubleshooting-and-crashes.md) first if you hit exit code `-2147483645` (`0x80000003`) — `crashes.log` (`data/<title-id>/crashes.log`, opened via *Tools > Saves* in the launcher) prints the exact `+0x...` offset.
-2. Bundle your logs using *Tools > Make zip* in the launcher or `.\mothercore.exe zip-logs` (collects `play.log`, `crashes.log`, `options.ini`, `controls.ini`, and `settings.ini`) — or attach `play.zip` / `crashes.log` directly. Review the archive before sharing.
+1. Check [Troubleshooting & Crashes](docs/troubleshooting-and-crashes.md) first if you hit exit code `-2147483645` (`0x80000003`): `crashes.log` (`data/<title-id>/crashes.log`, opened via *Advanced > Launcher Settings > Saves and settings* in the launcher) prints the exact `+0x...` offset.
+2. Bundle your logs using *Logs > Make zip* in the launcher or `.\mothercore.exe zip-logs` (collects `play.log`, `crashes.log`, `options.ini`, `controls.ini`, and `settings.ini`), or attach `play.zip` / `crashes.log` directly. Review the archive before sharing.
 3. **On GPU hangs or device removal (`0x887A0005` / `0x887A0006`):** Relaunch with `MOTHERCORE_D3D12_DRED=1` so the log records the command each list stopped at and the faulting GPU address. If the title's 30-second hang watchdog triggers (`+0x23cf683`), set `MOTHERCORE_STACKS_AT_KILL=1` to capture thread stacks.
 4. **Open tracking:** Issue #8 (`0x80000003` at title `+0x1330a44`) remains open pending full logs.
 

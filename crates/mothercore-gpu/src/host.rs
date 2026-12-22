@@ -19008,14 +19008,6 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         }
         return true;
     }
-    // The menu's borderless option ([`ask_borderless`]): taken up on the window's own
-    // thread, at any message of the window shown in (the option posts one).
-    if hwnd as usize != 0 && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) && !SWITCHING.load(Ordering::Relaxed) {
-        let asked = BORDERLESS_ASKED.load(Ordering::Relaxed);
-        if asked != 0 && (asked == 2) != BORDERLESS_NOW.load(Ordering::Relaxed) {
-            switch_borderless(HWND(hwnd));
-        }
-    }
     if message == WM_APP_WINDOWED {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
             switch_borderless(HWND(hwnd));
@@ -19066,38 +19058,9 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         // are changed and `WINDOWED` updated before it returns (only the
         // menu's and the start's switches are posted, as `WM_APP_*`).
         switch_borderless(HWND(hwnd));
-        // Alt+Enter wins over the menu's choice until the menu changes it again.
-        let now = BORDERLESS_NOW.load(Ordering::Relaxed);
-        if BORDERLESS_ASKED.load(Ordering::Relaxed) != 0 {
-            BORDERLESS_ASKED.store(if now { 2 } else { 1 }, Ordering::Relaxed);
-        }
         report_key_switch(ON_ALT_ENTER.get());
     }
     true
-}
-
-/// Whether the window shown in is borderless over its monitor now.
-static BORDERLESS_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// What the menu asks: 0 nothing (the window stays as Alt+Enter leaves it), 1 a window
-/// with its frame, 2 borderless.
-static BORDERLESS_ASKED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-/// [`switch_borderless`] is running: the messages it sends the window take nothing up.
-static SWITCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The menu's borderless option (`None`: its default, the window as it is). Taken up on
-/// the window's thread at its next message, which this posts.
-pub fn ask_borderless(on: Option<bool>) {
-    BORDERLESS_ASKED.store(match on { None => 0, Some(false) => 1, Some(true) => 2 }, Ordering::Relaxed);
-    let shown = SHOWN_IN.load(Ordering::Acquire);
-    if shown != 0 {
-        // SAFETY: a plain post to the window; a window gone makes it fail, nothing else.
-        let _ = unsafe { PostMessageW(Some(HWND(shown as *mut _)), WM_NULL, WPARAM(0), LPARAM(0)) };
-    }
-}
-
-/// The menu's line for the borderless option.
-pub fn borderless_status() -> String {
-    if BORDERLESS_NOW.load(Ordering::Relaxed) { "Borderless over the monitor.".to_owned() } else { "A window with its frame.".to_owned() }
 }
 
 /// Gives `switched` what the window is after the key's switch: borderless
@@ -19192,21 +19155,11 @@ impl Borderless {
 
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
-/// Ends [`SWITCHING`] however [`switch_borderless`] returns.
-struct Switched;
-impl Drop for Switched {
-    fn drop(&mut self) {
-        SWITCHING.store(false, Ordering::Relaxed);
-    }
-}
-
 fn switch_borderless(hwnd: HWND) {
     if crate::headless() {
         return;
     }
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-    SWITCHING.store(true, Ordering::Relaxed);
-    let _done = Switched;
     // Not held while the window is moved: that sends it messages.
     let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
     // SAFETY: our caller's window, on its own thread; plain calls on it.
@@ -19279,7 +19232,6 @@ fn switch_borderless(hwnd: HWND) {
         );
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(Windowed { hwnd: hwnd.0 as usize, style, ex_style, placement, topmost: avoid_direct_flip });
-        BORDERLESS_NOW.store(true, Ordering::Relaxed);
         tracing::debug!(
             left = m.left,
             top = m.top,

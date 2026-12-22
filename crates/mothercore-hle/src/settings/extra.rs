@@ -41,7 +41,7 @@ pub(super) struct Start {
 const OFF_ON: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
 const ON_OFF: &[(&str, &str)] = &[("1", "menu.choice.on"), ("0", "menu.choice.off")];
 
-/// Every start option, by its key in `LAYOUT` (`+key`).
+/// Every start option, by its key in `NAV_LAYOUT` (`+key`).
 pub(super) const STARTS: &[Start] = &[
     Start {
         key: "vehicle_auto_center",
@@ -74,12 +74,6 @@ pub(super) const STARTS: &[Start] = &[
         store: Store::Menu,
         values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
         first: Some("MOTHERCORE_DS_TRIGGERS"),
-    },
-    Start {
-        key: "output",
-        store: Store::Menu,
-        values: &[("0", "look.output.sdr"), ("1", "look.output.hdr10")],
-        first: Some("MOTHERCORE_HDR"),
     },
     Start {
         key: "ds_trigger_strength",
@@ -209,7 +203,20 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "stream_budget",
         store: Store::Menu,
-        values: &[("", "menu.value.default"), ("2000", "2000 MB"), ("3000", "3000 MB"), ("4000", "4000 MB"), ("5000", "5000 MB"), ("6000", "6000 MB")],
+        // The launcher's list too (`choices` of its `stream_budget`).
+        values: &[
+            ("", "menu.value.default"),
+            ("2000", "2000 MB"),
+            ("2200", "2200 MB"),
+            ("2500", "2500 MB"),
+            ("2800", "2800 MB"),
+            ("3000", "3000 MB"),
+            ("3500", "3500 MB"),
+            ("3977", "3977 MB"),
+            ("4000", "4000 MB"),
+            ("5000", "5000 MB"),
+            ("6000", "6000 MB"),
+        ],
         first: Some("--stream-budget"),
     },
     Start {
@@ -467,6 +474,20 @@ pub fn set_by_menu(var: &'static str) {
     SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).push(var);
 }
 
+/// The start options the launcher's own pages choose too. They are kept as written even at their
+/// default: a line taken out reads there as one the file lacks, and the launcher would write its own
+/// last choice again over the one made here.
+const LAUNCHER_CHOOSES: &[&str] = &["controls", "prompts", "ds_triggers", "fg_backend", "display_mode", "stream_budget"];
+
+/// What the file keeps for `o` at its value `to`; `None`: no line.
+fn kept(o: &Start, to: usize) -> Option<&'static str> {
+    let value = o.values[to].0;
+    if LAUNCHER_CHOOSES.contains(&o.key) {
+        return Some(if value.is_empty() { "default" } else { value });
+    }
+    (to != default_of(o) && !value.is_empty()).then_some(value)
+}
+
 /// A start option set to its value `to` and kept.
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
     let o = &STARTS[i];
@@ -525,7 +546,7 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         println!("settings       menu: {} -> {}{}", o.key, name(o.values[to].1), note);
         return;
     }
-    menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value));
+    menu::set_value(s, o.key, kept(o, to));
     if o.key.starts_with("panel_") {
         // At once: the panels read it at their next painting.
         mothercore_gpu::overlay::panels::set(o.key, value);
@@ -590,7 +611,7 @@ pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
     if current(s, i) == to {
         return;
     }
-    menu::set_value(s, o.key, (to != 0).then_some(o.values[to].0));
+    menu::set_value(s, o.key, kept(o, to));
     println!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
 }
 
@@ -856,8 +877,9 @@ mod tests {
     }
 
     /// Alt+Enter keeps the mode it switched to in the menu's file, the way
-    /// the menu's row does: borderless written, windowed (the default) taken
-    /// out, and a switch to what is already kept writes nothing.
+    /// the menu's row does: borderless and windowed (the default) both written,
+    /// so that the launcher sees either, and a switch to what is already kept
+    /// writes nothing.
     #[test]
     fn alt_enter_keeps_the_display_mode_for_the_next_start() {
         if fixed(STARTS.iter().position(|o| o.key == "display_mode").expect("display_mode")) {
@@ -887,8 +909,22 @@ mod tests {
         assert_eq!(after_on.as_deref(), Some("borderless"));
         assert!(file_on.contains("display_mode = borderless"), "{file_on:?}");
         assert_eq!(after_again.as_deref(), Some("borderless"));
-        assert_eq!(after_off, None);
-        assert!(!file_off.contains("display_mode"), "{file_off:?}");
+        assert_eq!(after_off.as_deref(), Some("windowed"));
+        assert!(file_off.contains("display_mode = windowed"), "{file_off:?}");
+    }
+
+    #[test]
+    fn an_option_the_launcher_chooses_is_written_at_its_default_too() {
+        let option = |key: &str| &STARTS[start(key).unwrap_or_else(|| panic!("missing start {key}"))];
+        for key in LAUNCHER_CHOOSES {
+            assert!(kept(option(key), 0).is_some(), "{key}");
+        }
+        assert_eq!(kept(option("display_mode"), 0), Some("windowed"));
+        assert_eq!(kept(option("stream_budget"), 0), Some("default"));
+        assert_eq!(kept(option("stream_budget"), 1), Some("2000"));
+        // Any other leaves the file at its default, as before.
+        assert_eq!(kept(option("stretch"), 0), None);
+        assert_eq!(kept(option("stretch"), 1), Some("1"));
     }
 
     #[test]

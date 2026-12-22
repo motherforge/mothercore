@@ -165,7 +165,7 @@ pub fn paint_abyssal_home(
     missing_tip: &str,
 ) -> HomeAction {
     let w = ui.available_width();
-    let h = 430.0_f32;
+    let h = 300.0_f32;
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     let p = ui.painter_at(rect);
     let rad = CornerRadius::same(14);
@@ -250,7 +250,7 @@ pub fn paint_abyssal_home(
         };
         let tw = ui.fonts_mut(|f| f.layout_no_wrap(heap_txt.clone(), chip_font.clone(), Color32::WHITE).size().x);
         let chip_r = Rect::from_min_size(pos2(chip_x, chip_y - 14.0), vec2(tw + 34.0, 28.0));
-        let resp = ui.interact(chip_r, ui.scope_id().with("home_heap_chip"), Sense::click()).on_hover_text("Open Quality -> Card Memory -> NVIDIA Inspector Shader Heap");
+        let resp = ui.interact(chip_r, ui.scope_id().with("home_heap_chip"), Sense::click()).on_hover_text("Open Performance: Card memory, NVIDIA Inspector Shader Heap");
         p.rect_filled(
             chip_r,
             CornerRadius::same(14),
@@ -339,10 +339,4 @@ pub fn paint_animated_stripe(ui: &egui::Ui, t: f64) {
         let seg = Rect::from_min_max(pos2((cx - hw).max(rect.left()), rect.top()), pos2((cx + hw).min(rect.right()), rect.bottom()));
         if seg.width() > 0.0 { p.rect_filled(seg, 0.0, t::alpha(t::cyan(), alpha)); }
     }
-}
-
-pub fn paint_chevron(p: &egui::Painter, center: Pos2, color: Color32) {
-    let stroke = Stroke::new(1.6, color);
-    p.line_segment([pos2(center.x - 2.5, center.y - 4.5), pos2(center.x + 2.0, center.y)], stroke);
-    p.line_segment([pos2(center.x + 2.0, center.y), pos2(center.x - 2.5, center.y + 4.5)], stroke);
 }

@@ -2,11 +2,11 @@
 
 When the game stops with exit code **`-2147483645`** (`0x80000003`), the crash report and `play.log` name an address such as `mothercore-image-b99f876b74d4a77f.dll+0x2279daa`. Each address below is one the game's own checks stop at, with what is known to cause it and what helps. Mothercore's crash report prints the matching entry by itself.
 
-For anything else, open an issue at https://github.com/motherforge/mothercore/issues with the logs zip (*Tools > Make zip* in the launcher).
+For anything else, open an issue at https://github.com/motherforge/mothercore/issues with the logs zip (*Logs > Make zip* in the launcher).
 
 ## Diagnosing `exit -2147483645` (`0x80000003`) by Exact Crash Offset
 
-Whenever the game exits with **`-2147483645`**, open **`the `data\<title-id>\crashes.log` file in your Mothercore data folder (*Tools > Saves* in the launcher opens the data folder)`** in Notepad and look at `#0` at the end of the file:
+Whenever the game exits with **`-2147483645`**, open **`the `data\<title-id>\crashes.log` file in your Mothercore data folder (*Advanced > Launcher Settings > Saves and settings* in the launcher opens the data folder)`** in Notepad and look at `#0` at the end of the file:
 ```text
 mothercore: unhandled exception 0x80000003 at mothercore-image-b99f876b74d4a77f.dll+0x3e42541
 ```

@@ -462,8 +462,8 @@ pub fn recommendation(hw: &Hardware) -> Vec<(&'static str, String)> {
 }
 
 /// The upscaler a first start begins with where DLSS is at hand: the suggestion's DLSS mode on an
-/// RTX card whose DLSS DLL is here, in place of `current`, the default made for every card (game
-/// taa, the game's own upscaler). `None` where the choice stays as it is: no NVIDIA card, no DLSS
+/// RTX card whose DLSS DLL is here, in place of `current`, the default made for every card (DLSS or
+/// FSR at the game's smallest usual size). `None` where the choice stays as it is: no NVIDIA card, no DLSS
 /// DLL, a card the suggestion keeps on FSR (a GTX has no DLSS), or a `current` other than that
 /// default (a choice saved before, or one made in F10).
 pub fn first_upscaler(hw: &Hardware, has_nvidia: bool, has_dlss: bool, current: &str) -> Option<String> {
@@ -695,17 +695,18 @@ mod tests {
     #[test]
     fn a_first_start_on_an_rtx_card_with_dlss_begins_on_dlss() {
         let rtx = hw("NVIDIA GeForce RTX 5070", 12.0, 2560, 1440, 240);
-        assert_eq!(first_upscaler(&rtx, true, true, "game taa"), Some("dlss quality".to_owned()));
+        assert_eq!(first_upscaler(&rtx, true, true, "default"), Some("dlss quality".to_owned()));
         // No DLSS DLL, no NVIDIA card, a choice made before: the upscaler stays as it is.
-        assert_eq!(first_upscaler(&rtx, true, false, "game taa"), None);
-        assert_eq!(first_upscaler(&rtx, false, true, "game taa"), None);
+        assert_eq!(first_upscaler(&rtx, true, false, "default"), None);
+        assert_eq!(first_upscaler(&rtx, false, true, "default"), None);
         assert_eq!(first_upscaler(&rtx, true, true, "fsr balanced"), None);
+        assert_eq!(first_upscaler(&rtx, true, true, "game taa"), None);
         assert_eq!(first_upscaler(&rtx, true, true, "dlss performance"), None);
         assert_eq!(first_upscaler(&rtx, true, true, "fsr native"), None);
         // A GTX card has no DLSS: the suggestion stays on the card's default there.
         let gtx = hw("NVIDIA GeForce GTX 1660", 6.0, 1920, 1080, 60);
-        assert_eq!(first_upscaler(&gtx, true, true, "game taa"), None);
-        assert_eq!(first_upscaler(&hw("AMD Radeon RX 7800 XT", 16.0, 2560, 1440, 60), false, true, "game taa"), None);
+        assert_eq!(first_upscaler(&gtx, true, true, "default"), None);
+        assert_eq!(first_upscaler(&hw("AMD Radeon RX 7800 XT", 16.0, 2560, 1440, 60), false, true, "default"), None);
     }
 
     #[test]

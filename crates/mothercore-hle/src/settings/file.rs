@@ -172,6 +172,22 @@ impl File {
         self.lines.retain(|l| entry(l).is_none_or(|(k, _)| k != key));
     }
 
+    /// [`File::remove`], and with each line the comment [`default_text`] put above it: the comment
+    /// lines right before it, where the first begins with `note`, and the blank line before them.
+    pub(super) fn remove_with_note(&mut self, key: &str, note: &str) {
+        while let Some(at) = self.lines.iter().position(|l| entry(l).is_some_and(|(k, _)| k == key)) {
+            let comments = self.lines[..at].iter().rev().take_while(|l| l.trim_start().starts_with(';')).count();
+            let mut from = at;
+            if comments > 0 && self.lines[at - comments].starts_with(note) {
+                from = at - comments;
+                if from > 0 && self.lines[from - 1].trim().is_empty() {
+                    from -= 1;
+                }
+            }
+            self.lines.drain(from..=at);
+        }
+    }
+
     pub(super) fn text(&self) -> String {
         let mut text = self.lines.join("\n");
         text.push('\n');

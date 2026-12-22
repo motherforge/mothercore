@@ -241,11 +241,36 @@ fn last_line_wins(lines: &[Line]) -> Vec<&Line> {
 /// Checks every line of an import file against what the menu has.
 pub(super) fn plan(lines: &[Line]) -> Plan {
     let mut plan = Plan::default();
-    for l in last_line_wins(lines) {
+    let lines = last_line_wins(lines);
+    let said = |section: &str, key: &str| lines.iter().find(|l| l.section == section && l.key == key).map(|l| l.value.as_str());
+    // An export from before HDR and the window had one switch each ([`super::merge_old_switches`]):
+    // the old keys count only where they were the ones in effect.
+    let old_hdr = said(MENU_SECTION, "output").and_then(flag) == Some(true)
+        && said(SETTINGS_SECTION, "hdr").is_none_or(|v| v.eq_ignore_ascii_case("default"));
+    let old_window = said(SETTINGS_SECTION, "borderless").and_then(flag);
+    for l in &lines {
         if l.section == HEADER {
             continue;
         }
         let name = format!("{}.{}", l.section, l.key);
+        match (l.section.as_str(), l.key.as_str()) {
+            (MENU_SECTION, "output") => {
+                if old_hdr && let Some(i) = SETTINGS.iter().position(|d| d.key == "hdr") {
+                    plan.settings.retain(|&(at, _)| at != i);
+                    plan.settings.extend(parse_choice(&SETTINGS[i], "on").map(|pick| (i, pick)));
+                }
+                continue;
+            }
+            (SETTINGS_SECTION, "borderless") => {
+                if let (Some(on), Some(i)) = (old_window, extra::start("display_mode")) {
+                    let wanted = if on { "borderless" } else { "windowed" };
+                    plan.starts.extend(STARTS[i].values.iter().position(|v| v.0 == wanted).map(|v| (i, v)));
+                }
+                continue;
+            }
+            (MENU_SECTION, "display_mode") if old_window.is_some() => continue,
+            _ => {}
+        }
         if excluded(&l.key) {
             plan.skipped.push((name, "machine-specific, never imported".to_owned()));
             continue;
@@ -1085,6 +1110,19 @@ mod tests {
         let later = plan(&parse(text).unwrap());
         assert!(later.menu.is_empty());
         assert_eq!(later.skipped.len(), 1);
+    }
+
+    #[test]
+    fn an_export_with_the_old_hdr_and_window_switches_sets_the_one_of_each() {
+        let read = |body: &str| plan(&parse(&format!("[mothercore-settings]\nversion = 1\n{body}")).unwrap());
+        let hdr = |p: &Plan| p.settings.iter().filter(|(i, _)| SETTINGS[*i].key == "hdr").map(|&(i, pick)| pick.map(|c| SETTINGS[i].choices[c].text)).collect::<Vec<_>>();
+        let window = |p: &Plan| p.starts.iter().filter(|(i, _)| STARTS[*i].key == "display_mode").map(|&(i, v)| STARTS[i].values[v].0).collect::<Vec<_>>();
+        let p = read("[settings]\nhdr = default\nborderless = on\n[menu]\noutput = 1\ndisplay_mode = windowed\n");
+        assert_eq!((hdr(&p), window(&p)), (vec![Some("on")], vec!["borderless"]));
+        // Off stays off, and a window switch at default leaves the mode to `display_mode`.
+        let p = read("[settings]\nhdr = off\nborderless = default\n[menu]\noutput = 1\ndisplay_mode = borderless\n");
+        assert_eq!((hdr(&p), window(&p)), (vec![Some("off")], vec!["borderless"]));
+        assert!(p.ignored.is_empty() && p.skipped.is_empty(), "{:?} {:?}", p.ignored, p.skipped);
     }
 
     #[test]

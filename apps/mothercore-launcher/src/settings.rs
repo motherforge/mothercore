@@ -10,23 +10,25 @@ use std::path::Path;
 /// out whether chosen or not; it is read as `auto` once.
 pub const PROMPTS_VERSION: &str = "2";
 
-/// Every key with its default, in the order they are written.
+/// Every key with its default, in the order they are written. A choice F10 has too begins as F10's
+/// does (the upscaler, the window, the frame-rate cap, the DualSense's triggers): a file saved before
+/// has its values written out, and keeps them.
 pub const DEFAULTS: &[(&str, &str)] = &[
     ("ui_language", ""),
     ("game_dir", ""),
     ("console", "series-x"),
     ("language", "auto"),
     ("skip_intro", "off"),
-    ("window_mode", "borderless"),
+    ("window_mode", "windowed"),
     ("monitor", "primary"),
     ("resolution", "default"),
     ("screen_size", "on"),
-    ("frame_rate", "60"),
+    ("frame_rate", "default"),
     ("vsync", "off"),
     ("even_pacing", "off"),
     ("hdr", "off"),
     ("exposure", "0"),
-    ("upscaler", "game taa"),
+    ("upscaler", "default"),
     ("fsr_version", "newest"),
     ("sharpening", "default"),
     ("frame_generation", "off"),
@@ -39,7 +41,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("invert_y", "off"),
     ("prompts", "auto"),
     ("prompts_version", PROMPTS_VERSION),
-    ("ds_triggers", "off"),
+    ("ds_triggers", "auto"),
     ("sdl_pads", "off"),
     ("first_person", "off"),
     ("perf_panel", "off"),
@@ -52,7 +54,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("quality_ultra", "off"),
     ("metrics", "off"),
     ("pipelines_all", "off"),
-    ("pipeline_wait", "off"),
     ("priority", "off"),
     ("mmcss", "off"),
     ("mods", "on"),
@@ -202,6 +203,20 @@ mod tests {
     }
 
     #[test]
+    fn a_choice_f10_has_too_begins_as_f10_does_and_a_saved_one_stays() {
+        let s = Settings::default();
+        for (key, value) in [("upscaler", "default"), ("window_mode", "windowed"), ("frame_rate", "default"), ("ds_triggers", "auto"), ("hdr", "off")] {
+            assert_eq!(s.get(key), value, "{key}");
+        }
+        let old = Settings::parse("window_mode = borderless\r\nframe_rate = 60\r\nupscaler = game taa\r\nds_triggers = off\r\npipeline_wait = off\r\n");
+        for (key, value) in [("upscaler", "game taa"), ("window_mode", "borderless"), ("frame_rate", "60"), ("ds_triggers", "off")] {
+            assert_eq!(old.get(key), value, "{key}");
+        }
+        // The key nothing read is gone from the file.
+        assert!(!old.text().contains("pipeline_wait"));
+    }
+
+    #[test]
     fn a_file_from_before_auto_icons_reads_xbox_as_auto_once() {
         // Before 1.7.4: `xbox` was the default and always written.
         let old = Settings::parse("prompts = xbox\r\n");
@@ -223,7 +238,7 @@ mod tests {
         s.set("crash_seen", "42");
         s.set("ui_language", "pt");
         s.reset("C:\\g");
-        assert_eq!(s.get("upscaler"), "game taa");
+        assert_eq!(s.get("upscaler"), "default");
         assert_eq!(s.get("crash_seen"), "42");
         assert_eq!(s.get("ui_language"), "pt");
         assert_eq!(s.get("game_dir"), "C:\\g");

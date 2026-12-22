@@ -182,8 +182,8 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     super::set_file_value(s, key, to);
 }
 
-/// The menu renderer: `new` (centered card, GDI) or `modern` (same card
-/// painted by the pure-Rust renderer). Legacy `classic` values normalize to
+/// The menu renderer: `new` (shown as Classic, painted with GDI) or `modern`
+/// (shown as MC Style, painted by the pure-Rust renderer). Legacy `classic` values normalize to
 /// `new`. The shared `settings.ini` `[layer] menu_style` key chooses it;
 /// default `new`.
 pub(super) fn style(s: &State) -> &'static str {
@@ -1418,9 +1418,9 @@ mod fallback_sync_tests {
         assert_eq!(s.menu.edit, None);
         s.menu.look.choosing = None;
 
-        // The Profiles style row maps to the legacy special row and keeps a
+        // The Overlay & Interface style row maps to the legacy special row and keeps a
         // pending chooser for the fallback renderer to edit.
-        move_to_tab(&mut s, "look.nav.profiles");
+        move_to_tab(&mut s, "look.nav.overlay");
         let mut on_style = false;
         for _ in 0..40 {
             if matches!(super::super::look::selected_item(&s), Some(Item::Style)) {

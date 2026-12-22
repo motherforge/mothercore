@@ -1,12 +1,14 @@
-//! The settings menu's centered card look: a 5-section navigation, scrolling
+//! The settings menu's centered card look: a 6-section navigation, scrolling
 //! rows on the left, and help for the selected row on the right. The rows,
 //! their values and what changing them does belong to `super::menu`; this
 //! file defines their layout and painting.
 //!
 //! Two renderers paint the same scene into a native-output-pixel card blended
-//! over the game by alpha: `new` uses GDI, `modern` uses a pure-Rust
-//! rasterizer. If painting is unavailable the caller falls back to the legacy
-//! text panel in `super::menu`.
+//! over the game by alpha: `new` (shown as Classic) uses GDI and draws a
+//! rounded dark card, `modern` (shown as MC Style) uses a pure-Rust rasterizer
+//! and draws square stone panels with bevelled edges. If painting is
+//! unavailable the caller falls back to the legacy text panel in
+//! `super::menu`.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -68,122 +70,69 @@ struct Tab {
     sections: Vec<Section>,
 }
 
-/// The tested options' places: tab, then its sections and their keys. A
-/// key that is not an option is passed over; `*style` is the menu's style.
-#[cfg(test)]
-pub(super) const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
-    (
-        "look.tab.display",
-        &[
-            (
-                "look.section.output",
-                &["+profile", "+allow_gate_violations", "+output", "+display_mode", "resolution", "frame_rate", "vsync", "sync_interval"],
-            ),
-            ("look.section.image", &["gamma", "exposure"]),
-            ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
-            ("look.section.effects", &["vignette", "film_grain", "lens_flares"]),
-            ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
-            ("look.section.language", &["language"]),
-            ("look.section.weather", &["weather_fix"]),
-            ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
-        ],
-    ),
-    (
-        "look.tab.controls",
-        &[
-            ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
-            ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
-            ("look.section.vehicle", &["*keyboard_driving"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
-        ],
-    ),
-    (
-        "look.tab.hud",
-        &[
-            ("look.section.indicators", &["+advisor"]),
-            (
-                "look.section.panels",
-                &["+perf_overlay", "+overlay_style", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
-            ),
-            ("look.section.panel_small", &["+panel_small_detail"]),
-        ],
-    ),
-    (
-        "look.tab.memory",
-        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])],
-    ),
-    (
-        "look.tab.upscaling",
-        &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "dlss_rr", "title_denoisers", "upscaler_sharpening"]),
-            ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
-        ],
-    ),
-    (
-        "look.tab.frames",
-        &[
-            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
-            ("look.section.compat", &["+mfg_unlocker"]),
-            ("look.section.latency", &["reflex", "reflex_warp", "antilag2"]),
-            ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
-        ],
-    ),
-];
-
-/// The 5-section navigation of the centered card (`new` and `modern` share this exact model).
+/// The options' places in the 6-section navigation of the centered card (`new` and `modern` share this
+/// exact model): tab, then its sections and their keys. The launcher's Settings page has the same six
+/// groups, by the same ids. A key that is not an option is passed over; `+key` is a start option, `*style`
+/// is the menu's style and the other `*` its own actions.
 pub(super) const NAV_LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
-    (
-        "look.nav.profiles",
-        &[
-            ("look.section.profile", &["+profile", "+allow_gate_violations"]),
-            ("look.section.menu_style", &["*style"]),
-        ],
-    ),
     (
         "look.nav.display",
         &[
-            ("look.section.output", &["+output", "+display_mode", "resolution", "frame_rate", "vsync", "sync_interval"]),
-            (
-                "look.section.panels",
-                &["+perf_overlay", "+overlay_style", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
-            ),
-            ("look.section.panel_small", &["+panel_small_detail"]),
-            ("look.section.image", &["gamma", "exposure"]),
+            ("look.section.output", &["+display_mode", "resolution", "+stretch"]),
             ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
-            ("look.section.effects", &["vignette", "film_grain", "lens_flares"]),
+            ("look.section.upscaler", &["upscaler", "upscaler_mode", "scaling_mode", "upscaler_sharpening", "dlss_rr", "taa"]),
+        ],
+    ),
+    (
+        "look.nav.performance",
+        &[
+            ("look.section.frames", &["frame_rate", "vsync", "sync_interval"]),
+            ("look.section.generation", &["frame_generation", "frame_generator"]),
+            ("look.section.latency", &["reflex", "reflex_warp", "antilag2"]),
+            ("look.section.detail", &["texture_detail", "+graphics_preset"]),
+            ("look.section.memory", &["+stream_budget", "+card_budget", "*heap"]),
+        ],
+    ),
+    (
+        "look.nav.picture",
+        &[
+            ("look.section.image", &["gamma", "exposure"]),
             ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
-            ("look.section.language", &["language"]),
-            ("look.section.output", &["+stretch"]),
+            ("look.section.camera", &["first_person"]),
+            ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
+            ("look.section.effects", &["vignette", "film_grain", "lens_flares"]),
         ],
     ),
     (
         "look.nav.controls",
         &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
-            ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
-            ("look.section.vehicle", &["*keyboard_driving"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+            ("look.section.pad", &["+controls", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+            ("look.section.vehicle", &["+vehicle_auto_center", "*keyboard_driving"]),
         ],
     ),
     (
-        "look.nav.diagnostics",
+        "look.nav.overlay",
         &[
+            (
+                "look.section.panels",
+                &["+perf_overlay", "+overlay_style", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
+            ),
+            ("look.section.panel_small", &["+panel_small_detail"]),
+            ("look.section.hud", &["hud_placement", "hud_scale", "+prompts"]),
             ("look.section.indicators", &["+advisor"]),
-            ("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"]),
-            ("look.section.latency", &["reflex", "reflex_warp", "antilag2"]),
-            ("look.section.weather", &["weather_fix"]),
-            ("look.section.menu", &["*see", "*text", "*export", "*import", "*restart"]),
+            ("look.section.language", &["language"]),
+            ("look.section.menu", &["*style", "*see", "*text"]),
         ],
     ),
     (
         "look.nav.advanced",
         &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "dlss_rr", "title_denoisers", "upscaler_sharpening"]),
-            ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
-            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
-            ("look.section.compat", &["+mfg_unlocker"]),
-            ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
+            ("look.section.profile", &["+profile", "+allow_gate_violations"]),
+            ("look.section.rendering", &["title_denoisers", "nvapi_cvv"]),
+            ("look.section.compat", &["+mfg_unlocker", "+fg_backend"]),
+            ("look.section.weather", &["weather_fix"]),
+            ("look.section.menu", &["*export", "*import", "*restart"]),
         ],
     ),
 ];
@@ -272,15 +221,16 @@ fn tabs(s: &State) -> Vec<Tab> {
     tabs[0].sections.push(Section { title: "look.section.other", items: other });
     let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_TABS.len()];
     for (o, opt) in s.opts.iter().enumerate() {
-        if opt.def.page == Page::Untested {
+        if opt.def.page == Page::Untested && !mothercore_game::settings::UNUSED.contains(&opt.def.key) {
             untested[untested_tab(opt.def.key)].push(Item::Opt(o));
         }
     }
-    // Untested title options live under Advanced as their own named sections (5 nav sections
-    // total instead of a slanted 10-tab strip).
+    // Untested title options live under Advanced, the last tab, as their own named sections (6 nav
+    // sections total instead of a slanted 10-tab strip).
+    let advanced = tabs.len() - 1;
     for (name, items) in UNTESTED_TABS.iter().zip(untested) {
         if !items.is_empty() {
-            tabs[4].sections.push(Section { title: name, items });
+            tabs[advanced].sections.push(Section { title: name, items });
         }
     }
     for t in &mut tabs {
@@ -743,8 +693,8 @@ fn view(s: &mut State) -> View {
     }
     .to_owned();
     let badge_style = match menu::style(s) {
-        "modern" => "MODERN RUST",
-        _ => "NEW",
+        "modern" => "MC STYLE",
+        _ => "CLASSIC",
     }
     .to_owned();
     let mut lines = Vec::new();
@@ -883,8 +833,8 @@ fn view(s: &mut State) -> View {
                             };
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
-                            let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
-                            let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
+                            let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v, true)).collect();
+                            let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted), true);
                             Line::Row { label, value, values, control, dim: unused(s, opt), pending }
                         }
                     }
@@ -996,8 +946,8 @@ fn view(s: &mut State) -> View {
                 Some(d) if !d.is_empty() => format!("{whose}: {d}"),
                 _ => whose.to_owned(),
             };
-            let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
-            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+            let mut options = vec![(with_size(s, opt, None, default_text, false), opt.wanted.is_none())];
+            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i)), false), opt.wanted == Some(i))));
             let mut notes = Vec::new();
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);
@@ -1123,10 +1073,17 @@ fn render_size_suffix(w: u32, h: u32, a: u32, b: u32, ratio: f64) -> String {
     format!(" · Internal render: {a} × {b} ({shown} of {w} × {h})")
 }
 
+/// The same in short, for the option's row.
+fn render_size_short(a: u32, b: u32, ratio: f64) -> String {
+    let pct = format!("{:.1}", ratio * 100.0);
+    format!(" · {a}×{b} ({}%)", pct.strip_suffix(".0").unwrap_or(&pct))
+}
+
 /// The render size of a value of the render scale or of the upscaler's mode,
-/// after its name. The default and choices say explicitly that this is the
-/// internal render size, not the game's output size.
-fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> String {
+/// after its name. The help's default and choices say explicitly that this is
+/// the internal render size, not the game's output size; a row (`short`) has
+/// room for the size and its share only.
+fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String, short: bool) -> String {
     let (w, h) = output_size(s);
     let size = match opt.def.key {
         "scaling_mode" => {
@@ -1151,6 +1108,7 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
         _ => None,
     };
     match size {
+        Some((a, b, ratio)) if short => format!("{text}{}", render_size_short(a, b, ratio)),
         Some((a, b, ratio)) => format!("{text}{}", render_size_suffix(w, h, a, b, ratio)),
         None => text,
     }
@@ -1435,12 +1393,12 @@ impl Canvas {
             .collect()
     }
 
-    fn line(&mut self, (ax, ay): (f32, f32), (bx, by): (f32, f32), t: f32, rgb: Rgb) {
+    fn line(&mut self, (ax, ay): (f32, f32), (bx, by): (f32, f32), t: f32, rgb: Rgb, a: f32) {
         let (dx, dy) = (bx - ax, by - ay);
         let len2 = (dx * dx + dy * dy).max(1e-6);
         let r = t / 2.0;
         let b = (ax.min(bx) - r, ay.min(by) - r, ax.max(bx) + r, ay.max(by) + r);
-        self.shape(b, rgb, 1.0, true, |px, py| {
+        self.shape(b, rgb, a, a >= 0.99, |px, py| {
             let s = (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0);
             ((px - ax - s * dx).powi(2) + (py - ay - s * dy).powi(2)).sqrt() - r
         });
@@ -1511,7 +1469,132 @@ impl CardLayout {
     }
 }
 
+/// The colours of a renderer's texts and marks.
+struct Skin {
+    /// Titles and the picked row.
+    text: Rgb,
+    /// Other rows and the help.
+    soft: Rgb,
+    /// What is off, or only a hint.
+    dim: Rgb,
+    /// The names of the other tabs.
+    tab: Rgb,
+    /// Headings, and the value in use.
+    accent: Rgb,
+    /// The picked row's value.
+    chosen: Rgb,
+    /// When a change takes effect.
+    note: Rgb,
+    good: Rgb,
+    warn: Rgb,
+}
+
+const CLASSIC_SKIN: Skin = Skin { text: WHITE, soft: IVORY, dim: DIM, tab: DIM, accent: LILAC, chosen: WHITE, note: PINK, good: GREEN, warn: AMBER };
+
+const BLOCK_SKIN: Skin = Skin {
+    text: (0xFF, 0xFF, 0xFF),
+    soft: (0xD0, 0xD0, 0xD0),
+    dim: (0x9C, 0x9C, 0x9C),
+    tab: (0xE4, 0xE4, 0xE4),
+    accent: BLOCK_LIME,
+    chosen: BLOCK_LIME,
+    note: (0xFF, 0xAA, 0x00),
+    good: BLOCK_LIME,
+    warn: (0xFF, 0x55, 0x55),
+};
+
+// The stone panels of MC Style: the card, its raised buttons, its sunken slots, and their edges.
+const BLOCK_CARD: Rgb = (0x2B, 0x2B, 0x2B);
+const BLOCK_BUTTON: Rgb = (0x3C, 0x3C, 0x3C);
+const BLOCK_SLOT: Rgb = (0x1F, 0x1F, 0x1F);
+const BLOCK_LIGHT: Rgb = (0x6E, 0x6E, 0x6E);
+const BLOCK_DARK: Rgb = (0x10, 0x10, 0x10);
+const BLOCK_GREEN: Rgb = (0x3C, 0x85, 0x27);
+const BLOCK_LIME: Rgb = (0x55, 0xFF, 0x55);
+
+/// What the shared scene is painted with: texts and shapes, and the parts of the menu made of them. The
+/// parts are Classic's unless a renderer has its own. `u` is the size of one unit of the card in pixels.
 trait Backend {
+    const SKIN: Skin;
+    /// A title, heading or value, which a renderer may set off from the ground.
+    fn draw_head(&mut self, x: f32, mid: f32, text: &str, px: f32, color: Rgb, alpha: f32) {
+        self.draw_text(x, mid, text, px, true, color, alpha);
+    }
+    fn head_right(&mut self, right: f32, mid: f32, text: &str, px: f32, color: Rgb, alpha: f32) {
+        let w = self.text_width(text, px, true);
+        self.draw_head(right - w, mid, text, px, color, alpha);
+    }
+    /// The whole card, `alpha` as solid as the chosen transparency leaves it.
+    fn card(&mut self, l: &CardLayout, alpha: f32) {
+        self.round_rect(l.x(-1.0), l.y(-1.0), l.x(REF_W + 1.0), l.y(REF_H + 1.0), l.s(15.0), CARD_LINE, 0.55);
+        self.round_rect(l.x(0.0), l.y(0.0), l.x(REF_W), l.y(REF_H), l.s(13.5), CARD_BG, alpha);
+        self.round_rect(l.x(2.0), l.y(2.0), l.x(REF_W - 2.0), l.y(REF_H - 2.0), l.s(12.0), CARD_BG2, 0.30);
+    }
+    /// The ground of the help column.
+    fn help_ground(&mut self, _l: &CardLayout) {}
+    /// A line between two parts of the card.
+    fn rule(&mut self, x0: f32, x1: f32, y: f32, u: f32, alpha: f32) {
+        self.line(x0, y, x1, y, u, CARD_LINE, alpha);
+    }
+    /// The line under a title.
+    fn title_rule(&mut self, x0: f32, x1: f32, y: f32, u: f32) {
+        self.line(x0, y, x1, y, u * 1.6, PINK, 0.85);
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn badge(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, u: f32, color: Rgb) {
+        self.round_rect(x0, y0, x1, y1, u * 5.0, color, 0.15);
+        self.line(x0 + u * 5.0, y1, x1 - u * 5.0, y1, u, color, 0.55);
+    }
+    /// A name's place in the navigation, with its mark at `dot`.
+    #[allow(clippy::too_many_arguments)]
+    fn tab(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, dot: f32, u: f32, active: bool) {
+        if active {
+            self.round_rect(x0, y0, x1, y1, u * 8.0, (17, 38, 58), 0.96);
+            self.rect(x0, y0 + u * 6.0, x0 + u * 3.0, y1 - u * 6.0, LILAC, 1.0);
+        }
+        self.circle(dot, (y0 + y1) * 0.5, u * 3.4, if active { LILAC } else { DIM }, if active { 1.0 } else { 0.7 });
+    }
+    /// The ground of an option's row.
+    fn row(&mut self, l: &CardLayout, y0: f32, y1: f32, picked: bool) {
+        if picked {
+            self.round_rect(l.x(208.0), y0, l.x(820.0), y1, l.s(6.0), (20, 48, 68), 0.82);
+            self.rect(l.x(208.0), y0 + l.s(5.0), l.x(211.0), y1 - l.s(5.0), LILAC, 1.0);
+        } else {
+            self.line(l.x(212.0), y1, l.x(816.0), y1, l.s(1.0), WHITE, 0.06);
+        }
+    }
+    /// The mark of a change that waits for the next start.
+    fn mark(&mut self, x: f32, mid: f32, u: f32) {
+        self.circle(x, mid, u * 2.6, PINK, 1.0);
+    }
+    fn switch(&mut self, x0: f32, mid: f32, u: f32, on: bool) {
+        let (w, h) = (u * 42.0, u * 20.0);
+        self.round_rect(x0, mid - h * 0.5, x0 + w, mid + h * 0.5, h * 0.5, if on { PINK } else { (43, 58, 78) }, 0.95);
+        let knob = if on { x0 + w - h * 0.5 } else { x0 + h * 0.5 };
+        self.circle(knob, mid, h * 0.5 - u * 2.5, IVORY, 1.0);
+    }
+    /// The arrow to the value before or after.
+    fn arrow(&mut self, x: f32, mid: f32, h: f32, right: bool, color: Rgb) {
+        let w = h * 0.45 * if right { 1.0 } else { -1.0 };
+        let t = (h * 0.14).max(1.2);
+        self.line(x - w / 2.0, mid - h / 2.0, x + w / 2.0, mid, t, color, 0.9);
+        self.line(x + w / 2.0, mid, x - w / 2.0, mid + h / 2.0, t, color, 0.9);
+    }
+    /// The part of a long list that is shown.
+    fn thumb(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
+        self.rect(x0, y0, x1, y1, LILAC, 0.42);
+    }
+    /// The value the cursor is on while one is chosen from the list.
+    fn cursor(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, u: f32) {
+        self.round_rect(x0, y0, x1, y1, u * 4.0, (28, 60, 82), 0.86);
+        self.rect(x0, y0, x0 + u * 4.0, y1, PINK, 0.9);
+    }
+    /// The ground of a question over the card.
+    fn dialog(&mut self, l: &CardLayout, x0: f32, y0: f32, x1: f32, y1: f32) {
+        self.round_rect(l.x(0.0), l.y(0.0), l.x(REF_W), l.y(REF_H), l.s(13.0), (4, 8, 14), 0.78);
+        self.round_rect(x0 - l.s(1.0), y0 - l.s(1.0), x1 + l.s(1.0), y1 + l.s(1.0), l.s(15.0), CARD_LINE, 0.85);
+        self.round_rect(x0, y0, x1, y1, l.s(13.0), (11, 19, 31), 0.98);
+    }
     fn text_width(&mut self, text: &str, px: f32, bold: bool) -> f32;
     fn draw_text(&mut self, x: f32, mid: f32, text: &str, px: f32, bold: bool, color: Rgb, alpha: f32);
     fn text_right(&mut self, right: f32, mid: f32, text: &str, px: f32, bold: bool, color: Rgb, alpha: f32) {
@@ -1578,17 +1661,19 @@ fn blend_straight(dst: &mut [u8; 4], color: Rgb, alpha: f32) {
     dst[3] = (oa * 255.0).round().clamp(0.0, 255.0) as u8;
 }
 
-/// Pure-Rust CPU renderer: rounded shapes, lines, and the overlay's hand-drawn bitmap font.
-/// No GDI or other OS drawing calls.
+/// Pure-Rust CPU renderer: square bevelled shapes and the overlay's hand-drawn bitmap font. No OS
+/// drawing calls, except for the letters of scripts that font does not have.
 struct RustCanvas {
     w: i32,
     h: i32,
+    /// How solid the grounds are ([`Backend::card`]).
+    glass: f32,
     px: Vec<[u8; 4]>,
 }
 
 impl RustCanvas {
     fn new(w: u32, h: u32) -> RustCanvas {
-        RustCanvas { w: w as i32, h: h as i32, px: vec![[0; 4]; (w * h) as usize] }
+        RustCanvas { w: w as i32, h: h as i32, glass: 1.0, px: vec![[0; 4]; (w * h) as usize] }
     }
     fn put(&mut self, x: i32, y: i32, color: Rgb, alpha: f32) {
         if x < 0 || y < 0 || x >= self.w || y >= self.h || alpha <= 0.0 {
@@ -1610,45 +1695,215 @@ impl RustCanvas {
     fn mono_metrics(px: f32) -> (f32, f32) {
         let gh = (px * 1.12).max(7.0);
         let gw = (gh * 10.0 / 18.0).max(4.0);
-        let adv = (gw + (px * 0.09).max(0.8)).max(1.0);
+        // Whole pixels, as the letters are placed: a text measures as wide as it is drawn.
+        let adv = (gw + (px * 0.09).max(0.8)).round().max(1.0);
         (gw, adv)
+    }
+    /// `text` with the letters the hand-drawn font has: ASCII punctuation for the typographic marks, and
+    /// Latin letters without their accents. Other scripts stay, and are drawn with a system font.
+    fn plain(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        for c in text.chars() {
+            let ascii = match c {
+                ' '..='~' => {
+                    out.push(c);
+                    continue;
+                }
+                '\u{2018}' | '\u{2019}' => "'",
+                '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{AB}' | '\u{BB}' => "\"",
+                '\u{BF}' | '\u{A1}' => "",
+                '\u{B7}' | '\u{2022}' => "|",
+                '\u{D7}' => "x",
+                '\u{2010}'..='\u{2015}' => "-",
+                '\u{2026}' => "...",
+                '\u{2192}' => ">",
+                '\u{A0}' | '\u{202F}' => " ",
+                '\u{C0}'..='\u{C5}' | '\u{100}' | '\u{102}' | '\u{104}' => "A",
+                '\u{E0}'..='\u{E5}' | '\u{101}' | '\u{103}' | '\u{105}' => "a",
+                '\u{C7}' | '\u{106}' | '\u{10C}' => "C",
+                '\u{E7}' | '\u{107}' | '\u{10D}' => "c",
+                '\u{C8}'..='\u{CB}' | '\u{118}' | '\u{11A}' => "E",
+                '\u{E8}'..='\u{EB}' | '\u{119}' | '\u{11B}' => "e",
+                '\u{11E}' => "G",
+                '\u{11F}' => "g",
+                '\u{CC}'..='\u{CF}' | '\u{130}' => "I",
+                '\u{EC}'..='\u{EF}' | '\u{131}' => "i",
+                '\u{141}' => "L",
+                '\u{142}' => "l",
+                '\u{D1}' | '\u{143}' => "N",
+                '\u{F1}' | '\u{144}' => "n",
+                '\u{D2}'..='\u{D6}' | '\u{D8}' => "O",
+                '\u{F2}'..='\u{F6}' | '\u{F8}' => "o",
+                '\u{152}' => "OE",
+                '\u{153}' => "oe",
+                '\u{C6}' => "AE",
+                '\u{E6}' => "ae",
+                '\u{DF}' => "ss",
+                '\u{15A}' | '\u{15E}' | '\u{160}' | '\u{218}' => "S",
+                '\u{15B}' | '\u{15F}' | '\u{161}' | '\u{219}' => "s",
+                '\u{D9}'..='\u{DC}' => "U",
+                '\u{F9}'..='\u{FC}' => "u",
+                '\u{179}' | '\u{17B}' | '\u{17D}' => "Z",
+                '\u{17A}' | '\u{17C}' | '\u{17E}' => "z",
+                _ => {
+                    out.push(c);
+                    continue;
+                }
+            };
+            out.push_str(ascii);
+        }
+        out
+    }
+    /// A letter of the hand-drawn font, `w` by `h` pixels with its corner at `x`, `y`.
+    #[allow(clippy::too_many_arguments)]
+    fn bitmap_letter(&mut self, x: i32, y: i32, (w, h): (i32, i32), ch: char, color: Rgb, alpha: f32) {
+        if ch == ' ' {
+            return;
+        }
+        let mask = mothercore_gpu::overlay::bitmap_glyph(ch);
+        for gy in 0..h {
+            let sy = (((gy as f32 + 0.5) * 18.0 / h as f32) as usize).min(17);
+            for gx in 0..w {
+                let sx = (((gx as f32 + 0.5) * 10.0 / w as f32) as usize).min(9);
+                if mask[sy][sx] {
+                    self.put(x + gx, y + gy, color, alpha);
+                }
+            }
+        }
+    }
+    /// The width of a chunky edge, in whole pixels.
+    fn edge(u: f32, units: f32) -> f32 {
+        (u * units).round().max(2.0)
+    }
+    /// The four sides of a square: the top and left in one colour, the bottom and right in the other.
+    #[allow(clippy::too_many_arguments)]
+    fn sides(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, t: f32, first: Rgb, second: Rgb) {
+        let (x0, y0, x1, y1) = (x0.round(), y0.round(), x1.round(), y1.round());
+        self.rect(x0, y1 - t, x1, y1, second, 1.0);
+        self.rect(x1 - t, y0, x1, y1 - t, second, 1.0);
+        self.rect(x0, y0, x1 - t, y0 + t, first, 1.0);
+        self.rect(x0, y0 + t, x0 + t, y1 - t, first, 1.0);
+    }
+    /// A square panel with a bevelled edge, raised from the ground or sunk into it.
+    #[allow(clippy::too_many_arguments)]
+    fn block(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, t: f32, fill: Rgb, alpha: f32, raised: bool) {
+        let (x0, y0, x1, y1) = (x0.round(), y0.round(), x1.round(), y1.round());
+        self.rect(x0, y0, x1, y1, fill, alpha);
+        let (first, second) = if raised { (BLOCK_LIGHT, BLOCK_DARK) } else { (BLOCK_DARK, BLOCK_BUTTON) };
+        self.sides(x0, y0, x1, y1, t, first, second);
     }
 }
 
 impl Backend for RustCanvas {
+    const SKIN: Skin = BLOCK_SKIN;
+    /// With a hard shadow, one pixel off at the usual sizes.
+    fn draw_head(&mut self, x: f32, mid: f32, text: &str, px: f32, color: Rgb, alpha: f32) {
+        let off = (px / 13.0).floor().max(1.0);
+        self.draw_text(x.round() + off, mid + off, text, px, true, (0, 0, 0), 0.85 * alpha);
+        self.draw_text(x.round(), mid, text, px, true, color, alpha);
+    }
+    fn card(&mut self, l: &CardLayout, alpha: f32) {
+        self.glass = alpha;
+        let (x0, y0, x1, y1) = (l.x(0.0).round(), l.y(0.0).round(), l.x(REF_W).round(), l.y(REF_H).round());
+        let t = Self::edge(l.k, 2.0);
+        self.sides(x0 - t, y0 - t, x1 + t, y1 + t, t, (0, 0, 0), (0, 0, 0));
+        self.block(x0, y0, x1, y1, Self::edge(l.k, 3.0), BLOCK_CARD, alpha, true);
+    }
+    fn help_ground(&mut self, l: &CardLayout) {
+        self.block(l.x(834.0), l.y(70.0), l.x(1144.0), l.y(841.0), Self::edge(l.k, 2.0), BLOCK_SLOT, self.glass, false);
+    }
+    fn rule(&mut self, x0: f32, x1: f32, y: f32, u: f32, _alpha: f32) {
+        let (y, t) = (y.round(), u.round().max(1.0));
+        self.rect(x0.round(), y - t, x1.round(), y, BLOCK_DARK, 1.0);
+        self.rect(x0.round(), y, x1.round(), y + t, BLOCK_LIGHT, 0.75);
+    }
+    fn title_rule(&mut self, x0: f32, x1: f32, y: f32, u: f32) {
+        let y = y.round();
+        self.rect(x0.round(), y, x1.round(), y + Self::edge(u, 2.0), BLOCK_GREEN, 1.0);
+    }
+    fn badge(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, u: f32, _color: Rgb) {
+        self.block(x0, y0, x1, y1, Self::edge(u, 2.0), BLOCK_SLOT, self.glass, false);
+    }
+    fn tab(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, dot: f32, u: f32, active: bool) {
+        self.block(x0, y0, x1, y1, Self::edge(u, 2.0), if active { BLOCK_GREEN } else { BLOCK_BUTTON }, self.glass.max(0.85), true);
+        let (half, mid) = ((u * 3.0).round(), ((y0 + y1) * 0.5).round());
+        let dot = dot.round();
+        self.rect(dot - half, mid - half, dot + half, mid + half, if active { BLOCK_LIME } else { BLOCK_DARK }, 1.0);
+    }
+    fn row(&mut self, l: &CardLayout, y0: f32, y1: f32, picked: bool) {
+        let t = Self::edge(l.k, 2.0);
+        self.block(l.x(208.0), y0, l.x(820.0), y1, t, BLOCK_SLOT, self.glass, false);
+        if picked {
+            self.rect(l.x(208.0).round(), y0.round(), l.x(820.0).round(), y1.round(), BLOCK_GREEN, 0.35);
+            self.sides(l.x(208.0), y0, l.x(820.0), y1, t, BLOCK_LIME, BLOCK_LIME);
+        }
+    }
+    fn mark(&mut self, x: f32, mid: f32, u: f32) {
+        let (half, x, mid) = ((u * 2.5).round().max(2.0), x.round(), mid.round());
+        self.rect(x - half, mid - half, x + half, mid + half, Self::SKIN.note, 1.0);
+    }
+    fn switch(&mut self, x0: f32, mid: f32, u: f32, on: bool) {
+        let (w, h, t) = (u * 42.0, u * 20.0, Self::edge(u, 2.0));
+        let (y0, y1) = (mid - h * 0.5, mid + h * 0.5);
+        self.block(x0, y0, x0 + w, y1, t, if on { BLOCK_GREEN } else { (0x4C, 0x4C, 0x4C) }, 1.0, false);
+        let knob = if on { x0 + w - h } else { x0 };
+        self.block(knob, y0, knob + h, y1, t, (0xC6, 0xC6, 0xC6), 1.0, true);
+        self.sides(knob, y0, knob + h, y1, t, (0xFF, 0xFF, 0xFF), (0x55, 0x55, 0x55));
+    }
+    fn arrow(&mut self, x: f32, mid: f32, h: f32, right: bool, color: Rgb) {
+        let p = (h / 7.0).round().max(1.0);
+        let (x, mid) = (x.round() - p * 2.0, mid.round());
+        for n in 0..4 {
+            let half = p * (if right { 3 - n } else { n }) as f32 + p * 0.5;
+            let x = x + p * n as f32;
+            self.rect(x, (mid - half).round(), x + p, (mid + half).round(), color, 1.0);
+        }
+    }
+    fn thumb(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
+        self.rect(x0.round(), y0.round(), x1.round(), y1.round(), BLOCK_GREEN, 1.0);
+    }
+    fn cursor(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, u: f32) {
+        self.rect(x0.round(), y0.round(), x1.round(), y1.round(), BLOCK_GREEN, 0.45);
+        self.sides(x0, y0, x1, y1, Self::edge(u, 2.0), BLOCK_LIME, BLOCK_LIME);
+    }
+    fn dialog(&mut self, l: &CardLayout, x0: f32, y0: f32, x1: f32, y1: f32) {
+        self.rect(l.x(0.0).round(), l.y(0.0).round(), l.x(REF_W).round(), l.y(REF_H).round(), (0, 0, 0), 0.7);
+        let t = Self::edge(l.k, 2.0);
+        self.sides(x0.round() - t, y0.round() - t, x1.round() + t, y1.round() + t, t, (0, 0, 0), (0, 0, 0));
+        self.block(x0, y0, x1, y1, Self::edge(l.k, 3.0), BLOCK_CARD, 1.0, true);
+    }
     fn text_width(&mut self, text: &str, px: f32, _bold: bool) -> f32 {
         let (_, adv) = Self::mono_metrics(px);
-        text.chars().count() as f32 * adv
+        mothercore_core::i18n::display_width(&Self::plain(text)) as f32 * adv
     }
-    fn draw_text(&mut self, x: f32, mid: f32, text: &str, px: f32, bold: bool, color: Rgb, alpha: f32) {
+    /// (Always in the font's one weight: a letter smeared bold is hard to read at these sizes.)
+    fn draw_text(&mut self, x: f32, mid: f32, text: &str, px: f32, _bold: bool, color: Rgb, alpha: f32) {
         let (gw, adv) = Self::mono_metrics(px);
         let gh = (px * 1.12).max(7.0);
         let gh_i = gh.ceil() as i32;
-        let gw_i = gw.ceil() as i32;
+        // At least a pixel between two letters.
+        let gw_i = (gw.ceil() as i32).min(adv as i32 - 1);
         let y0 = (mid - gh * 0.5).round() as i32;
         let mut cx = x.round() as i32;
-        for ch in text.chars() {
-            if ch != ' ' {
-                let mask = mothercore_gpu::overlay::bitmap_glyph(ch);
-                for gy in 0..gh_i {
-                    let sy = (((gy as f32 + 0.5) * 18.0 / gh_i as f32) as usize).min(17);
-                    let py = y0 + gy;
-                    if py < 0 || py >= self.h {
-                        continue;
-                    }
-                    for gx in 0..gw_i {
-                        let sx = (((gx as f32 + 0.5) * 10.0 / gw_i as f32) as usize).min(9);
-                        if mask[sy][sx] {
-                            let ax = cx + gx;
-                            self.put(ax, py, color, alpha);
-                            if bold {
-                                self.put(ax + 1, py, color, alpha * 0.55);
-                            }
+        for ch in Self::plain(text).chars() {
+            let cell = adv as i32 * mothercore_core::i18n::char_width(ch) as i32;
+            if ch.is_ascii() {
+                self.bitmap_letter(cx, y0, (gw_i, gh_i), ch, color, alpha);
+            } else {
+                // A cell with room for every font's line, set so that both kinds stand on one line.
+                let (h, up) = ((gh * 1.6).round() as i32, (gh * 0.44).round() as i32);
+                let traditional = mothercore_core::i18n::language() == "zh-TW";
+                match mothercore_gpu::overlay::system_glyph(ch, cell as u32, h as u32, (gh * 1.08).round() as u32, traditional) {
+                    Some(mask) => {
+                        for (i, &a) in mask.iter().enumerate().filter(|(_, a)| **a > 0) {
+                            let (gx, gy) = (i as i32 % cell, i as i32 / cell);
+                            self.put(cx + gx, y0 - up + gy, color, alpha * f32::from(a) / 255.0);
                         }
                     }
+                    None => self.bitmap_letter(cx, y0, (gw_i, gh_i), '?', color, alpha),
                 }
             }
-            cx += adv.round() as i32;
+            cx += cell;
         }
     }
     fn rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, color: Rgb, alpha: f32) {
@@ -1740,6 +1995,7 @@ impl GdiBackend {
 }
 
 impl Backend for GdiBackend {
+    const SKIN: Skin = CLASSIC_SKIN;
     fn text_width(&mut self, text: &str, px: f32, bold: bool) -> f32 {
         self.c.width(text, Self::font(px, bold))
     }
@@ -1760,7 +2016,7 @@ impl Backend for GdiBackend {
         if alpha <= 0.04 {
             return;
         }
-        self.c.line((ax, ay), (bx, by), thick, color);
+        self.c.line((ax, ay), (bx, by), thick, color, alpha);
     }
     fn circle(&mut self, cx: f32, cy: f32, r: f32, color: Rgb, alpha: f32) {
         if alpha <= 0.04 {
@@ -1805,34 +2061,93 @@ impl Backend for GdiBackend {
     }
 }
 
-fn chevron<B: Backend>(b: &mut B, x: f32, mid: f32, h: f32, right: bool, color: Rgb, alpha: f32) {
-    let w = h * 0.45 * if right { 1.0 } else { -1.0 };
-    let t = (h * 0.14).max(1.2);
-    b.line(x - w / 2.0, mid - h / 2.0, x + w / 2.0, mid, t, color, alpha);
-    b.line(x + w / 2.0, mid, x - w / 2.0, mid + h / 2.0, t, color, alpha);
+/// The room for a tab's name in the navigation.
+const NAV_ROOM: f32 = 160.0;
+
+/// The size the navigation's names are painted at, the same for all: 13, or the largest down to 11 every
+/// one of them fits at.
+fn nav_size<B: Backend>(b: &mut B, l: &CardLayout, names: &[String]) -> f32 {
+    let fits = |b: &mut B, size: f32| names.iter().all(|n| b.text_width(n, l.px(size), true) <= l.s(NAV_ROOM));
+    [13.0, 12.5, 12.0, 11.5].into_iter().find(|&size| fits(b, size)).unwrap_or(11.0)
+}
+
+/// The least space between a row's name and its value.
+const ROW_GAP: f32 = 16.0;
+
+/// A row's name and value as painted between `x0` and `x1`: their size and both texts. They are whole
+/// at 13, or at the largest size below it that has room for both; only where none has is the value cut
+/// short, then the name.
+fn row_texts<B: Backend>(b: &mut B, l: &CardLayout, label: &str, value: &str, x0: f32, x1: f32) -> (f32, String, String) {
+    let room = x1 - x0 - l.s(ROW_GAP);
+    let mut size = 13.0;
+    loop {
+        let px = l.px(size);
+        let name = b.text_width(label, px, false);
+        if name + b.text_width(value, px, true) <= room {
+            return (px, label.to_owned(), value.to_owned());
+        }
+        if (size - 0.5) * l.text < 10.5 {
+            let value = b.fitted(value, px, true, (room - name).max(room * 0.45));
+            let left = room - b.text_width(&value, px, true);
+            return (px, b.fitted(label, px, false, left), value);
+        }
+        size -= 0.5;
+    }
+}
+
+/// The help column's title: its size and its lines, one at 18 or at most two at the largest size they fit at.
+fn title_lines<B: Backend>(b: &mut B, l: &CardLayout, title: &str, room: f32) -> (f32, Vec<String>) {
+    let mut size = 18.0;
+    loop {
+        let mut lines = b.wrap(title, l.px(size), true, room);
+        let fits = lines.len() <= 2 && lines.iter().all(|line| b.text_width(line, l.px(size), true) <= room);
+        if fits || size <= 13.0 {
+            if !fits {
+                let rest = lines.split_off(lines.len().min(1)).join(" ");
+                lines.push(rest);
+                lines = lines.iter().map(|line| b.fitted(line, l.px(size), true, room)).collect();
+            }
+            return (size, lines);
+        }
+        size -= 1.0;
+    }
+}
+
+/// The options shown of a list with these heights in `room`: from the first, or from as far down as
+/// `focus` (the option in use, or the one the cursor is on) and the one after it need.
+fn options_shown(heights: &[f32], focus: usize, room: f32) -> std::ops::Range<usize> {
+    let last = (focus + 1).min(heights.len().saturating_sub(1));
+    let mut from = 0;
+    while from < focus && heights[from..=last].iter().sum::<f32>() > room {
+        from += 1;
+    }
+    let mut to = from;
+    let mut used = 0.0;
+    while to < heights.len() && (to == from || used + heights[to] <= room) {
+        used += heights[to];
+        to += 1;
+    }
+    from..to
 }
 
 /// The shared scene of both `new` (GDI) and `modern` (pure-Rust): 60% screen-centered
-/// frosted card, 5-section left nav, monospace rows, badges, help column and reset dialog.
+/// card, 6-section left nav, monospace rows, badges, help column and reset dialog.
 fn draw_card<B: Backend>(v: &View, w: u32, h: u32, b: &mut B) {
     let l = CardLayout::of(w, h, v.text);
-    // Drop shadow, card border, translucent dark frosted card and top inner highlight.
-    b.round_rect(l.x(-1.0), l.y(-1.0), l.x(REF_W + 1.0), l.y(REF_H + 1.0), l.s(15.0), CARD_LINE, 0.55);
-    let alpha = (0.94 - f32::from(v.see) / 100.0 * 0.55).clamp(0.35, 0.95);
-    b.round_rect(l.x(0.0), l.y(0.0), l.x(REF_W), l.y(REF_H), l.s(13.5), CARD_BG, alpha);
-    b.round_rect(l.x(2.0), l.y(2.0), l.x(REF_W - 2.0), l.y(REF_H - 2.0), l.s(12.0), CARD_BG2, 0.30);
-    b.line(l.x(20.0), l.y(1.7), l.x(REF_W - 20.0), l.y(1.7), l.s(1.0), WHITE, 0.16);
+    let skin = B::SKIN;
+    b.card(&l, (0.94 - f32::from(v.see) / 100.0 * 0.55).clamp(0.35, 0.95));
+    b.help_ground(&l);
 
     // Header: logo, title, subtitle, playtime and status badges.
     b.logo(l.x(18.0), l.y(12.0), l.s(34.0), 1.0);
     let mut entries: Vec<(&str, Rgb)> = vec![
-        (&v.badge_profile, LILAC),
-        (&v.badge_gate, if v.badge_gate_ok { GREEN } else { AMBER }),
-        (&v.badge_overlay, LILAC),
-        (&v.badge_style, LILAC),
+        (&v.badge_profile, skin.accent),
+        (&v.badge_gate, if v.badge_gate_ok { skin.good } else { skin.warn }),
+        (&v.badge_overlay, skin.accent),
+        (&v.badge_style, skin.accent),
     ];
     if let Some(next) = &v.badge_next {
-        entries.push((next.as_str(), AMBER));
+        entries.push((next.as_str(), skin.warn));
     }
     let gap = l.s(5.0);
     let badge_h = l.s(22.0);
@@ -1840,39 +2155,35 @@ fn draw_card<B: Backend>(v: &View, w: u32, h: u32, b: &mut B) {
     let total = widths.iter().sum::<f32>() + gap * (entries.len() as f32 - 1.0);
     let title_room = (l.x(REF_W - 18.0) - total - l.s(18.0) - l.x(60.0)).max(l.s(180.0));
     let title_shown = b.fitted("MOTHERCORE // CONTROL CENTER", l.px(20.0), true, title_room);
-    b.draw_text(l.x(60.0), l.y(27.0), &title_shown, l.px(20.0), true, WHITE, 1.0);
-    b.draw_text(l.x(60.0), l.y(48.0), "F10 / IN-GAME SETTINGS / SHARED SETTINGS.INI", l.px(11.5), false, DIM, 0.95);
+    b.draw_head(l.x(60.0), l.y(27.0), &title_shown, l.px(20.0), skin.text, 1.0);
+    b.draw_text(l.x(60.0), l.y(48.0), "F10 / IN-GAME SETTINGS / SHARED SETTINGS.INI", l.px(11.5), false, skin.dim, 0.95);
     if let Some(pt) = &v.playtime {
-        b.text_right(l.x(REF_W - 18.0), l.y(49.0), pt, l.px(11.5), false, LILAC, 0.95);
+        b.text_right(l.x(REF_W - 18.0), l.y(49.0), pt, l.px(11.5), false, skin.accent, 0.95);
     }
     let mut bx = l.x(REF_W - 18.0) - total;
     let by = l.y(13.0);
     for ((text, col), wd) in entries.iter().zip(widths) {
-        b.round_rect(bx, by, bx + wd, by + badge_h, l.s(5.0), *col, 0.15);
-        b.line(bx + l.s(5.0), by + badge_h, bx + wd - l.s(5.0), by + badge_h, l.s(1.0), *col, 0.55);
+        b.badge(bx, by, bx + wd, by + badge_h, l.k, *col);
         let shown = b.fitted(text, l.px(11.0), true, wd - l.s(10.0));
-        b.draw_text(bx + l.s(8.0), by + badge_h * 0.5, &shown, l.px(11.0), true, *col, 1.0);
+        b.draw_head(bx + l.s(8.0), by + badge_h * 0.5, &shown, l.px(11.0), *col, 1.0);
         bx += wd + gap;
     }
-    b.line(l.x(18.0), l.y(62.0), l.x(REF_W - 18.0), l.y(62.0), l.s(1.0), CARD_LINE, 0.9);
+    b.rule(l.x(18.0), l.x(REF_W - 18.0), l.y(62.0), l.k, 0.9);
 
-    // Left 5-section navigation.
+    // Left 6-section navigation.
     let nav_x0 = l.x(12.0);
     let nav_x1 = l.x(202.0);
     let nav_h = l.s(34.0);
     let mut ny = l.y(72.0);
-    for (i, name) in v.tabs.iter().enumerate() {
+    let names: Vec<String> = v.tabs.iter().map(|name| upper(name, v.chinese)).collect();
+    let nav_px = l.px(nav_size(b, &l, &names));
+    for (i, label) in names.iter().enumerate() {
         let active = i == v.tab;
         let y0 = ny;
         let y1 = y0 + nav_h;
-        if active {
-            b.round_rect(nav_x0, y0, nav_x1, y1, l.s(8.0), (17, 38, 58), 0.96);
-            b.rect(nav_x0, y0 + l.s(6.0), nav_x0 + l.s(3.0), y1 - l.s(6.0), LILAC, 1.0);
-        }
-        b.circle(l.x(26.0), y0 + nav_h * 0.5, l.s(3.4), if active { LILAC } else { DIM }, if active { 1.0 } else { 0.7 });
-        let label = upper(name, v.chinese);
-        let shown = b.fitted(&label, l.px(13.0), true, l.s(158.0));
-        b.draw_text(l.x(36.0), y0 + nav_h * 0.5, &shown, l.px(13.0), true, if active { WHITE } else { DIM }, if active { 1.0 } else { 0.88 });
+        b.tab(nav_x0, y0, nav_x1, y1, l.x(26.0), l.k, active);
+        let shown = b.fitted(label, nav_px, true, l.s(NAV_ROOM));
+        b.draw_head(l.x(36.0), y0 + nav_h * 0.5, &shown, nav_px, if active { skin.text } else { skin.tab }, if active { 1.0 } else { 0.88 });
         ny = y1 + l.s(4.0);
     }
 
@@ -1902,60 +2213,48 @@ fn draw_card<B: Backend>(v: &View, w: u32, h: u32, b: &mut B) {
         match line {
             Line::Heading(title) => {
                 let shown = b.fitted(title, l.px(12.0), true, lx1 - lx0);
-                b.draw_text(l.x(214.0), l.y(y0 + HEAD_H * 0.5), &shown, l.px(12.0), true, LILAC, 0.95);
-                b.line(lx0, l.y(y0 + HEAD_H - 2.0), lx1, l.y(y0 + HEAD_H - 2.0), l.s(1.0), CARD_LINE, 0.65);
+                b.draw_head(l.x(214.0), l.y(y0 + HEAD_H * 0.5), &shown, l.px(12.0), skin.accent, 0.95);
+                b.rule(lx0, lx1, l.y(y0 + HEAD_H - 2.0), l.k, 0.65);
             }
             Line::Row { label, value, values, control, dim, pending } => {
                 let picked = i == v.picked;
                 let row_top = l.y(y0 + 1.0);
                 let row_bot = l.y(y1 - 3.0);
                 let mid = (row_top + row_bot) * 0.5;
-                let ink = if picked { WHITE } else if *dim { DIM } else { IVORY };
-                if picked {
-                    b.round_rect(l.x(208.0), row_top, l.x(820.0), row_bot, l.s(6.0), (20, 48, 68), 0.82);
-                    b.rect(l.x(208.0), row_top + l.s(5.0), l.x(211.0), row_bot - l.s(5.0), LILAC, 1.0);
-                } else {
-                    b.line(l.x(212.0), l.y(y1 - 3.0), l.x(816.0), l.y(y1 - 3.0), l.s(1.0), WHITE, 0.06);
-                }
+                let ink = if picked { skin.text } else if *dim { skin.dim } else { skin.soft };
+                let value_ink = if picked { skin.chosen } else { ink };
+                b.row(&l, row_top, row_bot, picked);
                 if *pending {
-                    b.circle(l.x(219.0), mid, l.s(2.6), PINK, 1.0);
+                    b.mark(l.x(219.0), mid, l.k);
                 }
                 let label_x = l.x(if *pending { 226.0 } else { 216.0 });
                 match control {
                     Control::Switch(on) => {
-                        let sw = l.s(42.0);
-                        let sh = l.s(20.0);
-                        let sx = l.x(756.0);
-                        let sy = mid - sh * 0.5;
-                        let track = if *on { PINK } else { (43, 58, 78) };
-                        b.round_rect(sx, sy, sx + sw, sy + sh, sh * 0.5, track, 0.95);
-                        let r = sh * 0.5 - l.s(2.5);
-                        let knob_x = if *on { sx + sw - sh * 0.5 } else { sx + sh * 0.5 };
-                        b.circle(knob_x, mid, r, IVORY, 1.0);
+                        b.switch(l.x(756.0), mid, l.k, *on);
                         let word = if *on { yes_no.0 } else { yes_no.1 };
-                        b.text_right(l.x(746.0), mid, word, l.px(11.0), true, ink, 0.95);
+                        b.head_right(l.x(746.0), mid, word, l.px(11.0), value_ink, 0.95);
                         let room = (l.x(746.0) - label_x - l.s(48.0)).max(l.s(80.0));
                         let shown = b.fitted(label, l.px(13.0), false, room);
                         b.draw_text(label_x, mid, &shown, l.px(13.0), false, ink, 1.0);
                     }
                     Control::Choice => {
-                        let count = values.iter().position(|x| x == value).filter(|_| values.len() > 1).map(|idx| format!("{} / {}", idx + 1, values.len()));
-                        let mut value_end = l.x(798.0);
+                        let many = values.len() > 1;
+                        let count = values.iter().position(|x| x == value).filter(|_| many).map(|idx| format!("{} / {}", idx + 1, values.len()));
+                        // The value ends before the count, or before the arrows when it is none of the list.
+                        let mut value_end = l.x(if many { 756.0 } else { 798.0 });
                         if let Some(count) = &count {
                             let cw = b.text_width(count, l.px(11.0), true);
-                            b.text_right(l.x(752.0), mid, count, l.px(11.0), true, ink, 0.78);
-                            value_end = l.x(752.0) - cw - l.s(12.0);
+                            b.text_right(l.x(762.0), mid, count, l.px(11.0), true, ink, 0.78);
+                            value_end = l.x(762.0) - cw - l.s(12.0);
                         }
-                        let room = (value_end - label_x - l.s(16.0)).max(l.s(80.0));
-                        let value_shown = b.fitted(value, l.px(13.0), true, room.min(l.s(250.0)));
-                        b.text_right(value_end, mid, &value_shown, l.px(13.0), true, ink, 1.0);
-                        if values.len() > 1 {
+                        let (px, name, shown) = row_texts(b, &l, label, value, label_x, value_end);
+                        b.draw_text(label_x, mid, &name, px, false, ink, 1.0);
+                        b.head_right(value_end, mid, &shown, px, value_ink, 1.0);
+                        if many {
                             let ch = l.s(10.5);
-                            chevron(b, l.x(760.0), mid, ch, false, ink, 0.9);
-                            chevron(b, l.x(796.0), mid, ch, true, ink, 0.9);
+                            b.arrow(l.x(772.0), mid, ch, false, ink);
+                            b.arrow(l.x(796.0), mid, ch, true, ink);
                         }
-                        let shown = b.fitted(label, l.px(13.0), false, room.min((value_end - label_x - l.s(136.0)).max(l.s(80.0))));
-                        b.draw_text(label_x, mid, &shown, l.px(13.0), false, ink, 1.0);
                     }
                 }
             }
@@ -1965,9 +2264,9 @@ fn draw_card<B: Backend>(v: &View, w: u32, h: u32, b: &mut B) {
         let here = counter.0.to_string();
         let rest = format!("  /  {}", counter.1);
         let f = l.px(11.5);
-        b.draw_text(l.x(212.0), l.y(836.0), &here, f, true, WHITE, 0.95);
+        b.draw_head(l.x(212.0), l.y(836.0), &here, f, skin.text, 0.95);
         let hw = b.text_width(&here, f, true);
-        b.draw_text(l.x(212.0) + hw, l.y(836.0), &rest, f, false, DIM, 0.95);
+        b.draw_text(l.x(212.0) + hw, l.y(836.0), &rest, f, false, skin.dim, 0.95);
     }
     let total = content_end - top;
     if total > bottom - top + 0.5 {
@@ -1976,65 +2275,97 @@ fn draw_card<B: Backend>(v: &View, w: u32, h: u32, b: &mut B) {
         let shown = (bottom - top) / total;
         let t0 = top + (bottom - top) * (scroll / total);
         let t1 = (t0 + (bottom - top) * shown).min(bottom);
-        b.rect(sx, l.y(t0), sx + sw, l.y(t1), LILAC, 0.42);
+        b.thumb(sx, l.y(t0), sx + sw, l.y(t1));
     }
 
     // Right help / inspector column.
     let (hx0, hx1) = (l.x(846.0), l.x(1134.0));
     let mut hy = 80.0f32;
-    let title_shown = b.fitted(&v.help_title, l.px(18.0), true, hx1 - hx0);
-    b.draw_text(hx0, l.y(hy + 8.0), &title_shown, l.px(18.0), true, WHITE, 1.0);
+    let (title_size, title) = title_lines(b, &l, &v.help_title, hx1 - hx0);
+    for (n, line) in title.iter().enumerate() {
+        if n > 0 {
+            hy += title_size * v.text * 1.25;
+        }
+        b.draw_head(hx0, l.y(hy + 8.0), line, l.px(title_size), skin.text, 1.0);
+    }
     hy += 30.0;
-    b.line(hx0, l.y(hy), hx1, l.y(hy), l.s(1.6), PINK, 0.85);
+    b.title_rule(hx0, hx1, l.y(hy), l.k);
     hy += 14.0;
+    // (The steps between lines are in the card's own units, as `hy` is.)
     let help_px = l.px(12.5);
+    let help_step = 12.5 * v.text * 1.45;
     for line in b.wrap(&v.help_text, help_px, false, hx1 - hx0) {
         if hy > 648.0 {
             break;
         }
-        b.draw_text(hx0, l.y(hy), &line, help_px, false, IVORY, 0.96);
-        hy += help_px * 1.45;
+        b.draw_text(hx0, l.y(hy), &line, help_px, false, skin.soft, 0.96);
+        hy += help_step;
+    }
+    let note_px = l.px(12.0);
+    let note_step = 12.0 * v.text * 1.45;
+    let mut notes: Vec<(String, Rgb, bool)> = Vec::new();
+    for note in &v.notes {
+        let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
+        let warn_col = if warn.to_ascii_lowercase().contains("non-parity") { skin.warn } else { skin.note };
+        for (part, ink, bold) in [(warn, warn_col, true), (plain, skin.soft, false)] {
+            notes.extend(b.wrap(part, note_px, bold, hx1 - hx0).into_iter().map(|line| (line, ink, bold)));
+        }
     }
     if v.options.len() > 1 {
         hy += 10.0;
-        b.draw_text(hx0, l.y(hy), &v.words.options, l.px(12.0), true, LILAC, 0.95);
+        b.draw_head(hx0, l.y(hy), &v.words.options, l.px(12.0), skin.accent, 0.95);
+        let head = hy;
         hy += 24.0;
-        for (n, (option, current)) in v.options.iter().enumerate() {
-            if hy > 766.0 {
-                break;
-            }
+        let option_px = l.px(12.5);
+        let more = 12.5 * v.text * 1.3;
+        let room = hx1 - hx0 - l.s(8.0);
+        let texts: Vec<Vec<String>> = v
+            .options
+            .iter()
+            .map(|(option, current)| b.wrap(option, option_px, *current, room).iter().map(|line| b.fitted(line, option_px, *current, room)).collect())
+            .collect();
+        let heights: Vec<f32> = texts.iter().map(|lines| 26.0 + more * lines.len().saturating_sub(1) as f32).collect();
+        // The notes under the list keep their place; a list too long for the rest says which part is shown.
+        let end = if notes.is_empty() { 836.0 } else { 816.0 - note_step * (notes.len() - 1) as f32 };
+        let focus = v.choosing.or_else(|| v.options.iter().position(|o| o.1)).unwrap_or(0).min(texts.len() - 1);
+        let shown = options_shown(&heights, focus, end - hy);
+        if shown.len() < texts.len() {
+            let range = format!("{}-{} / {}", shown.start + 1, shown.end, texts.len());
+            b.text_right(hx1, l.y(head), &range, l.px(11.5), false, skin.dim, 0.95);
+            let (top, all) = (hy - 12.0, heights.iter().sum::<f32>());
+            let span = heights[shown.clone()].iter().sum::<f32>();
+            let from = top + span * heights[..shown.start].iter().sum::<f32>() / all;
+            b.thumb(l.x(1138.0), l.y(from), l.x(1141.0), l.y(from + span * span / all));
+        }
+        for n in shown {
+            let current = v.options[n].1;
             if v.choosing == Some(n) {
-                b.round_rect(hx0 - l.s(4.0), l.y(hy - 12.0), hx1, l.y(hy + 12.0), l.s(4.0), (28, 60, 82), 0.86);
-                b.rect(hx0 - l.s(4.0), l.y(hy - 12.0), hx0, l.y(hy + 12.0), PINK, 0.9);
+                let low = hy + heights[n] - 14.0;
+                b.cursor(hx0 - l.s(4.0), l.y(hy - 12.0), hx1, l.y(low), l.k);
             }
-            let shown = b.fitted(option, l.px(12.5), *current, hx1 - hx0 - l.s(8.0));
-            b.draw_text(hx0 + l.s(4.0), l.y(hy), &shown, l.px(12.5), *current, if *current { LILAC } else { IVORY }, if *current { 1.0 } else { 0.86 });
-            hy += 26.0;
+            for (i, line) in texts[n].iter().enumerate() {
+                let y = l.y(hy + more * i as f32);
+                b.draw_text(hx0 + l.s(4.0), y, line, option_px, current, if current { skin.accent } else { skin.soft }, if current { 1.0 } else { 0.86 });
+            }
+            hy += heights[n];
         }
     }
-    if !v.notes.is_empty() {
+    if !notes.is_empty() {
         hy += 8.0;
-        for note in &v.notes {
-            let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
-            let warn_col = if warn.to_ascii_lowercase().contains("non-parity") { AMBER } else { PINK };
-            for (part, ink, bold) in [(warn, warn_col, true), (plain, IVORY, false)] {
-                let note_px = l.px(12.0);
-                for line in b.wrap(part, note_px, bold, hx1 - hx0) {
-                    if hy > 824.0 {
-                        break;
-                    }
-                    b.draw_text(hx0, l.y(hy), &line, note_px, bold, ink, 0.96);
-                    hy += note_px * 1.45;
-                }
+        for (line, ink, bold) in &notes {
+            if hy > 824.5 {
+                break;
             }
+            b.draw_text(hx0, l.y(hy), line, note_px, *bold, *ink, 0.96);
+            hy += note_step;
         }
     }
 
     // Footer: note and compact key hints.
-    b.line(l.x(18.0), l.y(848.0), l.x(REF_W - 18.0), l.y(848.0), l.s(1.0), CARD_LINE, 0.75);
+    b.rule(l.x(18.0), l.x(REF_W - 18.0), l.y(848.0), l.k, 0.75);
     if let Some(note) = &v.foot_note {
         let shown = b.fitted(note, l.px(11.5), true, l.s(520.0));
-        b.draw_text(l.x(20.0), l.y(867.0), &shown, l.px(11.5), true, PINK, 0.96);
+        b.draw_head(l.x(20.0), l.y(867.0), &shown, l.px(11.5), skin.note, 0.96);
     }
     let mut hints = Vec::new();
     for key in ['T', 'A', 'B', 'Y'] {
@@ -2043,30 +2374,28 @@ fn draw_card<B: Backend>(v: &View, w: u32, h: u32, b: &mut B) {
         }
     }
     let hint_text = hints.join("   ");
-    b.text_right(l.x(REF_W - 18.0), l.y(867.0), &hint_text, l.px(11.0), false, DIM, 0.92);
+    b.text_right(l.x(REF_W - 18.0), l.y(867.0), &hint_text, l.px(11.0), false, skin.dim, 0.92);
 
     // Reset confirmation dialog over the card.
     if v.ask_reset {
-        b.round_rect(l.x(0.0), l.y(0.0), l.x(REF_W), l.y(REF_H), l.s(13.0), (4, 8, 14), 0.78);
         let (dx0, dy0, dx1, dy1) = (l.x(292.0), l.y(262.0), l.x(860.0), l.y(618.0));
-        b.round_rect(dx0 - l.s(1.0), dy0 - l.s(1.0), dx1 + l.s(1.0), dy1 + l.s(1.0), l.s(15.0), CARD_LINE, 0.85);
-        b.round_rect(dx0, dy0, dx1, dy1, l.s(13.0), (11, 19, 31), 0.98);
+        b.dialog(&l, dx0, dy0, dx1, dy1);
         let cx = l.x(334.0);
         let mut ty = 302.0;
         for line in b.wrap(&v.words.reset_title, l.px(28.0), true, dx1 - dx0 - l.s(84.0)) {
-            b.draw_text(cx, l.y(ty), &line, l.px(28.0), true, WHITE, 1.0);
+            b.draw_head(cx, l.y(ty), &line, l.px(28.0), skin.text, 1.0);
             ty += 36.0;
         }
-        b.line(cx, l.y(ty), l.x(818.0), l.y(ty), l.s(2.0), PINK, 0.9);
+        b.title_rule(cx, l.x(818.0), l.y(ty), l.k * 1.25);
         ty += 24.0;
         for line in b.wrap(&v.words.reset_text, l.px(13.0), false, dx1 - dx0 - l.s(84.0)) {
             if ty > 540.0 {
                 break;
             }
-            b.draw_text(cx, l.y(ty), &line, l.px(13.0), false, IVORY, 0.96);
+            b.draw_text(cx, l.y(ty), &line, l.px(13.0), false, skin.soft, 0.96);
             ty += 21.0;
         }
-        b.text_right(l.x(818.0), l.y(574.0), "A / ENTER  YES     B / ESC  NO", l.px(12.0), true, LILAC, 1.0);
+        b.text_right(l.x(818.0), l.y(574.0), "A / ENTER  YES     B / ESC  NO", l.px(12.0), true, skin.accent, 1.0);
     }
 }
 
@@ -2229,10 +2558,206 @@ pub(super) mod tests {
         });
     }
 
+    /// The sections of the tab `name`.
+    fn nav_tab(name: &str) -> &'static [(&'static str, &'static [&'static str])] {
+        NAV_LAYOUT.iter().find(|(tab, _)| *tab == name).map(|(_, sections)| *sections).unwrap_or_else(|| panic!("no tab {name}"))
+    }
+
     #[test]
-    fn the_display_tab_has_the_weather_fix_row_and_it_is_an_option() {
-        let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
-        let section = display.1.iter().find(|(title, _)| *title == "look.section.weather").map(|(_, keys)| *keys);
+    fn the_six_groups_name_every_tested_option_once() {
+        assert_eq!(
+            NAV_LAYOUT.iter().map(|(tab, _)| *tab).collect::<Vec<_>>(),
+            ["look.nav.display", "look.nav.performance", "look.nav.picture", "look.nav.controls", "look.nav.overlay", "look.nav.advanced"]
+        );
+        let keys: Vec<&str> = NAV_LAYOUT.iter().flat_map(|(_, s)| s.iter()).flat_map(|(_, k)| k.iter().copied()).collect();
+        // Nothing falls into "Other", and nothing is shown twice.
+        for def in mothercore_game::settings::SETTINGS.iter().filter(|s| s.page == Page::Picture) {
+            assert_eq!(keys.iter().filter(|&&k| k == def.key).count(), 1, "{}", def.key);
+        }
+        for o in super::super::extra::STARTS.iter().filter(|o| o.key != "panel_shown") {
+            assert_eq!(keys.iter().filter(|k| k.strip_prefix('+') == Some(o.key)).count(), 1, "{}", o.key);
+        }
+        // Every key is an option, and every name has its text.
+        for key in keys {
+            let known = match key.strip_prefix('+') {
+                Some(start) => super::super::extra::start(start).is_some(),
+                None => key.starts_with('*') || mothercore_game::settings::SETTINGS.iter().any(|s| s.key == key),
+            };
+            assert!(known, "{key} is no option");
+        }
+        for (tab, sections) in NAV_LAYOUT {
+            for name in std::iter::once(tab).chain(sections.iter().map(|(title, _)| title)) {
+                assert_ne!(mothercore_core::i18n::text(name), *name, "{name} has no text");
+            }
+        }
+    }
+
+    /// Each tab's name fits its place in the navigation, in every language and both renderers (a name
+    /// too long would be painted cut short).
+    #[test]
+    fn the_tab_names_fit_the_navigation_in_every_language() {
+        let locales = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
+        let (w, h) = (1920, 1080);
+        let l = CardLayout::of(w, h, 1.0);
+        let mut cut = Vec::new();
+        for (tag, _) in mothercore_core::i18n::languages() {
+            let text = std::fs::read_to_string(locales.join(format!("{tag}.json"))).expect("the language's file");
+            let chinese = tag.starts_with("zh");
+            let mut gdi = GdiBackend::new(w, h, chinese).expect("a canvas");
+            let mut rust = RustCanvas::new(w, h);
+            let names: Vec<String> = NAV_LAYOUT
+                .iter()
+                .map(|(tab, _)| {
+                    let name = text.lines().find_map(|line| line.trim().strip_prefix(&format!("\"{tab}\": \""))?.strip_suffix("\","));
+                    upper(name.unwrap_or_else(|| panic!("{tag} has no {tab}")), chinese)
+                })
+                .collect();
+            let (new_px, modern_px) = (l.px(nav_size(&mut gdi, &l, &names)), l.px(nav_size(&mut rust, &l, &names)));
+            for name in &names {
+                for (by, width) in [("new", gdi.text_width(name, new_px, true)), ("modern", rust.text_width(name, modern_px, true))] {
+                    if width > l.s(NAV_ROOM) {
+                        cut.push(format!("{tag} {by}: {name} ({width:.0} of {:.0})", l.s(NAV_ROOM)));
+                    }
+                }
+            }
+        }
+        assert!(cut.is_empty(), "{cut:#?}");
+    }
+
+    /// The settings with nothing chosen, as F10 shows them at a first start.
+    fn untouched() -> State {
+        use crate::settings::{Opt, SETTINGS, file};
+        State {
+            path: Default::default(),
+            file: file::File::parse(""),
+            opts: SETTINGS.iter().map(|def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None }).collect(),
+            menu: Default::default(),
+            manager: None,
+            live: true,
+            applied: false,
+        }
+    }
+
+    /// Every row has room for its name and any of its values, apart from each other and whole, at the
+    /// usual outputs and in both renderers.
+    #[test]
+    fn every_row_shows_its_name_and_each_value_whole() {
+        let mut s = untouched();
+        let mut cut = Vec::new();
+        for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            let l = CardLayout::of(w, h, 1.0);
+            let mut gdi = GdiBackend::new(64, 36, false).expect("a canvas");
+            let mut rust = RustCanvas::new(64, 36);
+            for tab in 0..tabs(&s).len() {
+                s.menu.look.tab = tab;
+                for line in view(&mut s).lines {
+                    let Line::Row { label, value, mut values, control: Control::Choice, .. } = line else { continue };
+                    let many = values.len() > 1;
+                    let listed = values.contains(&value);
+                    if !listed {
+                        values.push(value);
+                    }
+                    for value in &values {
+                        let mut check = |by: &str, (px, name, shown): (f32, String, String), width: f32, room: f32| {
+                            if name != label || shown != *value || width + l.s(ROW_GAP) > room + 0.01 || px < l.px(10.5) {
+                                cut.push(format!("{w} {by}: {name} | {shown} ({width:.0} of {room:.0})"));
+                            }
+                        };
+                        let end = |count: f32| if many && listed { 762.0 - count / l.k - 12.0 } else if many { 756.0 } else { 798.0 };
+                        let count = format!("{0} / {0}", values.len());
+                        let end_x = l.x(end(gdi.text_width(&count, l.px(11.0), true)));
+                        let got = row_texts(&mut gdi, &l, &label, value, l.x(216.0), end_x);
+                        let width = gdi.text_width(&got.1, got.0, false) + gdi.text_width(&got.2, got.0, true);
+                        check("new", got, width, end_x - l.x(216.0));
+                        let end_x = l.x(end(rust.text_width(&count, l.px(11.0), true)));
+                        let got = row_texts(&mut rust, &l, &label, value, l.x(216.0), end_x);
+                        let width = rust.text_width(&got.1, got.0, false) + rust.text_width(&got.2, got.0, true);
+                        check("modern", got, width, end_x - l.x(216.0));
+                    }
+                }
+            }
+        }
+        assert!(cut.is_empty(), "{cut:#?}");
+    }
+
+    #[test]
+    fn the_help_title_wraps_instead_of_being_cut() {
+        for (w, h) in [(1280, 720), (1920, 1080), (3840, 2160)] {
+            let l = CardLayout::of(w, h, 1.0);
+            let title = "PERFORMANCE PANEL AT START (F9)";
+            for (_, lines) in [
+                title_lines(&mut GdiBackend::new(64, 36, false).expect("a canvas"), &l, title, l.s(288.0)),
+                title_lines(&mut RustCanvas::new(64, 36), &l, title, l.s(288.0)),
+            ] {
+                assert_eq!(lines.join(" "), title);
+                assert_eq!(lines.len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_option_list_keeps_the_one_in_use_in_sight() {
+        let heights = [26.0; 32];
+        assert_eq!(options_shown(&heights, 0, 520.0), 0..20);
+        assert_eq!(options_shown(&heights, 18, 520.0), 0..20);
+        assert_eq!(options_shown(&heights, 19, 520.0), 1..21);
+        assert_eq!(options_shown(&heights, 31, 520.0), 12..32);
+        assert_eq!(options_shown(&heights[..4], 3, 520.0), 0..4);
+        assert_eq!(options_shown(&[], 0, 520.0), 0..0);
+    }
+
+    /// MC Style writes every language without a box for a missing letter, and draws a text as wide as it
+    /// measures it.
+    #[test]
+    fn mc_style_has_every_letter_and_measures_as_drawn() {
+        assert_eq!(RustCanvas::plain("driver\u{2019}s \u{B7} 1920\u{D7}1080 \u{2013} 50%"), "driver's | 1920x1080 - 50%");
+        assert_eq!(RustCanvas::plain("Schlie\u{DF}en, d\u{E9}faut, w\u{142}\u{105}cz"), "Schliessen, defaut, wlacz");
+        let locales = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
+        for (tag, _) in mothercore_core::i18n::languages().filter(|(tag, _)| !tag.starts_with("zh") && *tag != "ru") {
+            let text = std::fs::read_to_string(locales.join(format!("{tag}.json"))).expect("the language's file");
+            let text = text.trim_start_matches('\u{FEFF}').replace(['\r', '\n', '\t'], " ");
+            let left: std::collections::BTreeSet<char> = RustCanvas::plain(&text).chars().filter(|c| !matches!(c, ' '..='~')).collect();
+            assert!(left.is_empty(), "{tag}: {left:?}");
+        }
+        for px in [8.0, 11.0, 12.5, 13.0, 18.0, 26.0] {
+            let mut b = RustCanvas::new(1200, 60);
+            let text = "HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH";
+            let width = b.text_width(text, px, false);
+            b.draw_text(0.0, 30.0, text, px, false, WHITE, 1.0);
+            let right = (0..60 * 1200).filter(|i| b.px[*i][3] > 0).map(|i| i % 1200).max().unwrap() as f32;
+            assert!(right < width && right > width - px, "{px}: {right} of {width}");
+        }
+    }
+
+    /// The thin lines of Classic are as faint as they are asked to be.
+    #[test]
+    fn both_renderers_paint_faint_lines_faint() {
+        let mut gdi = GdiBackend::new(64, 36, false).expect("a canvas");
+        let mut rust = RustCanvas::new(64, 36);
+        gdi.line(4.0, 18.5, 60.0, 18.5, 1.0, WHITE, 0.06);
+        rust.line(4.0, 18.5, 60.0, 18.5, 1.0, WHITE, 0.06);
+        let at = 18 * 64 + 32;
+        assert_eq!(gdi.finish()[at][3], rust.finish()[at][3]);
+    }
+
+    /// The corners of the card are rounded in Classic and square in MC Style, where the edge is light at
+    /// the top left and dark at the bottom right.
+    #[test]
+    fn mc_style_is_square_and_bevelled() {
+        let at = |px: &[[u8; 4]], x: usize, y: usize| px[y * 1920 + x];
+        let (_, _, classic) = paint_gdi(&sample(false), 1920, 1080).unwrap();
+        let (_, _, blocks) = paint_rust(&sample(false), 1920, 1080).unwrap();
+        let l = CardLayout::of(1920, 1080, 1.0);
+        let (x0, y0, x1, y1) = (l.x(0.0).round() as usize, l.y(0.0).round() as usize, l.x(REF_W).round() as usize, l.y(REF_H).round() as usize);
+        assert_eq!(at(&classic, x0, y0)[3], 0);
+        for (x, y, edge) in [(x0, y0, BLOCK_LIGHT), (x0 + 1, y1 - 9, BLOCK_LIGHT), (x1 - 1, y1 - 1, BLOCK_DARK), (x0 + 9, y1 - 2, BLOCK_DARK)] {
+            assert_eq!(at(&blocks, x, y), [edge.0, edge.1, edge.2, 255], "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn the_advanced_tab_has_the_weather_fix_row_and_it_is_an_option() {
+        let section = nav_tab("look.nav.advanced").iter().find(|(title, _)| *title == "look.section.weather").map(|(_, keys)| *keys);
         assert_eq!(section, Some(&["weather_fix"][..]));
         assert!(mothercore_game::settings::SETTINGS.iter().any(|s| s.key == "weather_fix"), "weather_fix is no option");
         // Its strings are in the catalog (every locale has every English key: `mothercore_core::i18n`).
@@ -2242,15 +2767,14 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_display_tab_has_the_hdr_and_screen_effect_rows_and_each_is_an_option() {
-        let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
-        let section = |title: &str| display.1.iter().find(|(t, _)| *t == title).map(|(_, keys)| *keys);
-        assert_eq!(section("look.section.hdr"), Some(&["hdr", "hdr_paper_white", "hdr_peak_nits"][..]));
-        assert_eq!(section("look.section.effects"), Some(&["vignette", "film_grain", "lens_flares"][..]));
+    fn the_hdr_and_screen_effect_rows_are_in_their_tabs_and_each_is_an_option() {
+        let section = |tab: &str, title: &str| nav_tab(tab).iter().find(|(t, _)| *t == title).map(|(_, keys)| *keys);
+        assert_eq!(section("look.nav.display", "look.section.hdr"), Some(&["hdr", "hdr_paper_white", "hdr_peak_nits"][..]));
+        assert_eq!(section("look.nav.picture", "look.section.effects"), Some(&["vignette", "film_grain", "lens_flares"][..]));
         for key in ["hdr", "hdr_paper_white", "hdr_peak_nits", "vignette", "film_grain", "lens_flares", "motion_blur"] {
             assert!(mothercore_game::settings::SETTINGS.iter().any(|s| s.key == key), "{key} is no option");
             assert!(
-                LAYOUT.iter().flat_map(|(_, sections)| sections.iter()).any(|(_, keys)| keys.contains(&key)),
+                NAV_LAYOUT.iter().flat_map(|(_, sections)| sections.iter()).any(|(_, keys)| keys.contains(&key)),
                 "{key} has no row"
             );
         }
@@ -2258,13 +2782,8 @@ pub(super) mod tests {
 
     #[test]
     fn controls_tab_includes_keyboard_driving_toggle() {
-        let controls = LAYOUT
-            .iter()
-            .find(|(tab, _)| *tab == "look.tab.controls")
-            .expect("controls tab");
         assert!(
-            controls
-                .1
+            nav_tab("look.nav.controls")
                 .iter()
                 .any(|(_, items)| items.contains(&"*keyboard_driving"))
         );
@@ -2293,7 +2812,7 @@ pub(super) mod tests {
             badge_overlay: "MEDIUM OVERLAY".into(),
             badge_style: "NEW".into(),
             badge_next: Some("NEXT START: PERFORMANCE".into()),
-            tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
+            tabs: NAV_LAYOUT.iter().map(|(name, _)| t(name).to_owned()).collect(),
             tab: 5,
             lines,
             picked: 1,
@@ -2447,17 +2966,11 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn performance_panels_have_one_overlay_style_row_in_every_layout() {
-        for layout in [LAYOUT, NAV_LAYOUT] {
-            let keys: Vec<&str> = layout
-                .iter()
-                .flat_map(|(_, sections)| sections.iter())
-                .flat_map(|(_, keys)| keys.iter().copied())
-                .collect();
-            assert!(!keys.contains(&"+panel_shown"), "duplicate Panel shown row remains");
-            assert_eq!(keys.iter().filter(|&&k| k == "+overlay_style").count(), 1);
-            assert_eq!(keys.iter().filter(|&&k| k == "+perf_overlay").count(), 1);
-        }
+    fn performance_panels_have_one_overlay_style_row() {
+        let keys: Vec<&str> = NAV_LAYOUT.iter().flat_map(|(_, sections)| sections.iter()).flat_map(|(_, keys)| keys.iter().copied()).collect();
+        assert!(!keys.contains(&"+panel_shown"), "duplicate Panel shown row remains");
+        assert_eq!(keys.iter().filter(|&&k| k == "+overlay_style").count(), 1);
+        assert_eq!(keys.iter().filter(|&&k| k == "+perf_overlay").count(), 1);
     }
 
     /// A picture of the look in `MOTHERCORE_MENU_SHOT` (a .ppm file), to compare with Darner's.

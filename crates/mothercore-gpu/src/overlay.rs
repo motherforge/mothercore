@@ -21,6 +21,13 @@ mod font;
 pub fn bitmap_glyph(c: char) -> [[bool; 10]; 18] {
     font::glyph(c)
 }
+
+/// Coverage of a letter the bitmap font has no glyph for (Cyrillic, Chinese), from a system font: one
+/// byte a pixel of a `w` by `h` cell, the font `font_px` high in its middle. `None` where there is no
+/// such font to ask.
+pub fn system_glyph(c: char, w: u32, h: u32, font_px: u32, traditional_cjk: bool) -> Option<Vec<u8>> {
+    font::rasterize_sized(c, w, h, font_px, traditional_cjk)
+}
 pub mod perf;
 mod sensors;
 mod painted;

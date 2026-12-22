@@ -25,7 +25,7 @@
 //! export, a restart...) and what the launcher cannot write (NVIDIA's shader
 //! heap, the panel shown now) are not listed.
 
-use mothercore_game::settings::{Page, SETTINGS, Setting, When};
+use mothercore_game::settings::{Page, SETTINGS, Setting, UNUSED, When};
 
 use super::extra::{self, STARTS, Store};
 use super::look::{NAV_LAYOUT as LAYOUT, UNTESTED_TABS, untested_tab};
@@ -89,8 +89,9 @@ fn start(out: &mut Vec<String>, i: usize) {
         Store::Sensitivity | Store::InvertY | Store::WheelInvert | Store::VehicleAutoCenter => "controls",
     };
     out.push(format!(
-        "option\t{file}\t-\t{}\tstart\t{}\t{}\t{}",
+        "option\t{file}\t-\t{}\t{}\t{}\t{}\t{}",
         o.key,
+        if extra::live_now(o) { "now" } else { "start" },
         o.values[extra::default_of(o)].0,
         clean(t(&format!("look.start.{}.label", o.key))),
         clean(t(&format!("look.start.{}.about", o.key))),
@@ -149,11 +150,11 @@ pub fn text() -> String {
         tabs.push((tab, rows));
     }
     // The untested groups are sections of Advanced (the last nav tab), not tabs of
-    // their own, matching F10's 5-section NAV_LAYOUT (as `look::tabs` places them).
+    // their own, matching F10's NAV_LAYOUT (as `look::tabs` places them).
     if let Some((_, rows)) = tabs.last_mut() {
         for (n, tab) in UNTESTED_TABS.iter().enumerate() {
             let mut group = Vec::new();
-            for def in SETTINGS.iter().filter(|s| s.page == Page::Untested && untested_tab(s.key) == n) {
+            for def in SETTINGS.iter().filter(|s| s.page == Page::Untested && !UNUSED.contains(&s.key) && untested_tab(s.key) == n) {
                 setting(&mut group, def);
             }
             if !group.is_empty() {
@@ -188,10 +189,10 @@ mod tests {
             assert!(["settings", "menu", "controls"].contains(&l[1]), "{l:?}");
             assert!(["now", "reset", "start"].contains(&l[4]), "{l:?}");
         }
-        // Every option of the settings file, once.
+        // Every option of the settings file, once, but those nothing reads.
         for def in SETTINGS {
             let n = options.iter().filter(|l| l[1] == "settings" && l[3] == def.key).count();
-            assert_eq!(n, 1, "{}", def.key);
+            assert_eq!(n, usize::from(!UNUSED.contains(&def.key)), "{}", def.key);
         }
         // Every start option but those left out, once (shared layer options are listed as
         // `settings` too, so count by key rather than by file).
@@ -211,6 +212,35 @@ mod tests {
         // Every option is under a tab and a section.
         let first = lines.iter().position(|l| l[0] == "option").expect("options");
         assert!(lines[..first].iter().any(|l| l[0] == "tab") && lines[..first].iter().any(|l| l[0] == "section"));
+    }
+
+    #[test]
+    fn an_option_that_takes_effect_at_once_says_so() {
+        let text = text();
+        let when = |key: &str| {
+            text.lines()
+                .map(|l| l.split('\t').collect::<Vec<_>>())
+                .find(|l| l[0] == "option" && l[3] == key)
+                .map(|l| l[4].to_owned())
+                .unwrap_or_else(|| panic!("{key} is not listed"))
+        };
+        for key in [
+            "sensitivity", "invert_y", "wheel_invert", "overlay_style", "display_mode", "ds_trigger_strength", "ds_lightbar",
+            "haptics_gain", "panel_corner", "panel_scale", "panel_opacity", "panel_color", "panel_small_detail",
+        ] {
+            assert_eq!(when(key), "now", "{key}");
+        }
+        for key in ["profile", "ds_triggers", "stretch", "stream_budget", "card_budget", "fg_backend", "hdr"] {
+            assert_eq!(when(key), "start", "{key}");
+        }
+    }
+
+    #[test]
+    fn hdr_and_the_window_have_one_switch_each() {
+        let text = text();
+        let listed = |key: &str| text.lines().filter(|l| l.split('\t').nth(3) == Some(key)).count();
+        assert_eq!((listed("hdr"), listed("output")), (1, 0));
+        assert_eq!((listed("display_mode"), listed("borderless")), (1, 0));
     }
 
     #[test]

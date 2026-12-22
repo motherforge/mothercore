@@ -57,6 +57,13 @@ pub fn has_agility(layer: Option<&Layer>) -> bool {
     layer.is_some_and(|l| l.bin.join("D3D12").join("D3D12Core.dll").is_file())
 }
 
+/// FidelityFX Direct where the game looks for it: the folder `dittosr` beside `mothercore.exe`, or the
+/// one a `MOTHERCORE_DITTOSR_PATH` of the player's own variables names.
+pub fn has_dittosr(s: &Settings, layer: Option<&Layer>) -> bool {
+    let named = s.get("extra").split(';').filter_map(|p| p.split_once('=')).any(|(k, v)| k.trim().eq_ignore_ascii_case("MOTHERCORE_DITTOSR_PATH") && !v.trim().is_empty());
+    named || layer.and_then(|l| l.exe.parent()).is_some_and(|d| d.join("dittosr").is_dir())
+}
+
 /// An ordered list of `key = value` choices.
 pub type Values = Vec<(&'static str, String)>;
 
@@ -76,26 +83,29 @@ pub fn resolution_variable(choice: &str, monitor: &str) -> Option<String> {
     resolution_of(choice, monitor).filter(|r| !RES_SIZES.contains(&r.as_str()))
 }
 
+/// Every render size an upscaler is offered at: the two ultra ones (1.6.4) fell to "off", the
+/// upscaler and with it the frame generation's inputs gone.
+pub const MODES: [&str; 6] = ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"];
+
 fn mode_of(upscaler: &str, prefix: &str) -> Option<&'static str> {
     let mode = upscaler.strip_prefix(prefix)?;
-    // Every mode the picker offers: the two ultra ones (1.6.4) fell to "off", the upscaler
-    // and with it the frame generation's inputs gone.
-    ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"].into_iter().find(|m| *m == mode)
+    MODES.into_iter().find(|m| *m == mode)
 }
 
+/// The frame generation choices the game's files hold, as `<generator> <factor>`. Intel's (`xess`) is a
+/// variable of its own ([`xess_factor`]).
+pub const FRAME_GENERATIONS: [&str; 12] = [
+    "dlss 2x", "dlss 3x", "dlss 4x", "dlss 5x", "dlss 6x", "fsr 2x", "mvfg 2x", "mvfg 3x", "mvfg 4x", "mvfg 5x", "mvfg 6x", "ditto 2x",
+];
+
+/// The streaming budgets both menus offer, in MB (F10's own list is `stream_budget`'s in
+/// `mothercore_hle::settings`).
+pub const STREAM_BUDGETS: [&str; 10] = ["2000", "2200", "2500", "2800", "3000", "3500", "3977", "4000", "5000", "6000"];
+
 fn frame_generation(file: &mut Values, choice: &str) {
-    let (generator, factor) = match choice {
-        "dlss 2x" => ("dlss", "2x"),
-        "dlss 3x" => ("dlss", "3x"),
-        "dlss 4x" => ("dlss", "4x"),
-        "fsr 2x" => ("fsr", "2x"),
-        "mvfg 2x" => ("mvfg", "2x"),
-        "mvfg 3x" => ("mvfg", "3x"),
-        "mvfg 4x" => ("mvfg", "4x"),
-        _ => {
-            file.push(("frame_generation", "off".into()));
-            return;
-        }
+    let Some((generator, factor)) = choice.split_once(' ').filter(|_| FRAME_GENERATIONS.contains(&choice)) else {
+        file.push(("frame_generation", "off".into()));
+        return;
     };
     file.push(("frame_generator", generator.into()));
     file.push(("frame_generation", factor.into()));
@@ -130,24 +140,28 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     let res = resolution_of(s.get("resolution"), s.get("monitor")).filter(|r| RES_SIZES.contains(&r.as_str()));
     file.push(("resolution", res.unwrap_or_else(|| "default".into())));
     // The menu's own steps go to the file (F10 can change them); any other rate is a variable.
-    let rate = frame_rate(s.get("frame_rate"));
-    file.push(("frame_rate", if RATE_STEPS.contains(&rate) { rate.to_string() } else { "default".into() }));
-    // A DLSS choice with no DLSS here (the DLL not fetched, or another card now): the same mode by FSR.
+    let rate = rate_choice(s.get("frame_rate")).filter(|r| RATE_STEPS.contains(r));
+    file.push(("frame_rate", rate.map_or_else(|| "default".into(), |r| r.to_string())));
+    // A DLSS or FidelityFX Direct choice with its library not here (the DLL not fetched, or another card
+    // now): the same mode by FSR.
     let mut up = upscaler_for_console(s.get("upscaler"), s.get("console") == "series-s");
-    if let Some(mode) = mode_of(&up, "dlss ")
-        && !has_dlss(layer)
-    {
+    if let Some(mode) = mode_of(&up, "dlss ").filter(|_| !has_dlss(layer)).or_else(|| mode_of(&up, "dittosr ").filter(|_| !has_dittosr(s, layer))) {
         up = format!("fsr {mode}");
     }
-    if let Some(mode) = mode_of(&up, "dlss ") {
-        file.push(("upscaler", "dlss".into()));
-        file.push(("upscaler_mode", mode.into()));
-        file.push(("upscaler_sharpening", s.get("sharpening").into()));
-        frame_generation(&mut file, s.get("frame_generation"));
-    } else if let Some(mode) = mode_of(&up, "fsr ")
-        && has_fsr(layer)
-    {
-        file.push(("upscaler", "fsr".into()));
+    let chosen = if let Some(mode) = mode_of(&up, "dlss ") {
+        Some(("dlss", mode))
+    } else if let Some(mode) = mode_of(&up, "dittosr ") {
+        Some(("dittosr", mode))
+    } else if let Some(mode) = mode_of(&up, "fsr ") {
+        has_fsr(layer).then_some(("fsr", mode))
+    } else if up == "default" || mode_of(&up, "default ").is_some() {
+        // F10's default: DLSS where the card has it, else FSR.
+        (has_dlss(layer) || has_fsr(layer)).then_some(("default", mode_of(&up, "default ").unwrap_or("default")))
+    } else {
+        None
+    };
+    if let Some((by, mode)) = chosen {
+        file.push(("upscaler", by.into()));
         file.push(("upscaler_mode", mode.into()));
         file.push(("upscaler_sharpening", s.get("sharpening").into()));
         frame_generation(&mut file, s.get("frame_generation"));
@@ -175,13 +189,15 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
         _ => "new",
     };
     file.push(("menu_style", menu_style.into()));
-    if s.get("window_mode") != "fullscreen" {
-        file.push(("display_mode", s.get("window_mode").into()));
-    }
-    file.push(("output", if s.on("hdr") { "1" } else { "0" }.into()));
+    // The game's full screen is the borderless window: the file, and F10's row, know these two.
+    file.push(("display_mode", if s.get("window_mode") == "windowed" { "windowed" } else { "borderless" }.into()));
+    // One switch, `hdr`: off is written too, so that nothing older in the file leaves it on.
+    file.push(("hdr", if s.on("hdr") { "on" } else { "off" }.into()));
+    file.push(("stream_budget", stream_budget(s.get("stream_budget")).map_or_else(|| "default".into(), |mb| mb.to_string())));
+    file.push(("weather_fix", if s.on("weather_fix") { "on" } else { "default" }.into()));
     file.push(("prompts", s.get("prompts").into()));
     file.push(("controls", s.get("input").into()));
-    file.push(("ds_triggers", if s.on("ds_triggers") { "1" } else { "0" }.into()));
+    file.push(("ds_triggers", match s.get("ds_triggers") { "on" => "1", "off" => "0", _ => "auto" }.into()));
     // Streamline only where it can run: its files here and DLSS's frame generation asked for.
     file.push(("fg_backend", if streamline_usable(s, layer) && s.get("fg_backend") == "streamline" { "streamline" } else { "ngx" }.into()));
     (file, menu)
@@ -315,8 +331,8 @@ pub fn f10_changes(before: &str, settings: &str, menu: &str, controls: &str, dls
     if let Some(v) = st("resolution") {
         out.push(("resolution", if v == "default" { "default".into() } else { v }));
     }
-    // Only the launcher's own caps: its picker would make any other its first.
-    if let Some(v) = st("frame_rate").filter(|v| ["30", "40", "60", "120", "240"].contains(&v.as_str())) {
+    // F10's caps, and its default (the game's own rate).
+    if let Some(v) = st("frame_rate").filter(|v| v == "default" || v.parse().is_ok_and(|r| RATE_STEPS.contains(&r))) {
         out.push(("frame_rate", v));
     }
     if let Some(v) = st("profile").or_else(|| mn("profile")).or_else(|| mn("console")) {
@@ -349,22 +365,28 @@ pub fn f10_changes(before: &str, settings: &str, menu: &str, controls: &str, dls
             _ => {}
         }
     }
-    const MODES: [&str; 6] = ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"];
     if st("upscaler").is_some() || st("upscaler_mode").is_some() {
-        match (now("upscaler").as_deref(), now("upscaler_mode")) {
+        let mode = now("upscaler_mode").filter(|m| MODES.contains(&m.as_str()));
+        match (now("upscaler").as_deref(), mode) {
             (Some("off"), _) => out.push(("upscaler", "game taa".into())),
-            (Some(by @ ("fsr" | "dlss")), Some(mode)) if (by == "fsr" || dlss) && MODES.contains(&mode.as_str()) => {
-                out.push(("upscaler", format!("{by} {mode}")));
+            (Some("default"), None) => out.push(("upscaler", "default".into())),
+            (Some("default"), Some(mode)) => out.push(("upscaler", format!("default {mode}"))),
+            // With its mode at default an upscaler renders at the layer's own size, performance.
+            (Some(by @ ("fsr" | "dlss" | "dittosr")), mode) if by != "dlss" || dlss => {
+                out.push(("upscaler", format!("{by} {}", mode.as_deref().unwrap_or("performance"))));
             }
             _ => {}
         }
     }
     if st("frame_generation").is_some() || st("frame_generator").is_some() {
         match (now("frame_generation").as_deref(), now("frame_generator")) {
-            (Some("off"), _) => out.push(("frame_generation", "off".into())),
-            (Some(factor), Some(by)) => {
-                let choice = format!("{by} {factor}");
-                if ["dlss 2x", "dlss 3x", "dlss 4x", "fsr 2x", "mvfg 2x", "mvfg 3x", "mvfg 4x"].contains(&choice.as_str()) && (by != "dlss" || dlss) {
+            (Some("off" | "default"), _) => out.push(("frame_generation", "off".into())),
+            (Some(factor), by) => {
+                // The default generator is DLSS's where the card has it, else FSR's, which makes one
+                // picture to each frame whatever is asked, as FidelityFX Direct's does.
+                let by = by.filter(|b| b != "default").unwrap_or_else(|| if dlss { "dlss" } else { "fsr" }.to_owned());
+                let choice = if matches!(by.as_str(), "fsr" | "ditto") { format!("{by} 2x") } else { format!("{by} {factor}") };
+                if FRAME_GENERATIONS.contains(&choice.as_str()) && (by != "dlss" || dlss) {
                     out.push(("frame_generation", choice));
                 }
             }
@@ -372,18 +394,67 @@ pub fn f10_changes(before: &str, settings: &str, menu: &str, controls: &str, dls
         }
     }
     for (file_key, key) in [("prompts", "prompts"), ("controls", "input"), ("fg_backend", "fg_backend")] {
-        if let Some(v) = mn(file_key) {
+        if let Some(v) = st(file_key).or_else(|| mn(file_key)) {
             out.push((key, v));
         }
     }
-    for (file_key, key) in [("ds_triggers", "ds_triggers"), ("output", "hdr")] {
-        match mn(file_key).as_deref() {
-            Some("1") => out.push((key, "on".into())),
-            Some("0") => out.push((key, "off".into())),
+    match st("hdr").as_deref() {
+        Some("on" | "1") => out.push(("hdr", "on".into())),
+        Some(_) => out.push(("hdr", "off".into())),
+        None => {}
+    }
+    if let Some(v) = st("weather_fix") {
+        out.push(("weather_fix", if matches!(v.as_str(), "on" | "1") { "on" } else { "off" }.into()));
+    }
+    match st("display_mode").as_deref() {
+        Some(v @ ("windowed" | "borderless")) => out.push(("window_mode", v.to_owned())),
+        _ => {}
+    }
+    match st("ds_triggers").as_deref() {
+        Some("auto") => out.push(("ds_triggers", "auto".into())),
+        Some("1") => out.push(("ds_triggers", "on".into())),
+        Some("0") => out.push(("ds_triggers", "off".into())),
+        _ => {}
+    }
+    if let Some(v) = st("stream_budget") {
+        out.push(("stream_budget", stream_budget(&v).map_or_else(|| "default".into(), |mb| mb.to_string())));
+    }
+    out
+}
+
+/// What the file already had of the three choices the launcher began to write there with the settings
+/// cleanup, for a record ([`WRITTEN`]'s text, `before`) from before that: HDR turned on in F10 (or by the
+/// old `output` switch where `hdr` said nothing), the weather fix turned on there, and F10's streaming
+/// budget where the launcher chose none. Without this the launcher's first write would undo them, never
+/// having shown them.
+pub fn first_shared(before: &str, settings: &str, s: &Settings) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    let unwritten = |key: &str| !before.is_empty() && crate::options::value_in(before, &format!("settings.{key}")).is_none();
+    let now = |key: &str| crate::options::value_in(settings, key).map(|v| v.to_ascii_lowercase());
+    if unwritten("hdr") {
+        match now("hdr").as_deref() {
+            Some("on") => out.push(("hdr", "on".to_owned())),
+            None | Some("default") if now("output").as_deref() == Some("1") => out.push(("hdr", "on".to_owned())),
             _ => {}
         }
     }
+    if unwritten("weather_fix") && matches!(now("weather_fix").as_deref(), Some("on" | "1")) {
+        out.push(("weather_fix", "on".to_owned()));
+    }
+    if unwritten("stream_budget")
+        && s.get("stream_budget") == "default"
+        && let Some(mb) = now("stream_budget").and_then(|v| stream_budget(&v))
+    {
+        out.push(("stream_budget", mb.to_string()));
+    }
     out
+}
+
+/// [`first_shared`] for `s`'s title in `layer`'s data folder.
+pub fn first_shared_of(layer: &Layer, s: &Settings) -> Vec<(&'static str, String)> {
+    let Some(id) = crate::paths::title_id(s.get("game_dir")) else { return Vec::new() };
+    let data = layer.home.join("data").join(id);
+    first_shared(&crate::options::read_text(&data.join(WRITTEN)), &crate::options::read_text(&data.join("settings.ini")), s)
 }
 
 /// The overlay's style as the game's files and `MOTHERCORE_OVERLAY_STYLE` keep it (`classic`,
@@ -661,6 +732,11 @@ pub fn frame_rate(value: &str) -> u32 {
     value.trim().parse::<u32>().ok().filter(|r| RATE_RANGE.contains(r)).unwrap_or(60)
 }
 
+/// The cap a settings value asks for; `None` for `default`, the game's own rate.
+pub fn rate_choice(value: &str) -> Option<u32> {
+    (value.trim() != "default").then(|| frame_rate(value))
+}
+
 /// The key of a `key = value` line of an ini file; `None` for a comment, a `[section]` header or
 /// any other line.
 fn ini_key(line: &str) -> Option<&str> {
@@ -715,7 +791,8 @@ pub fn set_ini_values(path: &Path, values: &Values) -> std::io::Result<()> {
 
 /// The variable the game takes each choice [`menu_choices`] writes to its files by, for a Play with
 /// no title id to find those files by (`upscaler_mode` goes as `MOTHERCORE_UPSCALER_SCALE`, in
-/// [`environment`]; `texture_upgrades_a_frame` is the title's own option, with no variable).
+/// [`environment`], and `stream_budget` on the command line, in [`arguments`];
+/// `texture_upgrades_a_frame` is the title's own option, with no variable).
 const FILE_VARIABLES: &[(&str, &str)] = &[
     ("profile", "MOTHERCORE_PROFILE"),
     ("allow_gate_violations", "MOTHERCORE_ALLOW_GATE_VIOLATIONS"),
@@ -726,7 +803,7 @@ const FILE_VARIABLES: &[(&str, &str)] = &[
     ("resolution", "MOTHERCORE_RESOLUTION"),
     ("upscaler", "MOTHERCORE_UPSCALER"),
     ("frame_rate", "MOTHERCORE_FRAME_RATE"),
-    ("output", "MOTHERCORE_HDR"),
+    ("hdr", "MOTHERCORE_HDR"),
     ("upscaler_sharpening", "MOTHERCORE_SHARPENING"),
     ("exposure", "MOTHERCORE_EXPOSURE"),
     ("frame_generation", "MOTHERCORE_FRAME_GENERATION"),
@@ -740,6 +817,7 @@ const FILE_VARIABLES: &[(&str, &str)] = &[
     ("ds_triggers", "MOTHERCORE_DS_TRIGGERS"),
     ("perf_overlay", "MOTHERCORE_PERF_OVERLAY"),
     ("fg_backend", "MOTHERCORE_FG_BACKEND"),
+    ("weather_fix", "MOTHERCORE_WEATHER_FIX"),
 ];
 
 /// The environment `mothercore.exe` starts with, in order (a later name replaces an earlier one, the
@@ -752,7 +830,6 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     };
     let bin = &layer.bin;
     set(&mut e, "MOTHERCORE_GAME_DIR", s.get("game_dir").trim().to_owned());
-    set(&mut e, "MOTHERCORE_OVERLAY_STYLE", overlay_style_of(s.get("overlay_style")).to_owned());
     let profile = s.get("console").trim().to_ascii_lowercase();
     set(&mut e, "MOTHERCORE_PROFILE", profile.clone());
     let gate_override = profile == "performance" && s.on("allow_gate_violations");
@@ -764,12 +841,6 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     }
     if s.on("skip_intro") {
         set(&mut e, "MOTHERCORE_SKIP_INTRO", "1".into());
-    }
-    match s.get("window_mode") {
-        "fullscreen" => set(&mut e, "MOTHERCORE_DISPLAY_MODE", "fullscreen".into()),
-        "borderless" => set(&mut e, "MOTHERCORE_DISPLAY_MODE", "borderless".into()),
-        "windowed" => set(&mut e, "MOTHERCORE_DISPLAY_MODE", "windowed".into()),
-        _ => {}
     }
     // Only force the host monitor's full native size in borderless/fullscreen; in windowed mode
     // at an explicit resolution (e.g. 2560x1440 on a 5120x1440 super-ultrawide), forcing
@@ -837,18 +908,13 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         "off" => set(&mut e, "MOTHERCORE_AUDIO_LOCK", "0".into()),
         _ => {}
     }
-    // The weather fix (experimental, off by default): asked for here, else F10 and settings.ini decide.
-    if s.on("weather_fix") {
-        set(&mut e, "MOTHERCORE_WEATHER_FIX", "1".into());
-    }
     // Opacity micromaps: on by default where the card has ray tracing tier 1.2 (the layer checks
     // it and leaves them off below it); the switch turned off asks them off.
     if !s.on("rt_omm") {
         set(&mut e, "MOTHERCORE_RT_OMM", "0".into());
     }
     // A cap between the menu's steps (45, 50, 75...): the variable takes any whole number.
-    let rate = frame_rate(s.get("frame_rate"));
-    if !RATE_STEPS.contains(&rate) {
+    if let Some(rate) = rate_choice(s.get("frame_rate")).filter(|r| !RATE_STEPS.contains(r)) {
         set(&mut e, "MOTHERCORE_FRAME_RATE", rate.to_string());
     }
     // Nintendo and other pads through SDL3 (its own folder, so that it is read only when asked
@@ -905,7 +971,9 @@ pub fn arguments(s: &Settings) -> Vec<String> {
         "--console".to_owned(),
         console.to_owned(),
     ];
-    if let Some(mb) = stream_budget(s.get("stream_budget")) {
+    // With the game's files written the budget is in settings.ini ([`menu_choices`]), where F10 can
+    // still change it: the option would fix its row.
+    if let Some(mb) = stream_budget(s.get("stream_budget")).filter(|_| paths::title_id(s.get("game_dir")).is_none()) {
         a.push("--stream-budget".to_owned());
         a.push(mb.to_string());
     }
@@ -917,7 +985,7 @@ pub fn arguments(s: &Settings) -> Vec<String> {
 }
 
 /// The stream budget a settings value asks for: any number of megabytes from 2000 to 16000 (the
-/// picker's 2000, 2500 and 3000, or one typed into the settings file, as 2800 in #129, which was
+/// picker's [`STREAM_BUDGETS`], or one typed into the settings file, as 2800 in #129, which was
 /// dropped before); `default` and anything else leave the automatic budget. Lower budgets are not
 /// passed: they starve the title's scripted prestreams into its own stop (0x80000003 at
 /// +0x2279daa, #95, #17 at 1500).
@@ -1223,22 +1291,21 @@ mod tests {
             ("vsync", "off".into()),
             ("language", "default".into()),
         ];
-        let menu: Values = vec![("prompts", "auto".into()), ("output", "0".into())];
+        let menu: Values = vec![("prompts", "auto".into())];
         let before = written_text(&file, &menu, &Vec::new());
         let same = "upscaler = fsr\nupscaler_mode = native\nframe_generation = off\nvsync = off\nlanguage = default\n";
         // Nothing changed; and no record: nothing known.
-        assert!(f10_changes(&before, same, "prompts = auto\noutput = 0\n", "", true).is_empty());
+        assert!(f10_changes(&before, same, "prompts = auto\n", "", true).is_empty());
         assert!(f10_changes("", "vsync = on\n", "", "", true).is_empty());
         // F10 changed these since.
         let settings = "upscaler = dlss\nupscaler_mode = quality\nframe_generation = 2x\nframe_generator = dlss\nvsync = on\nlanguage = de\n";
-        let got = f10_changes(&before, settings, "prompts = playstation\noutput = 1\n", "", true);
+        let got = f10_changes(&before, settings, "prompts = playstation\n", "", true);
         for want in [
             ("vsync", "on"),
             ("language", "de"),
             ("upscaler", "dlss quality"),
             ("frame_generation", "dlss 2x"),
             ("prompts", "playstation"),
-            ("hdr", "on"),
         ] {
             assert!(got.contains(&(want.0, want.1.to_owned())), "{want:?} in {got:?}");
         }
@@ -1324,6 +1391,123 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Every choice both menus have comes back from the file as the launcher writes it: what F10 set is
+    /// what the launcher shows, and the next Play writes nothing over it.
+    #[test]
+    fn a_choice_both_menus_have_comes_back_from_f10_as_it_was_made() {
+        let d = scratch("both-menus");
+        std::fs::create_dir_all(d.join("dittosr")).unwrap();
+        let mut layer = layer_in(&d, true, true);
+        layer.exe = d.join("mothercore.exe");
+        let s = Settings::default();
+        let (file, menu) = menu_choices(&s, Some(&layer));
+        let before = written_text(&file, &menu, &Vec::new());
+        let ini = |changes: &[(&str, &str)]| {
+            let mut text = String::new();
+            for (k, v) in &file {
+                if !changes.iter().any(|(c, _)| c == k) {
+                    text.push_str(&format!("{k} = {v}\n"));
+                }
+            }
+            for (k, v) in changes {
+                text.push_str(&format!("{k} = {v}\n"));
+            }
+            text
+        };
+        assert!(f10_changes(&before, &ini(&[]), &ini(&[]), "", true).is_empty());
+        for (changes, key, want) in [
+            (&[("hdr", "on")][..], "hdr", "on"),
+            (&[("display_mode", "borderless")][..], "window_mode", "borderless"),
+            (&[("ds_triggers", "1")][..], "ds_triggers", "on"),
+            (&[("ds_triggers", "0")][..], "ds_triggers", "off"),
+            (&[("stream_budget", "4000")][..], "stream_budget", "4000"),
+            (&[("controls", "pad")][..], "input", "pad"),
+            (&[("prompts", "xbox")][..], "prompts", "xbox"),
+            (&[("frame_rate", "120")][..], "frame_rate", "120"),
+            (&[("upscaler_mode", "quality")][..], "upscaler", "default quality"),
+            (&[("upscaler", "dittosr")][..], "upscaler", "dittosr performance"),
+            (&[("upscaler", "dittosr"), ("upscaler_mode", "balanced")][..], "upscaler", "dittosr balanced"),
+            (&[("upscaler", "off")][..], "upscaler", "game taa"),
+            (&[("frame_generation", "2x"), ("frame_generator", "default")][..], "frame_generation", "dlss 2x"),
+            (&[("frame_generation", "6x"), ("frame_generator", "dlss")][..], "frame_generation", "dlss 6x"),
+            (&[("frame_generation", "5x"), ("frame_generator", "mvfg")][..], "frame_generation", "mvfg 5x"),
+            (&[("frame_generation", "3x"), ("frame_generator", "ditto")][..], "frame_generation", "ditto 2x"),
+        ] {
+            let text = ini(changes);
+            let got = f10_changes(&before, &text, &text, "", true);
+            assert!(got.contains(&(key, want.to_owned())), "{changes:?}: {got:?}");
+            // Taken by the launcher, its own files say the same.
+            let mut taken = s.clone();
+            taken.set(key, want);
+            let (again, _) = menu_choices(&taken, Some(&layer));
+            let (first, value) = changes[0];
+            let same = |v: &str| again.contains(&(file.iter().chain(&again).find(|(k, _)| *k == first).unwrap().0, v.to_owned()));
+            assert!(same(value) || want == "ditto 2x", "{changes:?}: {again:?}");
+        }
+        // Back to F10's defaults, from other launcher choices.
+        let mut other = s.clone();
+        for (k, v) in [("hdr", "on"), ("window_mode", "fullscreen"), ("ds_triggers", "on"), ("stream_budget", "4000"), ("frame_rate", "60")] {
+            other.set(k, v);
+        }
+        let (written, _) = menu_choices(&other, Some(&layer));
+        let text = ini(&[]);
+        let got = f10_changes(&written_text(&written, &Vec::new(), &Vec::new()), &text, &text, "", true);
+        for want in [("hdr", "off"), ("window_mode", "windowed"), ("ds_triggers", "auto"), ("stream_budget", "default"), ("frame_rate", "default")] {
+            assert!(got.contains(&(want.0, want.1.to_owned())), "{want:?} in {got:?}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn hdr_off_and_the_window_mode_go_to_the_file_and_fix_no_row() {
+        let d = scratch("one-switch");
+        let game = d.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("MicrosoftGame.config"), "<TitleId>ABCDEF01</TitleId>").unwrap();
+        let layer = layer_in(&d, true, false);
+        let mut s = Settings::default();
+        s.set("game_dir", game.to_str().unwrap());
+        s.set("stream_budget", "2800");
+        s.set("window_mode", "fullscreen");
+        let ini = d.join("data").join("ABCDEF01").join("settings.ini");
+        std::fs::create_dir_all(ini.parent().unwrap()).unwrap();
+        // HDR on in F10's row from before, and the old second switch: the launcher's off wins.
+        std::fs::write(&ini, "[picture]\nhdr = on\n[layer]\noutput = 1\n").unwrap();
+        sync_files(&s, &layer).unwrap();
+        let has = |key: &str| crate::options::value_in(&crate::options::read_text(&ini), key);
+        assert_eq!(has("hdr").as_deref(), Some("off"));
+        assert_eq!(has("display_mode").as_deref(), Some("borderless"));
+        assert_eq!(has("stream_budget").as_deref(), Some("2800"));
+        // Nothing of the three is a variable or an option, which would fix F10's rows and Alt+Enter.
+        let e = environment(&s, &layer, true, "20260101-000000");
+        assert!(!e.iter().any(|(k, _)| k == "MOTHERCORE_DISPLAY_MODE" || k == "MOTHERCORE_HDR"), "{e:?}");
+        assert!(!arguments(&s).iter().any(|a| a == "--stream-budget"));
+        // With no title id there is no file to write: they go the old way.
+        s.set("game_dir", "D:\\nowhere");
+        let e = environment(&s, &layer, false, "20260101-000000");
+        assert!(e.contains(&("MOTHERCORE_DISPLAY_MODE".to_owned(), "borderless".to_owned())), "{e:?}");
+        assert!(e.contains(&("MOTHERCORE_HDR".to_owned(), "off".to_owned())), "{e:?}");
+        assert!(arguments(&s).windows(2).any(|a| a == ["--stream-budget", "2800"]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn what_f10_had_set_before_the_launcher_wrote_it_is_kept_once() {
+        let s = Settings::default();
+        let old = "settings.vsync = off\r\nsettings.output = 0\r\n";
+        assert_eq!(first_shared(old, "hdr = on\noutput = 0\nstream_budget = 4000\n", &s), vec![("hdr", "on".to_owned()), ("stream_budget", "4000".to_owned())]);
+        assert_eq!(first_shared(old, "hdr = default\noutput = 1\n", &s), vec![("hdr", "on".to_owned())]);
+        assert!(first_shared(old, "hdr = off\noutput = 1\n", &s).is_empty());
+        // A budget chosen in the launcher went first then, and stays.
+        let mut chosen = s.clone();
+        chosen.set("stream_budget", "2500");
+        assert!(first_shared(old, "stream_budget = 4000\n", &chosen).is_empty());
+        // Once written, or with no record at all, nothing.
+        let (file, menu) = menu_choices(&s, None);
+        assert!(first_shared(&written_text(&file, &menu, &Vec::new()), "hdr = on\nstream_budget = 4000\n", &s).is_empty());
+        assert!(first_shared("", "hdr = on\n", &s).is_empty());
+    }
+
     /// The overlay's style picked in F10 while the game ran comes back to the launcher whatever
     /// the files' times, while every launcher choice is in the files, and the next Play passes
     /// it (`MOTHERCORE_OVERLAY_STYLE` goes first at the game's start) instead of the older one.
@@ -1349,8 +1533,9 @@ mod tests {
         assert!(got.contains(&("overlay_style", "wide".to_owned())), "{got:?}");
         // Taken, the next Play starts the game with F10's choice, and writes it over nothing.
         s.set("overlay_style", "wide");
+        // (by the file alone: the variable would keep the file's, and so F10's, from counting).
         let e = environment(&s, &layer, true, "20260101-000000");
-        assert!(e.contains(&("MOTHERCORE_OVERLAY_STYLE".to_owned(), "wide".to_owned())), "{e:?}");
+        assert!(!e.iter().any(|(k, _)| k == "MOTHERCORE_OVERLAY_STYLE"), "{e:?}");
         sync_files(&s, &layer).unwrap();
         assert!(launcher_in_sync(&s, &layer));
         assert_eq!(crate::options::value_in(&crate::options::read_text(&ini), "overlay_style").as_deref(), Some("wide"));
@@ -1378,7 +1563,8 @@ mod tests {
         let mut s = Settings::default();
         s.set("game_dir", game.to_str().unwrap());
         s.set("overlay_style", "steam");
-        let e = environment(&s, &layer, true, "20260101-000000");
+        // The variable is for a Play with no file to find; with one the file has it.
+        let e = environment(&s, &layer, false, "20260101-000000");
         assert!(e.contains(&("MOTHERCORE_OVERLAY_STYLE".to_owned(), "wide".to_owned())), "{e:?}");
         sync_files(&s, &layer).unwrap();
         let ini = dir.join("data").join("ABCDEF01").join("settings.ini");
@@ -1511,6 +1697,10 @@ mod tests {
         assert!(menu_choices(&s, None).0.contains(&("frame_rate", "default".to_owned())));
         s.set("frame_rate", "40");
         assert!(menu_choices(&s, None).0.contains(&("frame_rate", "40".to_owned())));
+        // The game's own rate: the file's default, and no variable.
+        s.set("frame_rate", "default");
+        assert_eq!(rate_choice("default"), None);
+        assert!(menu_choices(&s, None).0.contains(&("frame_rate", "default".to_owned())));
     }
 
     #[test]
@@ -1539,7 +1729,7 @@ mod tests {
         let (file, _) = menu_choices(&s, Some(&layer_in(&d2, false, false)));
         assert!(file.contains(&("upscaler", "off".into())));
         assert!(file.contains(&("frame_generation", "off".into())));
-        assert!(file.contains(&("display_mode", "borderless".into())));
+        assert!(file.contains(&("display_mode", "windowed".into())));
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&d2);
     }
@@ -1727,9 +1917,18 @@ mod tests {
         let mut s = Settings::default();
         let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
         assert!(!e.iter().any(|(n, _)| n == "MOTHERCORE_WEATHER_FIX"));
+        let choice = |s: &Settings| menu_choices(s, None).0.into_iter().find(|(k, _)| *k == "weather_fix").map(|(_, v)| v);
+        assert_eq!(choice(&s).as_deref(), Some("default"));
         s.set("weather_fix", "on");
+        assert_eq!(choice(&s).as_deref(), Some("on"));
+        // In the game's files it is F10's to change: the variable, which would fix it there, is only for
+        // a Play with no files. A change made in F10 comes back.
         let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
-        assert!(e.iter().any(|(n, v)| n == "MOTHERCORE_WEATHER_FIX" && v == "1"));
+        assert!(!e.iter().any(|(n, _)| n == "MOTHERCORE_WEATHER_FIX"));
+        assert_eq!(f10_changes("settings.weather_fix = on\n", "weather_fix = off\n", "", "", true), vec![("weather_fix", "off".to_owned())]);
+        assert_eq!(first_shared("settings.vsync = 0\n", "weather_fix = on\n", &Settings::default()), vec![("weather_fix", "on".to_owned())]);
+        let e = environment(&s, &layer_in(&d, false, false), false, "20260101-000000");
+        assert!(e.iter().any(|(n, v)| n == "MOTHERCORE_WEATHER_FIX" && v == "on"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1817,7 +2016,8 @@ mod tests {
     #[test]
     fn without_a_title_id_every_choice_the_game_takes_by_variable_is_one() {
         // No title id, no game files to write: the choices go by variable. Each key a Play writes
-        // has its variable but `texture_upgrades_a_frame` (the title's own option: no variable).
+        // has its variable but `texture_upgrades_a_frame` (the title's own option: no variable) and
+        // `stream_budget` (on the command line).
         let d = scratch("env-fallback");
         let mut s = Settings::default();
         for (k, v) in [("vsync", "on"), ("fg_backend", "streamline"), ("frame_generation", "dlss 2x"), ("upscaler", "fsr quality"), ("window_mode", "windowed"), ("hdr", "on"), ("perf_panel", "on"), ("ds_triggers", "on"), ("first_person", "on")] {
@@ -1836,7 +2036,7 @@ mod tests {
             .iter()
             .chain(menu.iter())
             .map(|(k, _)| *k)
-            .filter(|k| !matches!(*k, "upscaler_mode" | "texture_upgrades_a_frame") && !FILE_VARIABLES.iter().any(|(n, _)| n == k))
+            .filter(|k| !matches!(*k, "upscaler_mode" | "texture_upgrades_a_frame" | "stream_budget") && !FILE_VARIABLES.iter().any(|(n, _)| n == k))
             .collect();
         assert!(without.is_empty(), "no variable for {without:?}");
         let _ = std::fs::remove_dir_all(&d);
