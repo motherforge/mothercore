@@ -307,10 +307,17 @@ extern "system" fn token_result(
     block: *mut AsyncBlock,
     size: usize,
     buffer: *mut c_void,
-    _data: *mut *const c_void,
+    data: *mut *const c_void,
     used: *mut usize,
 ) -> HRESULT {
-    xasync::XAsyncGetResult(block, (&raw const TOKEN).cast(), size, buffer, used)
+    let result = xasync::XAsyncGetResult(block, (&raw const TOKEN).cast(), size, buffer, used);
+    if !data.is_null() {
+        // The caller reads the token through this pointer into its buffer, not through the
+        // buffer: left unwritten, the title read through null at its first achievement.
+        // SAFETY: the caller's out-pointer, checked above.
+        unsafe { data.write(if result == S_OK { buffer.cast_const() } else { std::ptr::null() }) };
+    }
+    result
 }
 
 /// The user never changes and no device is ever associated, so these
@@ -388,3 +395,41 @@ static DEVICE_VTABLE: Methods<6> = Methods([
     register as *const (),        // 0x20 device association changed
     unregister as *const (),      // 0x28
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_achievements_token_is_read_through_the_callers_pointer() {
+        let mut block = AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        let block = &raw mut block;
+        let none = std::ptr::null();
+        let url = c"https://achievements.xboxlive.com/users/xuid(1)/achievements/0/update";
+        let begun = token_async(
+            &OBJECT, std::ptr::null_mut(), 0, c"POST".as_ptr(), url.as_ptr(), 0, none, 0, none, block,
+        );
+        assert_eq!(begun, S_OK);
+        let mut size = 0;
+        assert_eq!(token_size(&OBJECT, block, &mut size), S_OK);
+        assert_eq!(size, TOKEN_DATA_SIZE);
+
+        let mut buffer = vec![0u64; size.div_ceil(8)];
+        let mut data: *const c_void = std::ptr::null();
+        let mut used = 0;
+        let at = buffer.as_mut_ptr().cast::<c_void>();
+        assert_eq!(token_result(&OBJECT, block, size, at, &mut data, &mut used), S_OK);
+        assert_eq!((data, used), (at.cast_const(), size));
+        // SAFETY: `data` is the buffer the call filled.
+        unsafe {
+            let got = &*data.cast::<TokenAndSignatureData>();
+            assert_eq!(std::slice::from_raw_parts(got.token, got.token_size), ACHIEVEMENTS_TOKEN);
+            assert_eq!(std::slice::from_raw_parts(got.signature, got.signature_size), ACHIEVEMENTS_SIG);
+        }
+    }
+}
