@@ -2410,11 +2410,11 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
             );
             // The transparency mask, set every evaluation like the reactive
             // one: null when the title gave none, so none of an earlier
-            // frame's mask stays. The key follows the mask's naming; nothing
-            // else in this tree sets it, and NGX ignores a parameter it does
-            // not know, so an unrecognised key costs nothing.
+            // frame's mask stays. The key is the SDK's
+            // (`NVSDK_NGX_Parameter_TransparencyMask`), which does not say
+            // how much the model makes of it.
             map.set_resource(
-                c"DLSS.Input.Bias.Current.Color.Transparency",
+                c"TransparencyMask",
                 transparency_res.map_or(std::ptr::null_mut(), |r| r.as_raw()),
             );
             map.set_f32(c"Jitter.Offset.X", jitter[0]);

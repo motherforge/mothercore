@@ -631,7 +631,7 @@ impl Feature {
         // null when the title gave none. See the super-resolution evaluation
         // for the key's standing.
         map.set_resource(
-            c"DLSS.Input.Bias.Current.Color.Transparency",
+            c"TransparencyMask",
             inputs.transparency_mask.map_or(std::ptr::null_mut(), Interface::as_raw),
         );
 

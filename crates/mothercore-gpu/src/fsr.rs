@@ -208,7 +208,8 @@ impl Drop for Runtime {
 /// The FSR side of a context the title made: the runtime's, if it made one.
 pub(crate) struct Context {
     runtime: Option<Arc<Runtime>>,
-    /// A reset the title asked that no dispatch has recorded yet ([`Context::reset_for`]).
+    /// The next dispatch restarts the history unless the one before it is
+    /// recorded first ([`Context::reset_for`]).
     pending_reset: AtomicBool,
 }
 
@@ -217,18 +218,17 @@ impl Context {
         Context { runtime, pending_reset: AtomicBool::new(false) }
     }
 
-    /// The reset a dispatch records: the title's, or one it asked before
-    /// that no dispatch has recorded yet. A dispatch that records nothing or
-    /// fails keeps it for the next, which would otherwise blend the history
-    /// from before the cut.
+    /// The reset a dispatch records: the title's, or one owed since a
+    /// dispatch before it recorded nothing or failed. The title's motion
+    /// vectors span one frame, so across such a gap the history would be
+    /// read from the wrong place and smear (as DLSS's, `crate::dlss`'s
+    /// `History`); a reset the gap itself carried is not lost either.
     fn reset_for(&self, asked: bool) -> bool {
-        if asked {
-            self.pending_reset.store(true, Relaxed);
-        }
-        self.pending_reset.load(Relaxed)
+        // Owed to the next dispatch until this one is recorded.
+        self.pending_reset.swap(true, Relaxed) || asked
     }
 
-    /// A dispatch was recorded: the reset it carried is done.
+    /// A dispatch was recorded: the next follows it, and owes no reset.
     fn recorded(&self) {
         self.pending_reset.store(false, Relaxed);
     }
@@ -615,8 +615,21 @@ mod tests {
         assert!(ctx.reset_for(false));
         ctx.recorded();
         assert!(!ctx.reset_for(false));
+        ctx.recorded();
         // Asked again after a recorded one: one reset, not a backlog.
         assert!(ctx.reset_for(true));
+        ctx.recorded();
+        assert!(!ctx.reset_for(false));
+    }
+
+    #[test]
+    fn a_dispatch_that_records_nothing_resets_the_next_once() {
+        let ctx = Context::new(None);
+        assert!(!ctx.reset_for(false));
+        ctx.recorded();
+        // This one records nothing, and the title asked no reset.
+        assert!(!ctx.reset_for(false));
+        assert!(ctx.reset_for(false));
         ctx.recorded();
         assert!(!ctx.reset_for(false));
     }
