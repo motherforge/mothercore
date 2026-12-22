@@ -11,7 +11,8 @@
 //!    bind counts.
 //! 2. [`finish_frame`] (called from `crate::dlss::dispatch` right
 //!    before NGX evaluation) waits until the world is live
-//!    (`dispatch >= 120` and a render-resolution MRT pass with at least 3 RTVs
+//!    (`dispatch >= 120`, or `MOTHERCORE_GBUFFER_DUMP_AFTER=<dispatches>` to wait
+//!    for a moving camera, and a render-resolution MRT pass with at least 3 RTVs
 //!    was seen in the frame), logs every distinct render-resolution MRT pass,
 //!    and performs a **one-shot** GPU copy of the primary G-buffer MRT pass
 //!    (all RTVs, DSV depth plane, optional stencil plane) plus the upscaler's
@@ -59,7 +60,7 @@ fn dump_dir() -> Option<&'static PathBuf> {
         if let Some(ref path) = dir {
             tracing::info!(
                 path = %path.display(),
-                min_dispatches = MIN_DISPATCHES,
+                min_dispatches = min_dispatches(),
                 min_rtvs = MIN_GBUFFER_RTVS,
                 "gbuffer: MOTHERCORE_GBUFFER_DUMP enabled (one-shot MRT discovery & readback)"
             );
@@ -94,6 +95,18 @@ fn parse_dump_env(val: Option<&str>, capture_dir: Option<&str>) -> Option<PathBu
         return Some(PathBuf::from("gbuffer-dump"));
     }
     Some(PathBuf::from(raw))
+}
+
+/// Upscale dispatches to wait for before the dump:
+/// `MOTHERCORE_GBUFFER_DUMP_AFTER`, never fewer than [`MIN_DISPATCHES`].
+fn min_dispatches() -> u64 {
+    static AFTER: OnceLock<u64> = OnceLock::new();
+    *AFTER.get_or_init(|| parse_dump_after(std::env::var("MOTHERCORE_GBUFFER_DUMP_AFTER").ok().as_deref()))
+}
+
+/// Parses `MOTHERCORE_GBUFFER_DUMP_AFTER`; what is not a number is the default.
+fn parse_dump_after(val: Option<&str>) -> u64 {
+    val.and_then(|v| v.trim().parse().ok()).unwrap_or(MIN_DISPATCHES).max(MIN_DISPATCHES)
 }
 
 /// Whether G-buffer MRT discovery and one-shot dumping is active.
@@ -335,9 +348,10 @@ pub(crate) fn select_primary_pass(passes: &[MrtPass], render: [u32; 2]) -> Optio
         .map(|(idx, _)| idx)
 }
 
-/// Returns whether a dump should fire for `(dispatch_count, passes, render)`.
-fn should_trigger_dump(dispatch_count: u64, passes: &[MrtPass], render: [u32; 2]) -> Option<usize> {
-    if dispatch_count < MIN_DISPATCHES {
+/// Returns whether a dump should fire for `(dispatch_count, passes, render)`,
+/// once `after` dispatches were seen.
+fn should_trigger_dump(dispatch_count: u64, after: u64, passes: &[MrtPass], render: [u32; 2]) -> Option<usize> {
+    if dispatch_count < after {
         return None;
     }
     select_primary_pass(passes, render)
@@ -452,7 +466,7 @@ pub(crate) fn finish_frame(
         && !DUMPED.load(Ordering::Relaxed)
     {
         let dispatch = DISPATCH_COUNT.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        if let Some(primary_idx) = should_trigger_dump(dispatch, &passes, render)
+        if let Some(primary_idx) = should_trigger_dump(dispatch, min_dispatches(), &passes, render)
             && !DUMPED.swap(true, Ordering::AcqRel)
         {
             run_one_shot_dump(list, render, color, depth, vectors, dispatch, &passes, primary_idx, out_dir);
@@ -2590,6 +2604,14 @@ mod tests {
     }
 
     #[test]
+    fn parse_dump_after_never_goes_below_the_default() {
+        assert_eq!(parse_dump_after(None), MIN_DISPATCHES);
+        assert_eq!(parse_dump_after(Some("x")), MIN_DISPATCHES);
+        assert_eq!(parse_dump_after(Some("5")), MIN_DISPATCHES);
+        assert_eq!(parse_dump_after(Some(" 3600\r\n")), 3600);
+    }
+
+    #[test]
     fn parse_dump_env_supports_flag_and_explicit_folder() {
         assert_eq!(
             parse_dump_env(Some("1"), None),
@@ -2670,9 +2692,9 @@ mod tests {
 
         assert_eq!(select_primary_pass(&passes, render), Some(4));
         // Below MIN_DISPATCHES, dump must not trigger.
-        assert_eq!(should_trigger_dump(MIN_DISPATCHES - 1, &passes, render), None);
+        assert_eq!(should_trigger_dump(MIN_DISPATCHES - 1, MIN_DISPATCHES, &passes, render), None);
         // At MIN_DISPATCHES, dump triggers on pass 4.
-        assert_eq!(should_trigger_dump(MIN_DISPATCHES, &passes, render), Some(4));
+        assert_eq!(should_trigger_dump(MIN_DISPATCHES, MIN_DISPATCHES, &passes, render), Some(4));
     }
 
     #[test]
