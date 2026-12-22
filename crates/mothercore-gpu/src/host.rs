@@ -17448,6 +17448,7 @@ fn title_window() -> Option<HWND> {
             GetWindowThreadProcessId(hwnd, Some(&mut process));
             if process == windows::Win32::System::Threading::GetCurrentProcessId()
                 && IsWindowVisible(hwnd).as_bool()
+                && !crate::splash::is_splash(hwnd)
             {
                 let mut rc = RECT::default();
                 let area = if GetClientRect(hwnd, &mut rc).is_ok() {

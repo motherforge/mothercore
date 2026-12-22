@@ -23,19 +23,28 @@ pub struct Monitor {
     pub work: RECT,
 }
 
+/// What `MOTHERCORE_MONITOR` asks for, where it asks for another monitor than the primary.
+fn asked() -> Option<String> {
+    let asked = std::env::var("MOTHERCORE_MONITOR").ok()?;
+    let asked = asked.trim();
+    (!asked.is_empty() && !asked.eq_ignore_ascii_case("primary") && asked != "0").then(|| asked.to_owned())
+}
+
+/// [`chosen`], looked up afresh: in the coordinates the calling thread's DPI context gives,
+/// and without deciding the answer the rest of the process keeps.
+pub(crate) fn named_now() -> Option<Monitor> {
+    pick(&monitors(), &asked()?).cloned()
+}
+
 /// The monitor `MOTHERCORE_MONITOR` names, or `None`: unset, `primary`, `0` or a monitor that
 /// is not there (said once; the primary is used).
 pub fn chosen() -> Option<&'static Monitor> {
     static CHOSEN: OnceLock<Option<Monitor>> = OnceLock::new();
     CHOSEN
         .get_or_init(|| {
-            let asked = std::env::var("MOTHERCORE_MONITOR").ok()?;
-            let asked = asked.trim();
-            if asked.is_empty() || asked.eq_ignore_ascii_case("primary") || asked == "0" {
-                return None;
-            }
+            let asked = asked()?;
             let all = monitors();
-            let found = pick(&all, asked).cloned();
+            let found = pick(&all, &asked).cloned();
             match &found {
                 Some(m) => tracing::info!(asked, device = %m.device, width = m.area.right - m.area.left, height = m.area.bottom - m.area.top, "monitor: the game is shown on it (MOTHERCORE_MONITOR)"),
                 None => tracing::warn!(asked, there = ?all.iter().map(|m| m.device.as_str()).collect::<Vec<_>>(), "monitor: MOTHERCORE_MONITOR names no monitor here; the primary is used"),

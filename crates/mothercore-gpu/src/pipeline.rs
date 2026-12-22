@@ -1064,6 +1064,13 @@ pub fn preload_progress() -> (u64, u64, u64) {
     make::preload_progress()
 }
 
+/// Whether most pipelines so far came from the blobs on disk instead of being compiled.
+pub(crate) fn mostly_from_cache() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let loaded = blobs::LOADED.load(Relaxed);
+    loaded > 0 && loaded >= blobs::MADE.load(Relaxed)
+}
+
 /// Releases the pipeline hold at once for a preload run
 /// (`make::release_hold_for_preload`).
 pub fn release_hold_for_preload() {

@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 43] = [
+const RUNTIME_ONLY: [&str; 44] = [
     "MOTHERCORE_PRELOAD",
     "MOTHERCORE_KEEP_GRAPHICS_PIPELINES",
     "MOTHERCORE_KEEP_DRAWN_PIPELINES",
@@ -123,6 +123,8 @@ const RUNTIME_ONLY: [&str; 43] = [
     // preload had just written and held the start cold to make it again.
     "MOTHERCORE_HEADLESS",
     "MOTHERCORE_DS_HAPTICS",
+    // The startup splash (`splash`), a window of its own.
+    "MOTHERCORE_SPLASH",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["MOTHERCORE_PRELOAD_", "MOTHERCORE_LOG_"];

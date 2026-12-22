@@ -335,7 +335,6 @@ pub(crate) fn presented() {
 }
 
 /// The presents counted so far.
-#[cfg(test)]
 pub(crate) fn presents() -> u64 {
     PRESENTS.load(Ordering::Relaxed)
 }

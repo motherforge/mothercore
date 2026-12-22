@@ -39,6 +39,8 @@ pub fn run(
     }
     // A title that relaunched itself: the old process must be gone first.
     mothercore_hle::modules::lifecycle::wait_for_previous();
+    // Shown until the title's first frame; an error below closes it on the way out.
+    let _splash = execute.then(mothercore_gpu::splash::show);
     let cfg = mothercore_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = mothercore_loader::prepare(&original).with_context(|| format!("reading the game: {}", exe.display()))?;
@@ -49,6 +51,7 @@ pub fn run(
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
+    mothercore_gpu::splash::step(mothercore_gpu::splash::Step::Preparing);
     if crate::system_heap() {
         println!("allocator      the system heap (MOTHERCORE_ALLOCATOR=mimalloc for mimalloc)");
     } else {
@@ -443,6 +446,7 @@ pub fn run(
             }
         });
     }
+    mothercore_gpu::splash::step(mothercore_gpu::splash::Step::Starting);
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, mothercore_hle::modules::placement::title_thread)? };
