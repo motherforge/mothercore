@@ -1,6 +1,6 @@
 # Mothercore
 
-**A native x86-64 Windows compatibility layer and D3D12.X → D3D12 runtime (`v0.4.0-rc.3`).**
+**A native x86-64 Windows compatibility layer and D3D12.X → D3D12 runtime (`v0.4.0-rc.4`).**
 
 Mothercore maps and executes x86-64 console binaries directly on your host CPU with zero CPU emulation, translates system and DirectStorage calls natively through its HLE layer, and compiles RDNA2 (GFX10) shaders to **100% native PC DXIL** (with automatic DXR 1.1 `RayQuery` hardware ray-tracing lifting and zero HLSL replacement overrides by default) on DirectX 12.
 
@@ -145,7 +145,7 @@ Confirm the hash matches exactly. On first launch, let the Cyber-Glass Launcher 
 ## Versioning
 
 - **Current stable release:** `v0.3.6.2`
-- **Next build:** `v0.4.0-rc.3`, the version in `Cargo.toml` and `VERSION` on `main`.
+- **Next build:** `v0.4.0-rc.4`, the version in `Cargo.toml` and `VERSION` on `main`.
 - **Release naming:** test builds of a release keep its number and change only the suffix: `v0.4.0-beta`, then `v0.4.0-rc.1`, `v0.4.0-rc.2` and so on, then the release `v0.4.0`. A new test build never bumps the patch number. `v0.4.1-beta` predates this scheme.
 - Write release candidates as `-rc.N`, with the dot: it is the form the launcher's version check reads, and it keeps `rc.10` after `rc.2`. `-rc1` and `-beta` are not read as versions there.
 - Fixes land on `main` first and reach users with the next published release. The launcher's updater checks GitHub's Latest release only — branch commits are not offered as updates until a release is published from them.
