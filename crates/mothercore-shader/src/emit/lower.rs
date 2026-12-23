@@ -4190,14 +4190,21 @@ impl<'a> Lower<'a> {
                     _ => (3, 0),
                 };
                 let (k, u) = (self.s.m.i8(code), self.s.m.i8(unsigned));
-                self.s.op(
+                let r = self.s.op(
                     c,
                     &format!("waveActiveOp.{sfx}"),
                     Attr::NoUnwind,
                     ty,
                     119,
                     &[arg, k, u],
-                )
+                );
+                // "Next distinct value" loops take the wave's minimum (or maximum) and run the
+                // lanes that hold it: with only helper lanes left the host's result comes
+                // from no lane, none matches, and the loop never ends (`helper_reads_own`).
+                match op {
+                    Op::AddU | Op::AddF => r,
+                    _ => self.helper_reads_own(arg, r),
+                }
             }
         };
         // two host waves of 32 hold the console's 64 lanes: their results combine
@@ -17543,6 +17550,11 @@ mod int_image_load_tests {
             words.extend_from_slice(&vop3(0x366, 4, 193, if lo { 256 + 4 } else { 128 }, 128));
         }
         words.extend_from_slice(&[vop1(0x006, 4, 256 + 4), 0xF800_180F, 0x0404_0404, S_ENDPGM]);
+        emit_ps(wave64, &words)
+    }
+
+    /// A pixel program of `words`, with one target and no inputs.
+    fn emit_ps(wave64: bool, words: &[u32]) -> Vec<u8> {
         let native = NativeProgram {
             stage: HwStage::Ps,
             wave64,
@@ -17612,6 +17624,45 @@ mod int_image_load_tests {
         // `and` more for the two of them.
         let (wave32, wave64) = (ands(false, true, true), ands(true, true, true));
         assert_eq!(wave32, wave64 + 1, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
+    }
+
+    /// `v0 = op over the wave of v5`, as the console's compiler writes it for a wave of 32:
+    /// every lane into EXEC, `ident` in the lanes that were not, each lane's value joined with
+    /// those 1, 2, 4, 8 and 16 lanes away (the VOP2 `op`), and EXEC back.
+    fn wave_reduction(op: u8, ident: u16) -> Vec<u32> {
+        // s_or_saveexec_b32 s12, -1; v_cndmask_b32 v5, ident, v5, s12
+        let mut words = vec![0xBE80_0000 | 12 << 16 | 0x3D << 8 | 193];
+        words.extend_from_slice(&vop3(0x101, 5, ident, 256 + 5, 12));
+        for n in [1u32, 2, 4, 8] {
+            // op v5, v5, v5 row_xmask:n
+            words.extend_from_slice(&[vop2(op, 5, 5, 0xFA), 0xFF00_0005 | (0x160 + n) << 8]);
+        }
+        // v_permlanex16_b32 v6, v5, 0, 0; op v5, v6, v5; s_mov_b32 exec_lo, s12
+        words.extend_from_slice(&vop3(0x378, 6, 256 + 5, 128, 128));
+        words.extend_from_slice(&[vop2(op, 5, 5, 256 + 6), s_mov_b32(126, 12), vop1(0x001, 0, 256 + 5)]);
+        words
+    }
+
+    #[test]
+    fn a_pixel_helper_lane_keeps_its_own_value_in_a_wave_minimum_or_maximum() {
+        // Host wave operations leave helper lanes out: a loop over the wave's next lowest value
+        // would never end in a quad with only helper lanes left. A sum steers no such loop, and
+        // a compute program has no helper lanes.
+        let calls = |dxil: &[u8]| {
+            let names = dxil_names(dxil);
+            let has = |name: &str| names.iter().any(|n| n.starts_with(name));
+            (has("dx.op.waveActiveOp.i32"), has("dx.op.isHelperLane"))
+        };
+        // v_min_u32, v_max_u32 and v_add_nc_u32, each with the value that leaves it unchanged
+        for (op, ident, guarded) in [(0x13, 193, true), (0x14, 128, true), (0x25, 128, false)] {
+            let reduction = wave_reduction(op, ident);
+            // v_mbcnt_lo_u32_b32 v5, -1, 0; the reduction; exp mrt0 v0, v0, v0, v0 done vm
+            let mut words = vop3(0x365, 5, 193, 128, 128).to_vec();
+            words.extend_from_slice(&reduction);
+            words.extend_from_slice(&[0xF800_180F, 0, S_ENDPGM]);
+            assert_eq!(calls(&emit_ps(false, &words)), (true, guarded), "pixel, VOP2 {op:#x}");
+            assert_eq!(calls(&emit_image_load_cs(&reduction)), (true, false), "compute, VOP2 {op:#x}");
+        }
     }
 
     /// A pixel program that interpolates a 16-bit input (attribute 0's x, at the
