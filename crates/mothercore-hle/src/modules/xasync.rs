@@ -301,25 +301,41 @@ impl Port {
             ready: Condvar::new(),
         });
         if mode == Mode::Serialized {
-            // The worker ends once it holds the last reference (every queue
-            // using the port is closed) and nothing is left to run.
             let worker = port.clone();
             std::thread::spawn(move || {
                 mothercore_tracy::thread_name("xasync: serialized port");
                 super::placement::title_thread();
-                loop {
-                    match worker.take(1000, || false) {
-                        Some(task) => {
-                            let canceled = task.is_canceled();
-                            task.run(canceled);
-                        }
-                        None if Arc::strong_count(&worker) == 1 => break,
-                        None => {}
-                    }
-                }
+                worker.serve();
             });
         }
         port
+    }
+
+    /// A serialized port's worker. It ends once it holds the last reference
+    /// (every queue using the port is closed) and nothing is left to run.
+    fn serve(mut self: Arc<Self>) {
+        loop {
+            match self.take(1000, || false) {
+                Some(task) => {
+                    let canceled = task.is_canceled();
+                    task.run(canceled);
+                }
+                None if Self::abandoned(&mut self) => break,
+                None => {}
+            }
+        }
+    }
+
+    /// Whether `port` is the last reference and nothing is queued. An empty
+    /// `take` cannot answer this: a queue may submit after it and only then
+    /// close. `get_mut` succeeds for a sole reference only and acquires what
+    /// the dropped ones released, so their last task is seen here, and no
+    /// other can come: new references are made from live ones. (It also
+    /// refuses while a `Weak` exists. Only tests make those.)
+    fn abandoned(port: &mut Arc<Self>) -> bool {
+        Arc::get_mut(port).is_some_and(|port| {
+            port.tasks.get_mut().unwrap_or_else(|e| e.into_inner()).is_empty()
+        })
     }
 
     fn submit(&self, task: ScheduledTask) -> Result<(), ScheduledTask> {
@@ -2224,6 +2240,63 @@ mod tests {
             weak_ser_acc.upgrade().is_none(),
             "QueueAccounting must drop once the serialized worker finishes queued tasks"
         );
+    }
+
+    #[test]
+    fn serialized_worker_never_leaves_a_task_submitted_before_the_last_close() {
+        extern "system" fn cb(ctx: *mut c_void, canceled: bool) {
+            // SAFETY: points to an `AtomicUsize` that outlives the port.
+            let ran = unsafe { &*ctx.cast::<AtomicUsize>() };
+            ran.fetch_add(if canceled { 100 } else { 1 }, Ordering::AcqRel);
+        }
+        let ran = AtomicUsize::new(0);
+        // `submit` for a port with no worker thread, so each step is ours.
+        let submit = |port: &Port| {
+            let work = QueueAccounting::new().try_acquire_work().unwrap();
+            let task = Task::new((&raw const ran).cast_mut().cast(), cb);
+            assert!(port.submit(ScheduledTask { task, work }).is_ok());
+        };
+        let port = || {
+            Arc::new(Port {
+                mode: Mode::Serialized,
+                tasks: Mutex::default(),
+                ready: Condvar::new(),
+            })
+        };
+
+        let mut worker = port();
+        let owner = worker.clone();
+        assert!(worker.take(0, || false).is_none());
+        assert!(!Port::abandoned(&mut worker), "an open queue can still submit");
+
+        // The worker's wait has just timed out. Before it decides, the last
+        // queue submits and closes.
+        submit(&owner);
+        drop(owner);
+        assert_eq!(Arc::strong_count(&worker), 1);
+        assert!(!Port::abandoned(&mut worker), "a queued task must still run");
+        worker.take(0, || false).expect("the task is still queued").run(false);
+        assert_eq!(ran.load(Ordering::Acquire), 1);
+        assert!(Port::abandoned(&mut worker));
+
+        // The loop itself: it outlives a wait while a queue is open, runs
+        // what was left behind, and ends soon after the last close.
+        let owner = port();
+        let worker = std::thread::spawn({
+            let port = owner.clone();
+            move || port.serve()
+        });
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(!worker.is_finished(), "the port still has an owner");
+        submit(&owner);
+        drop(owner);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !worker.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(worker.is_finished(), "the worker must end once the port has no owner");
+        worker.join().unwrap();
+        assert_eq!(ran.load(Ordering::Acquire), 2);
     }
 
     #[test]

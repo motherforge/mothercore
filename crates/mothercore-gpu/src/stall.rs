@@ -15,8 +15,14 @@
 //! and the journal's: held or free, and the thread that last took each).
 //! One run stopped for 4 min 30 s with nothing said; this says who waits for
 //! whom.
+//!
+//! The same thread asks the host device once a second whether it was
+//! removed, while no frame begins ([`asks_device`]): a thread stuck inside a
+//! D3D12 call asks nothing, and the title's watchdog would end the run after
+//! 30 s with the removal's reason and data never said.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
 
 /// What a thread is doing, as noted in its slot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -265,6 +271,30 @@ fn parse_stall_s(value: Option<&str>) -> u64 {
     value.and_then(|v| v.trim().parse().ok()).unwrap_or(20)
 }
 
+/// No frame for this long, and the device is asked whether it was removed.
+const ASK_AFTER: Duration = Duration::from_secs(3);
+/// The time from one asking to the next.
+const ASK_EVERY: Duration = Duration::from_secs(1);
+/// What the other threads have, from the asking that found the device
+/// removed, to find it themselves: a wait for the card looks once a second
+/// (`crate::host` `wait_card`), and a submission that finds it names its
+/// lists' commands, which are not known here.
+const LEFT_TO_OTHERS: Duration = Duration::from_secs(3);
+
+/// Whether to ask the device now: no frame has begun for `still`, and it was
+/// last asked `asked` into that time (`None`: not yet).
+fn asks_device(still: Duration, asked: Option<Duration>) -> bool {
+    still >= ASK_AFTER && asked.is_none_or(|at| still.saturating_sub(at) >= ASK_EVERY)
+}
+
+/// Whether to end the run here: no frame has begun for `still`, the device
+/// was found removed `removed` into that time (`None`: it was not), and no
+/// other thread is `reporting` a failure already (the process ends with the
+/// first report done, which would cut the other off).
+fn ends_run(still: Duration, removed: Option<Duration>, reporting: bool) -> bool {
+    !reporting && removed.is_some_and(|at| still.saturating_sub(at) >= LEFT_TO_OTHERS)
+}
+
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -279,6 +309,10 @@ pub(crate) fn start() {
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0u32;
+            // When the device was last asked, and when it was found
+            // removed, from `since` on.
+            let mut asked = None;
+            let mut removed = None;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
@@ -286,15 +320,30 @@ pub(crate) fn start() {
                 let now = crate::frame::current();
                 if now != frame {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    (asked, removed) = (None, None);
                     continue;
                 }
-                let s = since.elapsed().as_secs();
+                let still = since.elapsed();
+                let s = still.as_secs();
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
                     if let Some(reason) = stack_reason(said) {
                         stacks(reason);
                     }
+                }
+                if removed.is_none() && asks_device(still, asked) {
+                    asked = Some(still);
+                    if crate::host::device_removed() {
+                        removed = Some(still);
+                        tracing::error!("stall: no frame begun for {s} s (frame {frame}), and the host device is removed");
+                    }
+                }
+                if ends_run(still, removed, crate::host::reporting()) {
+                    crate::host::fail(format_args!(
+                        "host GPU device removed with no frame begun for {s} s (frame {frame}), and no other thread \
+                         reported it"
+                    ));
                 }
             }
         });
@@ -420,7 +469,8 @@ pub(crate) fn say(why: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_stall_s, stack_reason};
+    use super::{asks_device, ends_run, parse_stall_s, stack_reason};
+    use std::time::Duration;
 
     #[test]
     fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
@@ -442,5 +492,35 @@ mod tests {
         assert_eq!(stack_reason(2), Some("still no frame"));
         assert_eq!(stack_reason(3), None);
         assert_eq!(stack_reason(0), None);
+    }
+
+    /// Ticks of 100 ms with no frame, as the watching thread makes them:
+    /// the device is left alone for 3 s, then asked once a second.
+    #[test]
+    fn the_device_is_asked_once_a_second_after_three_without_a_frame() {
+        let mut asked = None;
+        let mut at = Vec::new();
+        for tick in 0..=60u64 {
+            let still = Duration::from_millis(100 * tick);
+            if asks_device(still, asked) {
+                asked = Some(still);
+                at.push(still.as_millis());
+            }
+        }
+        assert_eq!(at, [3000, 4000, 5000, 6000]);
+    }
+
+    /// A removal found here ends the run only once the other threads had
+    /// their time, only if none of them reports, and well inside the 30 s of
+    /// the title's watchdog.
+    #[test]
+    fn a_removal_is_left_to_the_other_threads_first() {
+        let s = Duration::from_secs;
+        assert!(!ends_run(s(25), None, false), "a healthy device never ends the run");
+        assert!(!ends_run(s(3), Some(s(3)), false));
+        assert!(!ends_run(s(5), Some(s(3)), false));
+        assert!(ends_run(s(6), Some(s(3)), false));
+        assert!(!ends_run(s(6), Some(s(3)), true), "another thread's report under way");
+        assert!(!ends_run(s(29), Some(s(3)), true));
     }
 }

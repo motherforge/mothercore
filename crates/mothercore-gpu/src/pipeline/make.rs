@@ -1327,7 +1327,8 @@ fn tell_episode() {
 
 /// Starts, once, the thread that feeds the title's watchdog twice a second
 /// while pipelines are queued or being made ([`WAITING`]) or a title thread
-/// waits for one, or all the time ([`feeds_always`]) (its heartbeat changes,
+/// waits for one, while a device removal is asked about or reported
+/// (`crate::host::removal_feeds`), or all the time ([`feeds_always`]) (its heartbeat changes,
 /// as when the title advances: the watchdog ends the title after 30 seconds
 /// without a change), and ends the wait episodes ([`end_episode`]).
 ///
@@ -1343,13 +1344,16 @@ fn feeder() {
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("mothercore-watchdog-feed".into()).spawn(|| {
             let mut fed = false;
+            let mut fed_removal = false;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 let at = HEARTBEAT.load(Ordering::Relaxed);
+                let removal = crate::host::removal_feeds();
                 if at != 0
                     && (queue_feeds()
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
+                        || removal
                         || feeds_always())
                 {
                     // SAFETY: the heartbeat of this build of the title
@@ -1358,7 +1362,12 @@ fn feeder() {
                     // stores times there and compares them.
                     unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
                     FEEDS.fetch_add(1, Ordering::Relaxed);
-                    if !fed {
+                    if removal {
+                        if !fed_removal {
+                            fed_removal = true;
+                            tracing::info!("title's watchdog: fed while a failure of the host device is looked into");
+                        }
+                    } else if !fed {
                         fed = true;
                         if feeds_always() {
                             tracing::info!("title's watchdog: fed for the whole run (GPU-based validation is on)");

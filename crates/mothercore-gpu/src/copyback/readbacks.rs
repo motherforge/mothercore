@@ -487,16 +487,27 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     out
 }
 
-/// Records `copies` on `list`, behind what the submission's shaders wrote.
+/// Records `copies` on `list`, behind what the submission's lists wrote.
+///
+/// The card buffers are written by shaders and by copies, and ordered by
+/// global barriers alone (`crate::barriers`): so is the read here. (A UAV
+/// barrier orders unordered accesses against one another; a copy's read is
+/// none, and could take bytes from before the write.) Nothing is recorded
+/// behind the copies: they end the last list of their `ExecuteCommandLists`
+/// call (`super::behind`; the compare list goes in a call of its own), and
+/// the next call's writes go behind the end of this one.
 pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     if copies.is_empty() {
         return;
+    }
+    // (Every host device has enhanced barriers: `crate::host` `enhanced_barriers`.)
+    if let Err(e) = crate::barriers::sync_on(list) {
+        crate::host::fail(format_args!("a host list takes no barrier ahead of readback objects' copies ({e})"));
     }
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);

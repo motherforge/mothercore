@@ -467,33 +467,64 @@ pub(crate) fn submit_begin() {
     mark(api, frame, Kind::SubmitStart);
 }
 
-/// The title presents: the frame its submission ends and its present
-/// begins with, for [`present_end`]; 0 without the mode.
+/// The title presents: the frame its submission ends with, for
+/// [`present_end`]; 0 without the mode. Its present's start is marked
+/// later, by [`present_start`].
 pub(crate) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
-    mark(api, frame, Kind::SubmitEnd);
-    mark(api, frame, Kind::PresentStart);
-    PRESENTING.store(frame, Relaxed);
+    submitted(api, frame);
     frame
 }
 
 /// The number of the frame being presented (0: none, Reflex inactive), for
 /// Streamline's tags of it (`crate::slfg`).
 static PRESENTING: AtomicU64 = AtomicU64::new(0);
+/// Whether [`PRESENTING`]'s present has its start marked.
+static STARTED: AtomicBool = AtomicBool::new(true);
 
 pub(crate) fn presenting() -> u64 {
     if ACTIVE.load(Relaxed) { PRESENTING.load(Relaxed) } else { 0 }
 }
 
-/// The present [`present_begin`] opened has been made.
+/// The swap chain's present of the frame [`present_begin`] gave comes next:
+/// called right before it, once the frame's constants and tags are with
+/// Streamline (`crate::slfg::before_present`).
+pub(crate) fn present_start() {
+    if let Some(api) = api() {
+        started(api, PRESENTING.load(Relaxed));
+    }
+}
+
+/// The present [`present_begin`] opened has been made, or there was nothing
+/// to show.
 pub(crate) fn present_end(frame: u64) {
     if frame != 0
         && let Some(api) = api()
     {
-        mark(api, frame, Kind::PresentEnd);
+        ended(api, frame);
     }
+}
+
+fn submitted(api: &Api, frame: u64) {
+    mark(api, frame, Kind::SubmitEnd);
+    PRESENTING.store(frame, Relaxed);
+    STARTED.store(false, Relaxed);
+}
+
+/// Marks the present's start, once a present.
+fn started(api: &Api, frame: u64) {
+    if !STARTED.swap(true, Relaxed) {
+        mark(api, frame, Kind::PresentStart);
+    }
+}
+
+/// (A frame that never came to the swap chain has its present's start
+/// marked here: the driver is given both ends of every frame's present.)
+fn ended(api: &Api, frame: u64) {
+    started(api, frame);
+    mark(api, frame, Kind::PresentEnd);
 }
 
 /// The log's lines of what was counted since the last, while the mode is
@@ -566,7 +597,49 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_sleep_enabled;
+    use super::{Api, Kind, Marker, PRESENTING, Relaxed, SleepMode, ended, parse_sleep_enabled, started, submitted};
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+
+    /// The markers given, and where the frame was tagged between them.
+    static GIVEN: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+    const TAGS: u32 = 100;
+
+    #[test]
+    fn a_presents_start_is_marked_once_and_behind_the_frames_tags() {
+        unsafe extern "C" fn mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
+            0
+        }
+        unsafe extern "C" fn sleep(_: *mut c_void) -> i32 {
+            0
+        }
+        unsafe extern "C" fn marker(_: *mut c_void, marker: *mut Marker) -> i32 {
+            // SAFETY: `mark` passes a live marker.
+            let m = unsafe { &*marker };
+            GIVEN.lock().unwrap().push((m.frame, m.kind));
+            0
+        }
+        let api = Api { streamline: false, device: 0, set_sleep_mode: mode, sleep, marker };
+        let taken = || std::mem::take(&mut *GIVEN.lock().unwrap());
+        let [submit, start, end] = [Kind::SubmitEnd, Kind::PresentStart, Kind::PresentEnd].map(|k| k as u32);
+
+        // As the present makes them: the number is there for the tags, and
+        // no start before them.
+        submitted(&api, 7);
+        GIVEN.lock().unwrap().push((PRESENTING.load(Relaxed), TAGS));
+        started(&api, 7);
+        ended(&api, 7);
+        assert_eq!(taken(), [(7, submit), (7, TAGS), (7, start), (7, end)]);
+
+        // A frame with nothing to show never comes to the swap chain.
+        submitted(&api, 8);
+        ended(&api, 8);
+        assert_eq!(taken(), [(8, submit), (8, start), (8, end)]);
+
+        // No start without a frame begun.
+        started(&api, 8);
+        assert_eq!(taken(), []);
+    }
 
     #[test]
     fn reflex_sleep_defaults_on_and_honors_disable_values() {

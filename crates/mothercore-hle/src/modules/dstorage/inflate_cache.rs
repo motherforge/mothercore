@@ -4,13 +4,22 @@
 use super::{HRESULT, MEMORY_SOURCE, Request, ZLIB};
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::os::windows::fs::FileExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const SHARDS: usize = 16;
 const MIB: usize = 1 << 20;
 const MAX_ENTRIES: usize = 4096;
+/// The largest output the cache admits.
 const MAX_RECORD_BYTES: usize = 4 * MIB;
+/// The largest input or output a failed read is retried for. Records beyond
+/// the cache's limit do fail (one of 5.7 MiB did), so this is the default
+/// staging buffer instead: the compressed bytes a title plans to have in
+/// flight at once. It still bounds the retry's scratch buffers.
+const MAX_RETRY_BYTES: usize = super::STAGING as usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Source {
@@ -217,7 +226,147 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry, HRE
     })())
 }
 
-/// Failed plain file reads only. Use the original handle for the retry,
+/// How a retry read its bytes, as its log line says it.
+const UNBUFFERED: &str = "unbuffered";
+const BUFFERED: &str = "buffered";
+
+/// A second handle to an archive, opened without system caching.
+///
+/// A bad page in the Windows file cache gives every ordinary read the same
+/// bad bytes. Reads through this handle ask for the file's bytes without that
+/// cache. The flag says nothing about the drive's own cache, and it leaves
+/// the bad page in place for other handles.
+struct Unbuffered {
+    file: std::fs::File,
+    /// Offsets, lengths and the buffer's address are multiples of this.
+    align: usize,
+    /// [`Self::CHUNK`] aligned bytes start at `skew`.
+    scratch: Vec<u8>,
+    skew: usize,
+}
+
+impl Unbuffered {
+    /// Read at a time, so a large record needs no second buffer of its size.
+    const CHUNK: usize = MIB;
+
+    fn open(file: &std::fs::File) -> io::Result<Self> {
+        Self::with_sector(file, sector_size(file).unwrap_or(0))
+    }
+
+    /// At least 4096 also covers drives that report 512-byte sectors over
+    /// 4 KiB ones, and buffers that must be page aligned. If the size is
+    /// unknown and larger, the host refuses the read and the caller falls
+    /// back.
+    fn with_sector(file: &std::fs::File, sector: usize) -> io::Result<Self> {
+        use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, ReOpenFile,
+        };
+        let align = sector.max(4096);
+        if !align.is_power_of_two() || align > Self::CHUNK {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let scratch = zeroed(Self::CHUNK + align).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        let skew = scratch.as_ptr().align_offset(align);
+        if skew >= align {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        // SAFETY: `file` is an open handle; the new one is ours alone.
+        let handle = unsafe {
+            ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_NO_BUFFERING)
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a handle we just opened and nobody else owns.
+        let file = unsafe { std::fs::File::from_raw_handle(handle) };
+        Ok(Self { file, align, scratch, skew })
+    }
+
+    /// Fills `out` from the aligned spans that cover it.
+    fn read_exact_at(&mut self, out: &mut [u8], offset: u64) -> io::Result<()> {
+        // Offsets past `i64::MAX` are not positions: some have a meaning of
+        // their own to the host.
+        if offset.checked_add(out.len() as u64).is_none_or(|end| end > i64::MAX as u64) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let scratch = &mut self.scratch[self.skew..][..Self::CHUNK];
+        let mut done = 0;
+        while done < out.len() {
+            let at = offset + done as u64;
+            let skip = (at % self.align as u64) as usize;
+            let left = out.len() - done;
+            let span = (skip + left).next_multiple_of(self.align).min(Self::CHUNK);
+            // The read that reaches the end of the file returns short. That
+            // is an error only if the bytes asked for are missing.
+            let read = self.file.seek_read(&mut scratch[..span], at - skip as u64)?;
+            let n = read.saturating_sub(skip).min(left);
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            out[done..done + n].copy_from_slice(&scratch[skip..skip + n]);
+            done += n;
+        }
+        Ok(())
+    }
+}
+
+/// The logical sector size of the volume `file` is on, if the host says.
+fn sector_size(file: &std::fs::File) -> Option<usize> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_STORAGE_INFO, FileStorageInfo, GetFileInformationByHandleEx,
+    };
+    let mut info = FILE_STORAGE_INFO::default();
+    // SAFETY: an open handle, and a buffer of the size passed.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStorageInfo,
+            (&raw mut info).cast(),
+            size_of_val(&info) as u32,
+        )
+    };
+    (ok != 0).then_some(info.LogicalBytesPerSector as usize)
+}
+
+/// Reads an archive again: unbuffered, or through the original handle where
+/// the host refuses that (a network drive, say).
+struct Reread<'a> {
+    file: &'a std::fs::File,
+    direct: Option<Unbuffered>,
+}
+
+impl<'a> Reread<'a> {
+    fn new(file: &'a std::fs::File) -> Self {
+        let direct = Unbuffered::open(file)
+            .inspect_err(|error| tracing::warn!(%error, "dstorage: no unbuffered handle for a retry"))
+            .ok();
+        Self { file, direct }
+    }
+
+    /// Fills `out` and says which kind of read did.
+    fn read(&mut self, out: &mut [u8], offset: u64) -> Result<&'static str, (usize, HRESULT)> {
+        if let Some(direct) = &mut self.direct {
+            match direct.read_exact_at(out, offset) {
+                Ok(()) => return Ok(UNBUFFERED),
+                Err(error) => {
+                    tracing::warn!(offset, %error, "dstorage: unbuffered retry read failed");
+                    self.direct = None;
+                }
+            }
+        }
+        super::read_exact_at(self.file, out, offset).map(|()| BUFFERED)
+    }
+}
+
+fn zeroed(len: usize) -> Result<Vec<u8>, &'static str> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(|_| "no memory for retry")?;
+    bytes.resize(len, 0);
+    Ok(bytes)
+}
+
+/// Failed plain file reads only. Read the file again past the system cache,
 /// independently of the decoded cache. Never extend a borrowed memory span.
 #[cold]
 pub(super) fn recover(request: &Request, source: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
@@ -227,19 +376,20 @@ pub(super) fn recover(request: &Request, source: &[u8], out: &mut [u8]) -> Resul
     let file = request.file_source().ok_or("no file for archive retry")?;
     // SAFETY: queued file requests keep the original file alive until completion.
     let entry = unsafe { &(*file).state };
+    let mut reread = Reread::new(&entry.file);
     retry_archive(
         source,
         out,
         entry.id.as_ref().and_then(super::store::FileId::basename),
         request.offset,
         entry.file.metadata().ok().map(|m| m.len()),
-        |buf, at| super::read_exact_at(&entry.file, buf, at),
+        |buf, at| reread.read(buf, at),
     )
 }
 
 fn finish_record(source: &mut Vec<u8>, out: &mut [u8], tail: &[u8]) -> Result<usize, &'static str> {
     let tail = &tail[..tail.len().min(4)];
-    if source.len() > MAX_RECORD_BYTES - tail.len() {
+    if source.len() > MAX_RETRY_BYTES - tail.len() {
         return Err("record size outside archive retry limits");
     }
     // A normal Vec growth here can double the buffer for just four bytes.
@@ -262,14 +412,14 @@ fn retry_archive(
     archive: Option<&str>,
     offset: u64,
     length: Option<u64>,
-    mut read: impl FnMut(&mut [u8], u64) -> Result<(), (usize, HRESULT)>,
+    mut read: impl FnMut(&mut [u8], u64) -> Result<&'static str, (usize, HRESULT)>,
 ) -> Result<usize, &'static str> {
     // Uncached requests can have much larger destinations. Bound both
     // scratch buffers before rereading, even for a tiny compressed record.
-    if source.is_empty() || source.len() > MAX_RECORD_BYTES || output.len() > MAX_RECORD_BYTES {
+    if source.is_empty() || source.len() > MAX_RETRY_BYTES || output.len() > MAX_RETRY_BYTES {
         return Err("record size outside archive retry limits");
     }
-    let mut fresh = vec![0; source.len()];
+    let mut fresh = zeroed(source.len())?;
     // An I/O error can itself be ERROR_INVALID_DATA. Never interpret it as
     // a decoder failure or try adding a trailer to a partially read buffer.
     let mut read_part = |buf: &mut [u8], at, part| {
@@ -282,15 +432,14 @@ fn retry_archive(
             "archive retry read failed"
         })
     };
-    read_part(&mut fresh, offset, "record")?;
+    let via = read_part(&mut fresh, offset, "record")?;
     let read_len = fresh.len();
     let digest = blake3::hash(&fresh);
     let changed = source != fresh;
     // Leave the first decoder's partial writes intact if either retry fails.
-    let mut decoded = Vec::new();
-    decoded.try_reserve_exact(output.len()).map_err(|_| "no memory for retry")?;
-    decoded.resize(output.len(), 0);
+    let mut decoded = zeroed(output.len())?;
     let mut trailer_read = 0;
+    let mut trailer_via = None;
     let result = super::inflate_zlib(&fresh, &mut decoded).or_else(|why| {
         // #827: some 64 KiB RPF records omit the end of the four-byte
         // Adler-32 trailer from source_size. Never read beyond EOF.
@@ -304,12 +453,12 @@ fn retry_archive(
             return Err(why);
         }
         let mut extra = [0; 4];
-        read_part(&mut extra[..tail], at, "trailer")?;
+        trailer_via = Some(read_part(&mut extra[..tail], at, "trailer")?);
         trailer_read = tail;
         finish_record(&mut fresh, &mut decoded, &extra[..tail])
     });
     tracing::warn!(
-        archive, offset, requested = source.len(), read = read_len, trailer_read,
+        archive, offset, requested = source.len(), read = read_len, via, trailer_read, trailer_via,
         digest = %digest, changed, written = result.as_ref().ok().copied(),
         recovered = result.is_ok(), reason = result.as_ref().err().copied(),
         "dstorage: retried archive read with zlib-rs"
@@ -533,7 +682,7 @@ pub(super) mod tests {
 
     #[test]
     fn oversized_retry_is_skipped_before_rereading_or_writing() {
-        let mut oversized = vec![0xa5; MAX_RECORD_BYTES + 1];
+        let mut oversized = vec![0xa5; MAX_RETRY_BYTES + 1];
         let mut small = [0x33; 16];
         assert_eq!(
             retry_archive(&small, &mut oversized, None, 0, None, |_, _| panic!("unexpected reread")),
@@ -546,12 +695,158 @@ pub(super) mod tests {
         assert!(oversized.iter().all(|&b| b == 0xa5));
         assert_eq!(small, [0x33; 16]);
 
-        oversized.truncate(MAX_RECORD_BYTES);
+        oversized.truncate(MAX_RETRY_BYTES);
         assert_eq!(
             finish_record(&mut oversized, &mut small, &[0; 4]),
             Err("record size outside archive retry limits")
         );
-        assert_eq!(oversized.len(), MAX_RECORD_BYTES);
+        assert_eq!(oversized.len(), MAX_RETRY_BYTES);
+    }
+
+    /// A file in the temporary folder, removed on drop. Handles to it must
+    /// close first, so it is declared before them.
+    struct Temp(std::path::PathBuf);
+
+    impl Temp {
+        fn new(bytes: &[u8]) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, Relaxed);
+            let name = format!("mothercore-reread-{}-{id}.bin", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Self(path)
+        }
+
+        fn open(&self) -> std::fs::File {
+            std::fs::File::open(&self.0).unwrap()
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// Bytes that do not repeat or compress, so a wrong offset shows.
+    fn noise(len: usize) -> Vec<u8> {
+        let mut bytes = vec![0; len];
+        blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+        bytes
+    }
+
+    #[test]
+    fn unbuffered_reads_match_ordinary_ones_at_any_offset_and_length() {
+        const CHUNK: usize = Unbuffered::CHUNK;
+        let bytes = noise(2 * CHUNK + 5003);
+        let len = bytes.len();
+        let temp = Temp::new(&bytes);
+        let file = temp.open();
+        assert!(sector_size(&file).is_some_and(usize::is_power_of_two));
+        // The volume's own sector size, then one above the 4096 minimum.
+        for sector in [sector_size(&file).unwrap(), 65536] {
+            let mut direct = Unbuffered::with_sector(&file, sector).unwrap();
+            // Only a handle without system caching refuses an unaligned read.
+            assert!(direct.file.seek_read(&mut [0; 3], 1).is_err());
+            for (at, n) in [
+                (0, 1),
+                (1, 3),
+                (4095, 2),
+                (4096, 4096),
+                (5000, 100_000),
+                (CHUNK - 7, 9),
+                (123, 2 * CHUNK + 11),
+                // To the end of the file, inside its last sector.
+                (0, len),
+                (len - 5003, 5003),
+                // The trailer of a record, there and across a sector's end.
+                (len - 4, 4),
+                (8190, 4),
+                (len, 0),
+            ] {
+                let (mut out, mut ordinary) = (vec![0; n], vec![0; n]);
+                direct.read_exact_at(&mut out, at as u64).unwrap();
+                super::super::read_exact_at(&file, &mut ordinary, at as u64).unwrap();
+                assert!(out == ordinary, "sector={sector} at={at} n={n}");
+                assert!(out == bytes[at..at + n], "sector={sector} at={at} n={n}");
+            }
+            for (at, n) in [(len - 4, 5), (len, 1), (len + CHUNK, 1)] {
+                let error = direct.read_exact_at(&mut vec![0; n], at as u64).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "at={at} n={n}");
+            }
+            for at in [u64::MAX, u64::MAX - 3, i64::MAX as u64 - 2] {
+                let error = direct.read_exact_at(&mut [0; 4], at).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "at={at}");
+            }
+        }
+        for sector in [5000, 2 * CHUNK] {
+            assert!(Unbuffered::with_sector(&file, sector).is_err());
+        }
+    }
+
+    #[test]
+    fn a_retry_falls_back_to_the_original_handle_and_says_so() {
+        let bytes = noise(20_000);
+        let temp = Temp::new(&bytes);
+        let cut = Temp::new(&bytes[..9000]);
+        let file = temp.open();
+        let mut out = [0; 4];
+        assert_eq!(Reread::new(&file).read(&mut out, 8190), Ok(UNBUFFERED));
+        assert_eq!(out, bytes[8190..8194]);
+        // The host refused the handle.
+        let mut refused = Reread { file: &file, direct: None };
+        assert_eq!(refused.read(&mut out, 12_001), Ok(BUFFERED));
+        assert_eq!(out, bytes[12_001..12_005]);
+        // The unbuffered read fails part way: every byte comes from the
+        // ordinary one, and so do later reads.
+        let mut failing = Reread {
+            file: &file,
+            direct: Some(Unbuffered::open(&cut.open()).unwrap()),
+        };
+        let mut out = vec![0; 3000];
+        assert_eq!(failing.read(&mut out, 7000), Ok(BUFFERED));
+        assert_eq!(out, bytes[7000..10_000]);
+        assert!(failing.direct.is_none());
+        // Missing bytes stay an error, with the ordinary read's code.
+        let past = Reread::new(&file).read(&mut out, 19_000);
+        assert_eq!(past, Err((1000, super::super::END_OF_FILE)));
+    }
+
+    #[test]
+    fn a_record_above_the_cache_limit_recovers_from_its_file() {
+        // The size of a record seen to fail, incompressible so that input and
+        // output both pass the cache's limit, at an unaligned offset.
+        let data = noise(5_977_000);
+        let mut record = vec![0; zlib_rs::compress_bound(data.len())];
+        let (stream, code) = zlib_rs::compress_slice(&mut record, &data, Default::default());
+        assert_eq!(code, zlib_rs::ReturnCode::Ok);
+        assert!(stream.len() > MAX_RECORD_BYTES && data.len() > MAX_RECORD_BYTES);
+        let mut bytes = vec![0xee; 777];
+        bytes.extend_from_slice(stream);
+        let temp = Temp::new(&bytes);
+        let file = Instance {
+            base: Object::new("dstorage file", &FILE_VTABLE),
+            refs: std::sync::atomic::AtomicU32::new(1),
+            state: File::new(temp.open(), None, None),
+        };
+        // One flipped bit in what the first read returned.
+        let mut bad = stream.to_vec();
+        bad[3_000_000] ^= 4;
+        let (mut request, _) = memory_request(&bad, data.len());
+        request.source = std::ptr::from_ref(&file).cast();
+        request.options = ZLIB;
+        request.offset = 777;
+        let mut out = vec![0xa5; data.len()];
+        assert!(super::super::inflate(&bad, &mut out).is_err());
+        assert_eq!(recover(&request, &bad, &mut out), Ok(data.len()));
+        assert!(out == data);
+
+        // The same damage in the file itself stays a failure, and the retry
+        // leaves the destination alone.
+        std::fs::write(&temp.0, [&bytes[..777], &bad].concat()).unwrap();
+        out.fill(0xa5);
+        assert!(recover(&request, &bad, &mut out).is_err());
+        assert!(out.iter().all(|&b| b == 0xa5));
     }
 
     #[test]
@@ -566,13 +861,13 @@ pub(super) mod tests {
         assert!(super::super::inflate(&bad, &mut output).is_err());
         let retry = retry_archive(&bad, &mut output, None, 123, None, |buf, _| {
             buf.copy_from_slice(&bad);
-            Ok(())
+            Ok(BUFFERED)
         });
         assert_eq!(retry, Err("incorrect data check"));
         output.fill(0xa5);
         let n = retry_archive(&bad, &mut output, Some("test.rpf"), 123, None, |buf, _| {
             buf.copy_from_slice(&good);
-            Ok(())
+            Ok(BUFFERED)
         })
         .unwrap();
         assert_eq!(n, 4096);
@@ -611,7 +906,7 @@ pub(super) mod tests {
                     assert_eq!(at, 123 + record.len() as u64);
                     buf.fill(0);
                 }
-                Ok(())
+                Ok(BUFFERED)
             },
         );
         assert!(result.is_err());
