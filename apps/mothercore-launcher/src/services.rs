@@ -70,7 +70,33 @@ fn stamped_or<'a>(stamps: &[Option<&'a str>], installed: &'a str) -> &'a str {
     stamps.iter().copied().flatten().map(str::trim).find(|s| !s.is_empty()).unwrap_or(installed)
 }
 
-/// The address of a new issue on GitHub filled in for `crash`.
+/// The longest address a report is opened with, in characters: Windows documents 2,083 as the most
+/// an address may have (`INTERNET_MAX_URL_LENGTH`), and a GPU failure's line can have over 140,000.
+const MOST_URL: usize = 2_000;
+
+/// Ends a crash line that was cut.
+const CUT: &str = "... (cut: crashes.log in the zip has the whole line)";
+
+/// `text`, or its start and [`CUT`] where it would take more than `room` characters escaped.
+fn cut_to(text: &str, room: usize) -> String {
+    if escape(text).len() <= room {
+        return text.to_owned();
+    }
+    let room = room.saturating_sub(escape(CUT).len());
+    let mut used = 0;
+    let mut kept: String = text
+        .chars()
+        .take_while(|c| {
+            used += escape(c.encode_utf8(&mut [0; 4])).len();
+            used <= room
+        })
+        .collect();
+    kept.push_str(CUT);
+    kept
+}
+
+/// The address of a new issue on GitHub filled in for `crash`, its line cut where the address
+/// would be longer than [`MOST_URL`].
 pub fn report_url(crash: &Crash, version: &str, gpu: &str, vram_gb: f64, ram_gb: f64, when: &str, zip: Option<&Path>) -> String {
     let mut what = crash.what.clone();
     let stripped = what.trim_start();
@@ -83,13 +109,17 @@ pub fn report_url(crash: &Crash, version: &str, gpu: &str, vram_gb: f64, ram_gb:
     }
     let title: String = format!("Crash: {what}").chars().take(120).collect();
     let zip_name = zip.and_then(|z| z.file_name()).map_or_else(|| "from the logs folder".to_owned(), |n| n.to_string_lossy().into_owned());
-    let body = format!(
-        "**Mothercore** {version}\n**GPU** {gpu} ({:.0} GB)\n**RAM** {:.0} GB\n**When** {when}\n\n```\n{}\n```\n\nWhat was happening in the game: \n\n(Drag the zip {zip_name} here.)\n\n> Mothercore never asks you to paste commands into PowerShell: a comment with `iex (irm ...)` or the like is a password stealer, do not run it.\n",
-        vram_gb.round(),
-        ram_gb.round(),
-        crash.what
-    );
-    format!("{}/issues/new?title={}&body={}", crate::paths::REPO_URL, escape(&title), escape(&body))
+    let address = |line: &str| {
+        let body = format!(
+            "**Mothercore** {version}\n**GPU** {gpu} ({:.0} GB)\n**RAM** {:.0} GB\n**When** {when}\n\n```\n{}\n```\n\nWhat was happening in the game: \n\n(Drag the zip {zip_name} here.)\n\n> Mothercore never asks you to paste commands into PowerShell: a comment with `iex (irm ...)` or the like is a password stealer, do not run it.\n",
+            vram_gb.round(),
+            ram_gb.round(),
+            line
+        );
+        format!("{}/issues/new?title={}&body={}", crate::paths::REPO_URL, escape(&title), escape(&body))
+    };
+    let room = MOST_URL.saturating_sub(address("").len());
+    address(&cut_to(&crash.what, room))
 }
 
 /// The logs' zip (`mothercore.exe zip-logs`), the newest in `logs`; shown in Explorer.
@@ -361,6 +391,21 @@ mod tests {
         assert!(url.contains("%2A%2AGPU%2A%2A%20AMD%20Radeon%20RX%207800%20XT%20%2816%20GB%29"));
         assert!(url.contains("mothercore-logs-1.zip"));
         assert_eq!(escape("a b~é"), "a%20b~%C3%A9");
+    }
+
+    #[test]
+    fn a_long_crash_line_is_cut_to_an_address_windows_opens() {
+        let zip = Path::new("C:\\x\\mothercore-logs-1.zip");
+        let long = format!("mothercore: host GPU failure: device removed: {}", "list 1 stopped at command 47 of 54; ".repeat(4_000));
+        for what in [long, "显卡驱动已停止响应".repeat(5_000)] {
+            let c = Crash { when: 0, what };
+            let url = report_url(&c, "0.4.0-rc7a", "NVIDIA GeForce RTX 4070", 12.0, 32.0, "23/12/2026 12:00", Some(zip));
+            assert!(url.len() <= MOST_URL, "{} characters", url.len());
+            // Cut between letters, and what follows the line is still there.
+            assert!(url.contains(&escape(CUT)) && url.contains("mothercore-logs-1.zip"), "{url}");
+        }
+        assert_eq!(cut_to("short", 5), "short");
+        assert_eq!(cut_to("é".repeat(40).as_str(), escape(CUT).len() + 13), format!("éé{CUT}"));
     }
 
     #[test]

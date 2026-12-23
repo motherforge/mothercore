@@ -93,6 +93,38 @@ fn the_host_settings_name_every_switch_and_follow_the_host() {
     assert_eq!(key::host_signature(), before);
 }
 
+/// Variables the crate reads that are in [`key::host_settings`] by what they come out as.
+const KEYED_BY_VALUE: &[&str] =
+    &["MOTHERCORE_HOST_FLOAT", "MOTHERCORE_NO_LIVE_QUADS", "MOTHERCORE_RT_OMM", "MOTHERCORE_RT_OMM_REPLACE"];
+/// Variables the crate reads that change no translation: logs, tests, the validator and the
+/// micromap bake.
+const NOT_TRANSLATION: &[&str] = &[
+    "MOTHERCORE_D3D12_DEBUG",
+    "MOTHERCORE_DXIL",
+    "MOTHERCORE_HW_RT_WHY",
+    "MOTHERCORE_RT_OMM_FORMAT",
+    "MOTHERCORE_RT_OMM_LEVEL",
+    "MOTHERCORE_TEST_GBV",
+    "MOTHERCORE_WARP",
+];
+
+/// Every variable a source of the crate reads is in the cache's key, or listed above as one
+/// that needs no place there.
+#[test]
+fn every_variable_the_translator_reads_is_keyed() {
+    use mothercore_shader::{LATER_SWITCHES, SWITCHES, aux_sources, scoped_sources, sources};
+    let known = [SWITCHES, LATER_SWITCHES, KEYED_BY_VALUE, NOT_TRANSLATION].concat();
+    let mut read = std::collections::BTreeSet::new();
+    for source in [sources(), scoped_sources(), aux_sources()].concat() {
+        for line in source.lines().filter(|l| l.contains("env::var") || l.contains("windows_switch(")) {
+            read.extend(line.split('"').filter(|w| w.starts_with("MOTHERCORE_")));
+        }
+    }
+    assert!(read.contains("MOTHERCORE_HW_RT") && read.contains("MOTHERCORE_HW_RT_LIFT"), "{read:?}");
+    let missing: Vec<_> = read.iter().filter(|v| !known.contains(v)).collect();
+    assert!(missing.is_empty(), "read by the translator, not in its key: {missing:?}");
+}
+
 #[test]
 fn the_program_hash_is_the_one_the_logs_name() {
     let bytes = b"DXBC and the rest";

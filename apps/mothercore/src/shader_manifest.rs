@@ -94,7 +94,7 @@ pub(crate) fn stand_in_for(p: &HostProfile) {
 /// The variables a translation reads besides the host's device: a profile is checked with each
 /// at its default, as players run.
 fn translation_variables() -> impl Iterator<Item = &'static str> {
-    mothercore_shader::SWITCHES.iter().copied().chain([
+    mothercore_shader::SWITCHES.iter().chain(mothercore_shader::LATER_SWITCHES).copied().chain([
         "MOTHERCORE_NO_LIVE_QUADS",
         "MOTHERCORE_RT_OMM",
         "MOTHERCORE_RT_OMM_REPLACE",

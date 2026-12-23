@@ -11,6 +11,7 @@
 //! entry two loops share shows both in turn.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -67,6 +68,16 @@ pub(crate) fn show(heap: &crate::descriptor::host::HostHeap, first_dynamic: u32)
 /// found each.
 static FOUND: Mutex<BTreeMap<(u64, u32), u64>> = Mutex::new(BTreeMap::new());
 
+/// Loops [`report`] found stopped since [`take_stopped`] last asked, a loop once a report.
+static STOPPED: AtomicU64 = AtomicU64::new(0);
+
+/// The loops found stopped since the last call, for the G4 telemetry line; `None` while the
+/// report is off. Helper lanes store nothing, so a loop only they were stopped in is not among them.
+pub(crate) fn take_stopped() -> Option<u64> {
+    MADE.get()?.as_ref()?;
+    Some(STOPPED.swap(0, Ordering::Relaxed))
+}
+
 /// Says the loops stopped by the limit since the last report.
 pub(crate) fn report() {
     let Some(Some(made)) = MADE.get() else { return };
@@ -89,6 +100,7 @@ pub(crate) fn report() {
             torn += 1;
             continue;
         };
+        STOPPED.fetch_add(1, Ordering::Relaxed);
         let reports = found.entry((hash, offset)).or_insert(0);
         *reports += 1;
         if *reports == 1 {

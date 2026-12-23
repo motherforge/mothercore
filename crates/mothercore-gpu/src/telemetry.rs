@@ -64,6 +64,8 @@ impl TenSeconds {
 static G4_DISPATCH_MESH: AtomicU64 = AtomicU64::new(0);
 static G4_EXECUTE_INDIRECT: AtomicU64 = AtomicU64::new(0);
 static G4_INDIRECT_DROPPED: AtomicU64 = AtomicU64::new(0);
+static G4_MESH_X_CUT: AtomicU64 = AtomicU64::new(0);
+static G4_MESH_YZ_CUT: AtomicU64 = AtomicU64::new(0);
 
 /// A host `DispatchMesh` was recorded.
 pub(crate) fn note_dispatch_mesh() {
@@ -80,23 +82,69 @@ pub(crate) fn note_indirect_dropped() {
     G4_INDIRECT_DROPPED.fetch_add(1, Ordering::Relaxed);
 }
 
-fn g4_line(loop_limit: u32, dispatch_mesh: u64, execute_indirect: u64, indirect_dropped: u64) -> String {
-    format!(
-        "G4: 10 s: loops_stopped=0, loop_limit={loop_limit}, mesh_yz_ignored=0, indirect_dropped={indirect_dropped}, \
-         DispatchMesh={dispatch_mesh}, ExecuteIndirect={execute_indirect}"
-    )
+/// A host `DispatchMesh` was recorded with fewer groups than the title asked for: its x, or its
+/// y or z, was cut to D3D12's limit.
+pub(crate) fn note_mesh_cut(x: bool, yz: bool) {
+    G4_MESH_X_CUT.fetch_add(u64::from(x), Ordering::Relaxed);
+    G4_MESH_YZ_CUT.fetch_add(u64::from(yz), Ordering::Relaxed);
+}
+
+/// What the G4 telemetry line says.
+#[derive(Default)]
+struct G4 {
+    /// Loops the loop report found stopped; `None` where nothing looks for them.
+    loops_stopped: Option<u64>,
+    loop_limit: u32,
+    mesh_yz_cut: u64,
+    mesh_x_cut: u64,
+    indirect_dropped: u64,
+    dispatch_mesh: u64,
+    execute_indirect: u64,
+}
+
+impl G4 {
+    /// Each counter as `key=<digits>`, which is how the gate tools read it: a remark stands after
+    /// the digits and names no key.
+    fn line(&self) -> String {
+        let remark = match (self.loops_stopped, self.loop_limit) {
+            (Some(_), _) => "",
+            (None, 0) => " (no loop has a limit)",
+            (None, _) => " (not measured, the loop report is off)",
+        };
+        format!(
+            "G4: 10 s: loops_stopped={}{remark}, loop_limit={}, mesh_yz_ignored={}, indirect_dropped={}, \
+             DispatchMesh={}, ExecuteIndirect={}, mesh_x_cut={}",
+            self.loops_stopped.unwrap_or(0),
+            self.loop_limit,
+            self.mesh_yz_cut,
+            self.indirect_dropped,
+            self.dispatch_mesh,
+            self.execute_indirect,
+            self.mesh_x_cut,
+        )
+    }
 }
 
 /// Writes the G4 telemetry line for the last ten seconds. With `LOOP_LIMIT` zero the shader
-/// translator emits no abort block, so no loop is stopped by a limit. `DispatchMesh` always
-/// passes its y and z group counts (and `DispatchMeshX` without indirect has only x), so no
-/// mesh dimension is ignored. Counts are real host call counts; the line is written every
-/// ten seconds from the frame meter, not per draw.
+/// translator emits no abort block, so no loop is stopped by a limit; with a limit, the loop
+/// report (diagnostics builds) counts them where it is on. `mesh_yz_ignored` and `mesh_x_cut` are
+/// the mesh dispatches cut to 65,535 groups in those dimensions. Counts are real host call
+/// counts; the line is written every ten seconds from the frame meter, not per draw.
 pub(crate) fn log_g4_ten_seconds() {
-    let dispatch_mesh = G4_DISPATCH_MESH.swap(0, Ordering::Relaxed);
-    let execute_indirect = G4_EXECUTE_INDIRECT.swap(0, Ordering::Relaxed);
-    let indirect_dropped = G4_INDIRECT_DROPPED.swap(0, Ordering::Relaxed);
-    let line = g4_line(mothercore_shader::emit::loop_limit(), dispatch_mesh, execute_indirect, indirect_dropped);
+    #[cfg(feature = "diagnostics")]
+    let loops_stopped = crate::loopreport::take_stopped();
+    #[cfg(not(feature = "diagnostics"))]
+    let loops_stopped = None;
+    let line = G4 {
+        loops_stopped,
+        loop_limit: mothercore_shader::emit::loop_limit(),
+        mesh_yz_cut: G4_MESH_YZ_CUT.swap(0, Ordering::Relaxed),
+        mesh_x_cut: G4_MESH_X_CUT.swap(0, Ordering::Relaxed),
+        indirect_dropped: G4_INDIRECT_DROPPED.swap(0, Ordering::Relaxed),
+        dispatch_mesh: G4_DISPATCH_MESH.swap(0, Ordering::Relaxed),
+        execute_indirect: G4_EXECUTE_INDIRECT.swap(0, Ordering::Relaxed),
+    }
+    .line();
     tracing::info!("{line}");
 }
 
@@ -313,11 +361,11 @@ mod tests {
 
     #[test]
     fn g4_line_formats_every_counter_audit_gates_expects() {
-        let line = g4_line(mothercore_shader::emit::loop_limit(), 0, 0, 0);
+        let line = G4 { loop_limit: mothercore_shader::emit::loop_limit(), ..G4::default() }.line();
         assert_eq!(
             line,
-            "G4: 10 s: loops_stopped=0, loop_limit=0, mesh_yz_ignored=0, indirect_dropped=0, DispatchMesh=0, \
-             ExecuteIndirect=0"
+            "G4: 10 s: loops_stopped=0 (no loop has a limit), loop_limit=0, mesh_yz_ignored=0, indirect_dropped=0, \
+             DispatchMesh=0, ExecuteIndirect=0, mesh_x_cut=0"
         );
         for (key, want) in [
             ("loops_stopped", 0),
@@ -326,6 +374,7 @@ mod tests {
             ("indirect_dropped", 0),
             ("DispatchMesh", 0),
             ("ExecuteIndirect", 0),
+            ("mesh_x_cut", 0),
         ] {
             assert_eq!(counter(&line, key), Some(want), "{key} in {line}");
         }
@@ -333,12 +382,22 @@ mod tests {
 
     #[test]
     fn g4_line_keeps_nonzero_host_counts_and_no_extra_counter_tokens() {
-        let line = g4_line(0, 123, 456, 7);
+        let line = G4 {
+            mesh_yz_cut: 3,
+            mesh_x_cut: 2,
+            indirect_dropped: 7,
+            dispatch_mesh: 123,
+            execute_indirect: 456,
+            ..G4::default()
+        }
+        .line();
         assert_eq!(
             line,
-            "G4: 10 s: loops_stopped=0, loop_limit=0, mesh_yz_ignored=0, indirect_dropped=7, DispatchMesh=123, \
-             ExecuteIndirect=456"
+            "G4: 10 s: loops_stopped=0 (no loop has a limit), loop_limit=0, mesh_yz_ignored=3, indirect_dropped=7, \
+             DispatchMesh=123, ExecuteIndirect=456, mesh_x_cut=2"
         );
+        assert_eq!(counter(&line, "mesh_yz_ignored"), Some(3));
+        assert_eq!(counter(&line, "mesh_x_cut"), Some(2));
         assert_eq!(counter(&line, "DispatchMesh"), Some(123));
         assert_eq!(counter(&line, "ExecuteIndirect"), Some(456));
         assert_eq!(counter(&line, "indirect_dropped"), Some(7));
@@ -348,5 +407,16 @@ mod tests {
         assert_eq!(line.matches("loop_limit").count(), 1);
         assert_eq!(line.matches("mesh_yz_ignored").count(), 1);
         assert_eq!(line.matches("indirect_dropped").count(), 1);
+        assert_eq!(line.matches("mesh_x_cut").count(), 1);
+    }
+
+    #[test]
+    fn g4_line_says_whether_stopped_loops_were_looked_for() {
+        let line = G4 { loops_stopped: Some(4), loop_limit: 4096, ..G4::default() }.line();
+        assert!(line.starts_with("G4: 10 s: loops_stopped=4, loop_limit=4096, "), "{line}");
+        let line = G4 { loop_limit: 4096, ..G4::default() }.line();
+        assert!(line.contains("loops_stopped=0 (not measured, the loop report is off), loop_limit=4096, "), "{line}");
+        assert_eq!(counter(&line, "loops_stopped"), Some(0));
+        assert_eq!(counter(&line, "loop_limit"), Some(4096));
     }
 }

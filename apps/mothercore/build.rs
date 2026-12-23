@@ -52,7 +52,11 @@ fn source_commit() {
     }
     let commit = std::env::var("MOTHERCORE_COMMIT").ok().filter(|c| !c.trim().is_empty()).or_else(|| {
         let commit = git(&["rev-parse", "--short=12", "HEAD"])?;
-        let dirty = Command::new("git").args(["diff", "--quiet", "HEAD"]).status().is_ok_and(|s| !s.success());
+        // Not `git diff`: it takes `index.lock`, and a build killed then leaves the lock behind.
+        let dirty = Command::new("git")
+            .args(["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"])
+            .output()
+            .is_ok_and(|o| !o.status.success() || !o.stdout.is_empty());
         Some(if dirty { format!("{commit}-dirty") } else { commit })
     });
     let commit = commit.unwrap_or_else(|| "unknown".to_owned());

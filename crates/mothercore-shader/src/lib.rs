@@ -152,4 +152,10 @@ pub const SWITCHES: &[&str] = &[
 /// Switches of the translation added since the 1.7.6 manifest: part of what a kept translation
 /// was made with only when set, so that, unset (their default), the host's settings and with them
 /// every player's kept translations stay as they were.
-pub const LATER_SWITCHES: &[&str] = &["MOTHERCORE_CLAMP_HDR", "MOTHERCORE_MEMORY_40BIT", "MOTHERCORE_RT_TMIN"];
+pub const LATER_SWITCHES: &[&str] = &[
+    "MOTHERCORE_CLAMP_HDR",
+    "MOTHERCORE_HW_RT",
+    "MOTHERCORE_HW_RT_LIFT",
+    "MOTHERCORE_MEMORY_40BIT",
+    "MOTHERCORE_RT_TMIN",
+];

@@ -5611,12 +5611,13 @@ pub(crate) fn log_ten_seconds() {
 /// The ray tracing ten-second line. `dropped` is the dispatches dropped before the host side
 /// was ready (the single skip reason, so also the sum of reasons); `geom` is geometry
 /// descriptions past [`MOST_GEOMETRIES`]. Mothercore binds title structures directly and keeps
-/// structures until the title frees them, so there is no remap table or LRU eviction to count.
+/// structures until the title frees them, so there is no remap table or LRU eviction to count: the
+/// line keeps both keys for the gate tools and says beside each why it is 0.
 fn rt_ten_seconds_line(counts: &str, refused: u64, details: &str, missed: u32, dropped: u64, geom: u64) -> String {
     format!(
         "RT: 10 s: {counts}, refused={refused}{details}, instance_misses={missed}, \
          dispatches_dropped_not_ready={dropped}, skipped total={dropped}, why_sum={dropped}, geom={geom}, \
-         remap active_miss=0, lru_evicted=0"
+         remap active_miss=0 (there is no remap table), lru_evicted=0 (nothing is evicted)"
     )
 }
 
@@ -6631,8 +6632,8 @@ mod g2_telemetry_tests {
             line,
             "RT: 10 s: builds=0, updates=0, tlas=0, rehydrates=0, copies=0, updates_without_source=0, \
              copies_without_source=0, freed=0, no_buffer=0, not_our_list=0, refused=0, instance_misses=0, \
-             dispatches_dropped_not_ready=0, skipped total=0, why_sum=0, geom=0, remap active_miss=0, \
-             lru_evicted=0"
+             dispatches_dropped_not_ready=0, skipped total=0, why_sum=0, geom=0, \
+             remap active_miss=0 (there is no remap table), lru_evicted=0 (nothing is evicted)"
         );
         assert!(line.starts_with("RT: 10 s: "), "{line}");
         for (key, want) in [

@@ -5398,7 +5398,7 @@ impl State {
             return;
         }
         // More than 65,535 groups in a dimension is undefined on the host
-        // (D3D12's limit); clamp each dimension to that, said once.
+        // (D3D12's limit); clamp each dimension to that, said once and counted.
         let clamp = |g: u32| -> u32 {
             if g > 65_535 {
                 static SAID: std::sync::Once = std::sync::Once::new();
@@ -5408,6 +5408,7 @@ impl State {
                 g
             }
         };
+        let (cut_x, cut_yz) = (x > 65_535, y > 65_535 || z > 65_535);
         let (x, y, z) = (clamp(x), clamp(y), clamp(z));
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
@@ -5425,6 +5426,9 @@ impl State {
             // SAFETY: an open list with everything set; `ID3D12GraphicsCommandList7` inherits `DispatchMesh`.
             unsafe { list.list7.DispatchMesh(x, y, z) };
             crate::telemetry::note_dispatch_mesh();
+            if cut_x || cut_yz {
+                crate::telemetry::note_mesh_cut(cut_x, cut_yz);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]

@@ -308,14 +308,27 @@ pub fn run(
     mothercore_loader::report_crashes();
     // The run before ended in a host GPU failure: device-removed data on for this one, so that a failure
     // again comes with the commands the card stood in (players send logs; few know the variable).
+    // Once for each failure: it slows the run, and a run that ends well writes no entry that would
+    // turn it off again.
     let crashes = temp.with_file_name("crashes.log");
+    let armed = temp.with_file_name("dred-armed.txt");
     if std::env::var_os("MOTHERCORE_D3D12_DRED").is_none()
         && let Ok(text) = std::fs::read_to_string(&crashes)
         && let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        && last_crash_was_gpu_failure(&text, now.as_secs())
+        && let Some(failure) =
+            new_gpu_failure(&text, &std::fs::read_to_string(&armed).unwrap_or_default(), now.as_secs())
     {
-        mothercore_gpu::dred_after_crash();
-        println!("crashes       the last run ended in a host GPU failure: device-removed data is on for this one (MOTHERCORE_D3D12_DRED=0 turns it off)");
+        // Not kept, the failure would be a new one at every start.
+        match std::fs::write(&armed, failure) {
+            Ok(()) => {
+                mothercore_gpu::dred_after_crash();
+                println!("crashes       the last run ended in a host GPU failure: device-removed data is on for this run only, which slows it (MOTHERCORE_D3D12_DRED=0 turns it off)");
+            }
+            Err(e) => println!(
+                "crashes       the last run ended in a host GPU failure: device-removed data stays off, {} cannot be written ({e}); MOTHERCORE_D3D12_DRED=1 turns it on",
+                armed.display()
+            ),
+        }
     }
     mothercore_loader::log_crashes_to(crashes);
     mothercore_hle::modules::kernel::report_host_aborts();
@@ -473,28 +486,28 @@ pub fn run(
     Ok(())
 }
 
-/// The folder compiled pipelines are kept in: `MOTHERCORE_PIPELINE_CACHE_DIR`,
-/// else `pipeline_cache_dir` of the title's settings file (read here, before
-/// the title starts), else the cache's `pipelines`. A folder asked for that
-/// is inside the source tree or cannot be made is said once, and the
-/// cache's is used.
-/// Whether the last entry of `crashes.log` (`text`) is a host GPU failure of
-/// the last three days (`now` in Unix seconds). An entry starts with a line
-/// `unix time <seconds>, process <id>`; the line after it says what ended the
-/// run.
-fn last_crash_was_gpu_failure(text: &str, now: u64) -> bool {
+/// The last entry of `crashes.log` (`text`) if it is a host GPU failure of
+/// the last three days (`now` in Unix seconds) other than `armed`, the one
+/// device-removed data was last turned on for. An entry starts with a line
+/// `unix time <seconds>, process <id>`, which is what names it here; the line
+/// after it says what ended the run.
+fn new_gpu_failure<'a>(text: &'a str, armed: &str, now: u64) -> Option<&'a str> {
     let lines: Vec<&str> = text.lines().collect();
-    let Some(at) = lines.iter().rposition(|l| l.starts_with("unix time ")) else {
-        return false;
-    };
+    let at = lines.iter().rposition(|l| l.starts_with("unix time "))?;
     let when = lines[at]
         .strip_prefix("unix time ")
         .and_then(|rest| rest.split(',').next())
         .and_then(|n| n.trim().parse::<u64>().ok());
     let failure = lines.get(at + 1).is_some_and(|l| l.contains("host GPU failure"));
-    failure && when.is_some_and(|t| now.saturating_sub(t) <= 3 * 24 * 3600)
+    let recent = when.is_some_and(|t| now.saturating_sub(t) <= 3 * 24 * 3600);
+    (failure && recent && lines[at].trim() != armed.trim()).then_some(lines[at])
 }
 
+/// The folder compiled pipelines are kept in: `MOTHERCORE_PIPELINE_CACHE_DIR`,
+/// else `pipeline_cache_dir` of the title's settings file (read here, before
+/// the title starts), else the cache's `pipelines`. A folder asked for that
+/// is inside the source tree or cannot be made is said once, and the
+/// cache's is used.
 fn pipelines_dir(cfg: &mothercore_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
     use mothercore_core::config::{PipelinesFrom, cache_dir_at, pipelines_override};
     let setting = mothercore_hle::settings::layer_value(settings, "pipeline_cache_dir");
@@ -1400,7 +1413,7 @@ mod quiet_title_watchdog_tests {
 
 #[cfg(test)]
 mod crash_log_tests {
-    use super::last_crash_was_gpu_failure;
+    use super::new_gpu_failure;
 
     const GPU: &str = "unix time 1796682035, process 12996\nmothercore: host GPU failure: host GPU device removed after 12 submissions\n\n";
     const TITLE: &str = "unix time 1796690291, process 14644\nmothercore: unhandled exception 0x80000003 at mothercore-image.dll+0x1330a44\n  rax 0x0\n";
@@ -1408,13 +1421,24 @@ mod crash_log_tests {
     #[test]
     fn only_a_recent_gpu_failure_as_the_last_entry_counts() {
         let now = 1796682035 + 3600;
-        assert!(last_crash_was_gpu_failure(GPU, now));
+        assert_eq!(new_gpu_failure(GPU, "", now), Some("unix time 1796682035, process 12996"));
         // An exception of the title after it: the last entry is not a GPU failure.
-        assert!(!last_crash_was_gpu_failure(&format!("{GPU}{TITLE}"), 1796690291 + 60));
+        assert_eq!(new_gpu_failure(&format!("{GPU}{TITLE}"), "", 1796690291 + 60), None);
         // Older than three days.
-        assert!(!last_crash_was_gpu_failure(GPU, 1796682035 + 4 * 24 * 3600));
-        assert!(!last_crash_was_gpu_failure("", now));
-        assert!(!last_crash_was_gpu_failure("unix time x, process 1\nmothercore: host GPU failure\n", now));
+        assert_eq!(new_gpu_failure(GPU, "", 1796682035 + 4 * 24 * 3600), None);
+        assert_eq!(new_gpu_failure("", "", now), None);
+        assert_eq!(new_gpu_failure("unix time x, process 1\nmothercore: host GPU failure\n", "", now), None);
+    }
+
+    #[test]
+    fn a_gpu_failure_counts_once() {
+        let now = 1796682035 + 3600;
+        let armed = new_gpu_failure(GPU, "", now).expect("a new failure");
+        assert_eq!(new_gpu_failure(GPU, armed, now), None);
+        assert_eq!(new_gpu_failure(GPU, &format!("{armed}\r\n"), now), None);
+        // The next failure counts again, in the same second too.
+        let again = GPU.replace("12996", "13000");
+        assert_eq!(new_gpu_failure(&format!("{GPU}{again}"), armed, now), Some("unix time 1796682035, process 13000"));
     }
 }
 
