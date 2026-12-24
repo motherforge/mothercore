@@ -708,6 +708,22 @@ pub(super) fn restart() -> bool {
     }
 }
 
+// ------------------------------------------------------------------- exit
+
+/// Suspends the title and ends it, as closing its window does; returns at
+/// once, as the menu's lock is held here (the end runs on threads of its own).
+pub(super) fn exit() {
+    println!("settings       menu: exiting");
+    #[cfg(not(test))]
+    crate::modules::lifecycle::end_title("Exit game in the F10 menu", Box::new(|| {}));
+    #[cfg(test)]
+    EXITS.set(EXITS.get() + 1);
+}
+
+// In place of the end in tests: the exits this thread's test asked for.
+#[cfg(test)]
+thread_local!(pub(super) static EXITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+
 // ------------------------------------------------------------ shader heap
 
 /// NVIDIA's shader heap for mothercore.exe as read at the start: none if it

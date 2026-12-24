@@ -56,6 +56,8 @@ pub(super) enum Item {
     Import,
     /// Starts the game again (two presses).
     Restart,
+    /// Suspends the game and ends it (two presses).
+    Exit,
     /// Keyboard driving (takes effect after a restart).
     KeyboardDriving,
 }
@@ -132,7 +134,7 @@ pub(super) const NAV_LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.rendering", &["title_denoisers", "nvapi_cvv"]),
             ("look.section.compat", &["+mfg_unlocker", "+fg_backend"]),
             ("look.section.weather", &["weather_fix"]),
-            ("look.section.menu", &["*export", "*import", "*restart"]),
+            ("look.section.menu", &["*export", "*import", "*restart", "*exit"]),
         ],
     ),
 ];
@@ -188,6 +190,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if k == "*restart" {
                                 return Some(Item::Restart);
+                            }
+                            if k == "*exit" {
+                                return Some(Item::Exit);
                             }
                             if k == "*export" {
                                 return Some(Item::Export);
@@ -314,7 +319,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         }
         Item::See => menu::set_see(s, menu::SEES[to]),
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Export | Item::Import => {}
+        Item::Restart | Item::Exit | Item::Export | Item::Import => {}
     }
 }
 
@@ -328,6 +333,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
+    let exit_armed = s.menu.note.as_deref() == Some(t("look.exit.again"));
     s.menu.note = None;
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
@@ -397,6 +403,15 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                         s.menu.note = Some(t("look.restart.again").to_owned());
                     } else if !super::extra::restart() {
                         s.menu.note = Some(t("look.restart.failed").to_owned());
+                    }
+                }
+            }
+            Some(Item::Exit) => {
+                if act & CONFIRM != 0 {
+                    if !exit_armed {
+                        s.menu.note = Some(t("look.exit.again").to_owned());
+                    } else {
+                        super::extra::exit();
                     }
                 }
             }
@@ -732,6 +747,14 @@ fn view(s: &mut State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::Exit => Line::Row {
+                    label: t("look.exit.label").to_owned(),
+                    value: t("look.exit.value").to_owned(),
+                    values: vec![t("look.exit.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::KeyboardDriving => {
                     let on = mouse::keyboard_driving_wanted();
                     let pending = on != crate::vehicle::keyboard_driving();
@@ -854,6 +877,12 @@ fn view(s: &mut State) -> View {
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        Some(Item::Exit) => (
+            t("look.exit.label").to_owned(),
+            t("look.exit.about").to_owned(),
             Vec::new(),
             Vec::new(),
         ),
@@ -2652,6 +2681,90 @@ pub(super) mod tests {
                         let got = row_texts(&mut rust, &l, &label, value, l.x(216.0), end_x);
                         let width = rust.text_width(&got.1, got.0, false) + rust.text_width(&got.2, got.0, true);
                         check("modern", got, width, end_x - l.x(216.0));
+                    }
+                }
+            }
+        }
+        assert!(cut.is_empty(), "{cut:#?}");
+    }
+
+    /// Exit takes two presses in a row on its own row: Restart's first press, a move or a change of
+    /// tab in between asks again.
+    #[test]
+    fn exit_takes_two_presses_and_restart_does_not_arm_it() {
+        let exits = || super::super::extra::EXITS.get();
+        let mut s = untouched();
+        let tabs = tabs(&s);
+        s.menu.look.tab = tabs.len() - 1;
+        let list = rows(tabs.last().unwrap());
+        let restart = list.iter().position(|i| *i == Item::Restart).unwrap();
+        assert_eq!(list[restart + 1], Item::Exit);
+        s.menu.look.row = vec![0; tabs.len()];
+        s.menu.look.row[tabs.len() - 1] = restart;
+        let note = |s: &State| s.menu.note.clone();
+        let (ask_restart, ask_exit) = (Some(t("look.restart.again").to_owned()), Some(t("look.exit.again").to_owned()));
+
+        act_on(&mut s, CONFIRM);
+        assert_eq!(note(&s), ask_restart);
+        // The cursor put on the other row with the note kept: still no confirmation, either way.
+        s.menu.look.row[tabs.len() - 1] = restart + 1;
+        act_on(&mut s, CONFIRM);
+        assert_eq!((note(&s), exits()), (ask_exit.clone(), 0));
+        s.menu.look.row[tabs.len() - 1] = restart;
+        act_on(&mut s, CONFIRM);
+        assert_eq!((note(&s), exits()), (ask_restart, 0));
+
+        act_on(&mut s, DOWN);
+        assert_eq!((note(&s), selected_item(&s)), (None, Some(Item::Exit)));
+        for away in [[UP, DOWN], [NEXT_PAGE, PREV_PAGE]] {
+            act_on(&mut s, CONFIRM);
+            assert_eq!((note(&s), exits()), (ask_exit.clone(), 0));
+            for act in away {
+                act_on(&mut s, act);
+            }
+            assert_eq!((note(&s), selected_item(&s)), (None, Some(Item::Exit)));
+        }
+        for other in [LEFT, RIGHT, RESET] {
+            act_on(&mut s, CONFIRM);
+            act_on(&mut s, other);
+            assert_eq!((note(&s), exits()), (None, 0));
+        }
+        act_on(&mut s, CONFIRM);
+        assert_eq!((note(&s), exits()), (ask_exit, 0));
+        act_on(&mut s, CONFIRM);
+        assert_eq!((note(&s), exits()), (None, 1));
+    }
+
+    /// Restart's and Exit's rows fit whole in every language, output, text size and both renderers,
+    /// Exit's question at the usual text size; no language has one question for both.
+    #[test]
+    fn exit_fits_beside_restart_in_every_language() {
+        let locales = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
+        let mut cut = Vec::new();
+        for (tag, _) in mothercore_core::i18n::languages() {
+            let text = std::fs::read_to_string(locales.join(format!("{tag}.json"))).expect("the language's file");
+            let word = |key: &str| {
+                let found = text.lines().find_map(|line| line.trim().strip_prefix(&format!("\"{key}\": \""))?.strip_suffix("\","));
+                found.unwrap_or_else(|| panic!("{tag} has no {key}")).to_owned()
+            };
+            assert_ne!(word("look.restart.again"), word("look.exit.again"), "{tag}");
+            for (w, h) in [(1280, 720), (1920, 1080), (3840, 2160)] {
+                let mut gdi = GdiBackend::new(64, 36, tag.starts_with("zh")).expect("a canvas");
+                let mut rust = RustCanvas::new(64, 36);
+                for (_, _, size) in TEXTS {
+                    let l = CardLayout::of(w, h, size);
+                    for item in ["restart", "exit"] {
+                        let (label, value) = (word(&format!("look.{item}.label")), word(&format!("look.{item}.value")));
+                        let again = word("look.exit.again");
+                        let (x0, x1) = (l.x(216.0), l.x(798.0));
+                        for (by, row, note) in [
+                            ("new", row_texts(&mut gdi, &l, &label, &value, x0, x1), gdi.fitted(&again, l.px(11.5), true, l.s(520.0))),
+                            ("modern", row_texts(&mut rust, &l, &label, &value, x0, x1), rust.fitted(&again, l.px(11.5), true, l.s(520.0))),
+                        ] {
+                            if (&row.1, &row.2) != (&label, &value) || (size == 1.0 && note != again) {
+                                cut.push(format!("{tag} {w} x{size} {by}: {} | {} | {note}", row.1, row.2));
+                            }
+                        }
                     }
                 }
             }
