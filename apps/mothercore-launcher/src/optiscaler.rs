@@ -53,12 +53,15 @@ const MEMBERS: [Member; 4] = [
 const INI_FROM: &str = "OptiScaler.ini";
 const INI_SHA: &str = "4F3314DC1FC4ECAD800B2CE99C2ADF972EDA3954504DC3A273487DDAAB75924D";
 /// The lines of `OptiScaler.ini` the guide changes (section, key, value); the rest stays as shipped.
-pub const INI_KEYS: [(&str, &str, &str); 5] = [
+/// `CheckForUpdate` is on by default in OptiScaler (it asks GitHub for its latest version): off, as
+/// Mothercore's tools make no network calls by themselves.
+pub const INI_KEYS: [(&str, &str, &str); 6] = [
     ("Upscalers", "Dx12Upscaler", "dlss"),
     ("FrameGen", "Enabled", "true"),
     ("FrameGen", "FGInput", "dlssg"),
     ("FrameGen", "FGOutput", "xefg"),
     ("XeFG", "InterpolationCount", "1"),
+    ("Hotfix", "CheckForUpdate", "false"),
 ];
 /// What is said of OptiScaler beside its files.
 const NOTICE_NAME: &str = r"optiscaler-licenses\OptiScaler.txt";
@@ -554,7 +557,7 @@ mod tests {
         let out = set_keys(INI, &INI_KEYS);
         assert_eq!(
             out,
-            "; ---\r\n[Upscalers]\r\n; Dx12Upscaler=xess\r\nDx11Upscaler=auto\r\nDx12Upscaler=dlss\r\n\r\n[FrameGen]\r\n; Enables\r\nEnabled=true\r\nFGInput=dlssg\r\nFGOutput=xefg\r\n\r\n\r\n[DLSS]\r\nEnabled=auto\r\nRenderPresetOverride=auto\r\n\r\n[XeFG]\r\nInterpolationCount=1\r\n"
+            "; ---\r\n[Upscalers]\r\n; Dx12Upscaler=xess\r\nDx11Upscaler=auto\r\nDx12Upscaler=dlss\r\n\r\n[FrameGen]\r\n; Enables\r\nEnabled=true\r\nFGInput=dlssg\r\nFGOutput=xefg\r\n\r\n\r\n[DLSS]\r\nEnabled=auto\r\nRenderPresetOverride=auto\r\n\r\n[XeFG]\r\nInterpolationCount=1\r\n\r\n[Hotfix]\r\nCheckForUpdate=false\r\n"
         );
         // Set again: the same.
         assert_eq!(set_keys(&out, &INI_KEYS), out);
@@ -693,7 +696,7 @@ mod tests {
         assert_eq!(sha_of(&got[MEMBERS.len()]).as_deref(), Some(INI_SHA));
         let text = std::fs::read_to_string(&got[MEMBERS.len()]).unwrap();
         let set = set_keys(&text, &INI_KEYS);
-        for line in ["Dx12Upscaler=dlss", "FGInput=dlssg", "FGOutput=xefg", "InterpolationCount=1"] {
+        for line in ["Dx12Upscaler=dlss", "FGInput=dlssg", "FGOutput=xefg", "InterpolationCount=1", "CheckForUpdate=false"] {
             assert!(set.lines().any(|l| l == line), "{line}");
         }
         assert_eq!(set.lines().count(), text.lines().count(), "every line kept, none added");

@@ -65,6 +65,10 @@ FGOutput = xefg
 [XeFG]
 ; generated frames to each: 1 = 2x, 2 = 3x, 3 = 4x, 4 = 5x
 InterpolationCount = 1
+
+[Hotfix]
+; no call to GitHub for a newer version at each start (OptiScaler's default is on)
+CheckForUpdate = false
 ```
 
 Start at 2x. Leave `[DLSS] RenderPresetOverride` at `auto` (see *Known issues*).
