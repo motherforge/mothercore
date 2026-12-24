@@ -541,7 +541,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     #[test]
     fn a_look_is_read_with_its_own_room() {
@@ -579,6 +579,8 @@ mod tests {
     fn a_reader_never_pairs_one_looks_count_with_anothers_room() {
         static WORD: AtomicU64 = AtomicU64::new(NO_FIGURES as u64);
         static DONE: AtomicBool = AtomicBool::new(false);
+        /// The readers that have read at least once.
+        static READING: AtomicUsize = AtomicUsize::new(0);
         let readers: Vec<_> = (0..3)
             .map(|_| {
                 std::thread::spawn(|| {
@@ -593,6 +595,9 @@ mod tests {
                         assert!(count >= last, "a look read before one already read");
                         last = count;
                         reads += 1;
+                        if reads == 1 {
+                            READING.fetch_add(1, Relaxed);
+                        }
                     }
                     reads
                 })
@@ -600,6 +605,12 @@ mod tests {
             .collect();
         for count in 1..=200_000 {
             publish_room(&WORD, Some(room_of(count)));
+            // On a busy PC all the looks can be published before a reader has
+            // run at all: the rest wait until each has read once. One that has
+            // ended failed a check, which its join says.
+            while count == 1 && READING.load(Relaxed) < readers.len() && !readers.iter().any(|r| r.is_finished()) {
+                std::thread::yield_now();
+            }
         }
         DONE.store(true, Relaxed);
         let reads: u64 = readers.into_iter().map(|r| r.join().expect("a reader held")).sum();
