@@ -1207,7 +1207,7 @@ dependencies = [
 
 [[package]]
 name = "mothercore"
-version = "0.4.0-rc.7"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1233,7 +1233,7 @@ dependencies = [
 
 [[package]]
 name = "mothercore-core"
-version = "0.4.0-rc.7"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "thiserror 2.0.21",
@@ -1243,11 +1243,11 @@ dependencies = [
 
 [[package]]
 name = "mothercore-formats"
-version = "0.4.0-rc.7"
+version = "0.4.0"
 
 [[package]]
 name = "mothercore-game"
-version = "0.4.0-rc.7"
+version = "0.4.0"
 dependencies = [
  "memchr",
  "mothercore-core",
@@ -1261,7 +1261,7 @@ dependencies = [
 
 [[package]]
 name = "mothercore-gpu"
-version = "0.4.0-rc.7"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1279,7 +1279,7 @@ dependencies = [
 
 [[package]]
 name = "mothercore-hle"
-version = "0.4.0-rc.7"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "libdeflater",
@@ -1299,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "mothercore-launcher"
-version = "0.4.0-rc.7"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "eframe",
@@ -1310,7 +1310,7 @@ dependencies = [
 
 [[package]]
 name = "mothercore-loader"
-version = "0.4.0-rc.7"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1325,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "mothercore-net"
-version = "0.4.0-rc.7"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "windows-sys 0.61.2",
@@ -1333,7 +1333,7 @@ dependencies = [
 
 [[package]]
 name = "mothercore-pe"
-version = "0.4.0-rc.7"
+version = "0.4.0"
 dependencies = [
  "object",
  "thiserror 2.0.21",
@@ -1341,7 +1341,7 @@ dependencies = [
 
 [[package]]
 name = "mothercore-pipeline"
-version = "0.4.0-rc.7"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1352,7 +1352,7 @@ dependencies = [
 
 [[package]]
 name = "mothercore-shader"
-version = "0.4.0-rc.7"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "mothercore-tracy",
@@ -1364,7 +1364,7 @@ dependencies = [
 
 [[package]]
 name = "mothercore-tracy"
-version = "0.4.0-rc.7"
+version = "0.4.0"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",
