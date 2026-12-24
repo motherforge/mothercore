@@ -290,6 +290,16 @@ fn unpack(packed: u64) -> [u32; 2] {
     [((packed >> 16) & 0xFFFF) as u32, (packed & 0xFFFF) as u32]
 }
 
+/// The upscaler's scale: the square root of the render's area over `to`'s
+/// area, whole percent. `None` where `to` has no area.
+fn render_scale_percent(render: [u32; 2], to: [u32; 2]) -> Option<u32> {
+    if to[0] == 0 || to[1] == 0 {
+        return None;
+    }
+    let area = (f64::from(render[0]) * f64::from(render[1])) / (f64::from(to[0]) * f64::from(to[1]));
+    Some((area.sqrt() * 100.0).round() as u32)
+}
+
 /// The upscaler's last dispatch: its render size over its output's (each
 /// [`pack`]ed, the output 0 where the upscaler does not say), and the frame
 /// it was in.
@@ -422,6 +432,17 @@ fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
     }
 }
 
+#[test]
+fn render_scale_is_the_square_root_of_the_area_ratio() {
+    // 1440p into a 2560x1360 windowed back buffer: wider by area, 103%.
+    assert_eq!(render_scale_percent([2560, 1440], [2560, 1360]), Some(103));
+    assert_eq!(render_scale_percent([2560, 1440], [2560, 1440]), Some(100));
+    // Quality (2/3 on the 16-px grid) of 2560x1440: 1712x960, 67%.
+    assert_eq!(render_scale_percent([1712, 960], [2560, 1440]), Some(67));
+    assert_eq!(render_scale_percent([1920, 1080], [1920, 0]), None);
+    assert_eq!(render_scale_percent([0, 0], [0, 0]), None);
+}
+
 mod sampler {
     use std::collections::VecDeque;
     use std::sync::{Mutex, MutexGuard};
@@ -429,7 +450,7 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session, unpack};
+    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, render_scale_percent, session, unpack};
 
     /// The panel's width in characters with English labels: its values are
     /// laid against it, and [`Panel::fit`] widens the panel when a
@@ -908,9 +929,10 @@ mod sampler {
                 rows.push(line(text("perf.copies"), format!("{copied:.0} MB/frame"), Tone::Value));
             }
             // What the picture is: the size the game renders at (while
-            // DLSS or FSR upscaled in the last 2 s, with its share of the
-            // output's width), the output's size and range, the upscaler
-            // with frame generation, and the memory in the PC.
+            // DLSS or FSR upscaled in the last 2 s, with its scale: the
+            // square root of its area over the output's), the output's size
+            // and range, the upscaler with frame generation, and the memory
+            // in the PC.
             let output = unpack(super::OUTPUT.load(Ordering::Relaxed));
             let at = super::UPSCALE_FRAME.load(Ordering::Relaxed);
             if at != 0 && crate::frame::current().saturating_sub(at) < 120 {
@@ -919,7 +941,7 @@ mod sampler {
                 if to[0] == 0 {
                     to = output;
                 }
-                let share = (render[0] * 100).checked_div(to[0]).map_or_else(String::new, |p| format!(" ({p}%)"));
+                let share = render_scale_percent(render, to).map_or_else(String::new, |p| format!(" ({p}%)"));
                 rows.push(line(text("perf.render"), format!("{}x{}{share}", render[0], render[1]), Tone::Value));
             }
             if output[0] > 0 {
