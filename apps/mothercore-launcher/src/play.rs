@@ -1162,6 +1162,9 @@ fn launch(s: &Settings, layer: &Layer, args: Vec<String>, piped_stdout: bool) ->
     let env = environment(s, layer, id.is_some(), &crate::paths::stamp_now());
     let logs = layer.home.join("logs");
     let err_path = logs.join(if piped_stdout { "preload.log" } else { "play.log" });
+    if !piped_stdout {
+        keep_last_log(&logs);
+    }
     let err = std::fs::File::create(&err_path)?;
     let out = if piped_stdout {
         std::process::Stdio::piped()
@@ -1202,9 +1205,32 @@ fn launch(s: &Settings, layer: &Layer, args: Vec<String>, piped_stdout: bool) ->
     Ok(Some(PreloadRun { child, rx, stderr_log: err_path }))
 }
 
+/// Keeps the last run's `play.log` in `logs` as `play-prev.log`: after a
+/// failure it is the one a report needs, and the start that follows, which
+/// device-removed data is turned on for, would empty it.
+fn keep_last_log(logs: &Path) {
+    let _ = std::fs::rename(logs.join("play.log"), logs.join("play-prev.log"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_runs_log_is_kept_beside_the_new_one() {
+        let logs = std::env::temp_dir().join(format!("mothercore-prev-log-{}", std::process::id()));
+        std::fs::create_dir_all(&logs).unwrap();
+        // The first start has none to keep.
+        keep_last_log(&logs);
+        assert!(!logs.join("play-prev.log").exists());
+        for run in ["first", "second"] {
+            std::fs::write(logs.join("play.log"), run).unwrap();
+            keep_last_log(&logs);
+            assert!(!logs.join("play.log").exists());
+            assert_eq!(std::fs::read_to_string(logs.join("play-prev.log")).unwrap(), run);
+        }
+        std::fs::remove_dir_all(logs).unwrap();
+    }
 
     #[test]
     fn preload_progress_lines_parse_and_other_lines_do_not() {

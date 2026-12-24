@@ -16,10 +16,13 @@
 //! One run stopped for 4 min 30 s with nothing said; this says who waits for
 //! whom.
 //!
-//! The same thread asks the host device once a second whether it was
-//! removed, while no frame begins ([`asks_device`]): a thread stuck inside a
-//! D3D12 call asks nothing, and the title's watchdog would end the run after
-//! 30 s with the removal's reason and data never said.
+//! While no frame begins the host device is asked once a second whether it
+//! was removed ([`asks_device`]): a thread stuck inside a D3D12 call asks
+//! nothing, and the title's watchdog would end the run after 30 s with the
+//! removal's reason and data never said. The driver can hold that question
+//! for most of the 30 s too, so a thread of its own asks ([`ask_device`]),
+//! after writing down what the card has (`crate::stall_log`), and the thread
+//! that watches never calls the driver.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
@@ -295,6 +298,65 @@ fn ends_run(still: Duration, removed: Option<Duration>, reporting: bool) -> bool
     !reporting && removed.is_some_and(|at| still.saturating_sub(at) >= LEFT_TO_OTHERS)
 }
 
+/// What the device said ([`ask_device`]).
+struct Answer {
+    removed: bool,
+    took: Duration,
+}
+
+/// The question to the device: when it was last asked in this stall, and the
+/// answer still to come. One at a time, over a new frame too: a thread the
+/// driver holds is not joined by another every second.
+#[derive(Default)]
+struct Question {
+    asked: Option<Duration>,
+    pending: Option<std::sync::mpsc::Receiver<Answer>>,
+}
+
+impl Question {
+    /// Whether to ask now, `still` into the stall.
+    fn due(&self, still: Duration) -> bool {
+        self.pending.is_none() && asks_device(still, self.asked)
+    }
+
+    /// The answer, once it is there. A thread that ended without one leaves
+    /// the next question free.
+    fn answer(&mut self) -> Option<Answer> {
+        use std::sync::mpsc::TryRecvError;
+        match self.pending.as_ref()?.try_recv() {
+            Ok(answer) => {
+                self.pending = None;
+                Some(answer)
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.pending = None;
+                None
+            }
+            Err(TryRecvError::Empty) => None,
+        }
+    }
+}
+
+/// Asks the device on a thread of its own whether it was removed.
+/// `evidence`, of the stall in frame `frame`, is written first, so that it
+/// is on disk if the answer never comes.
+fn ask_device(frame: u64, evidence: Option<String>) -> Option<std::sync::mpsc::Receiver<Answer>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("mothercore-ask-device".into())
+        .spawn(move || {
+            if let Some(text) = evidence {
+                crate::stall_log::opened(frame, &text);
+                tracing::warn!("{text}");
+            }
+            let began = std::time::Instant::now();
+            let removed = crate::host::device_removed();
+            let _ = tx.send(Answer { removed, took: began.elapsed() });
+        })
+        .ok()?;
+    Some(rx)
+}
+
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -309,18 +371,23 @@ pub(crate) fn start() {
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0u32;
-            // When the device was last asked, and when it was found
-            // removed, from `since` on.
-            let mut asked = None;
+            // The question to the device, and when its answer was that it
+            // is removed, from `since` on.
+            let mut question = Question::default();
             let mut removed = None;
+            // Whether this stall's evidence was given to be written.
+            let mut opened = false;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
                 let now = crate::frame::current();
                 if now != frame {
+                    if std::mem::take(&mut opened) {
+                        crate::stall_log::ended(frame, since.elapsed().as_millis() as u64);
+                    }
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
-                    (asked, removed) = (None, None);
+                    (question.asked, removed) = (None, None);
                     continue;
                 }
                 let still = since.elapsed();
@@ -332,13 +399,28 @@ pub(crate) fn start() {
                         stacks(reason);
                     }
                 }
-                if removed.is_none() && asks_device(still, asked) {
-                    asked = Some(still);
-                    if crate::host::device_removed() {
-                        removed = Some(still);
-                        tracing::error!("stall: no frame begun for {s} s (frame {frame}), and the host device is removed");
-                    }
+                if removed.is_none() && question.due(still) {
+                    let evidence = if opened { None } else { crate::host::stall_evidence(frame, still) };
+                    let evident = evidence.is_some();
+                    question.asked = Some(still);
+                    question.pending = ask_device(frame, evidence);
+                    opened |= evident && question.pending.is_some();
                 }
+                if let Some(answer) = question.answer()
+                    && answer.removed
+                {
+                    // The other threads' time counts from the answer: the
+                    // driver may have held them as long as this question.
+                    let at = since.elapsed();
+                    removed = Some(at);
+                    tracing::error!(
+                        asked_ms = answer.took.as_millis() as u64,
+                        "stall: no frame begun for {} s (frame {frame}), and the host device is removed",
+                        at.as_secs()
+                    );
+                }
+                let still = since.elapsed();
+                let s = still.as_secs();
                 if ends_run(still, removed, crate::host::reporting()) {
                     crate::host::fail(format_args!(
                         "host GPU device removed with no frame begun for {s} s (frame {frame}), and no other thread \
@@ -469,7 +551,7 @@ pub(crate) fn say(why: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{asks_device, ends_run, parse_stall_s, stack_reason};
+    use super::{Answer, Question, asks_device, ends_run, parse_stall_s, stack_reason};
     use std::time::Duration;
 
     #[test]
@@ -508,6 +590,40 @@ mod tests {
             }
         }
         assert_eq!(at, [3000, 4000, 5000, 6000]);
+    }
+
+    /// While the driver holds one question no other is asked, over a new
+    /// frame too; a thread that ended with no answer frees the next.
+    #[test]
+    fn one_question_at_a_time() {
+        let s = Duration::from_secs;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut question = Question::default();
+        assert!(!question.due(s(2)));
+        assert!(question.due(s(3)));
+        (question.asked, question.pending) = (Some(s(3)), Some(rx));
+        assert!(question.answer().is_none());
+        assert!(!question.due(s(29)), "one is held by the driver");
+        question.asked = None;
+        assert!(!question.due(s(3)), "in the next stall as well");
+        tx.send(Answer { removed: true, took: s(27) }).unwrap();
+        assert!(question.answer().is_some_and(|a| a.removed && a.took == s(27)));
+        assert!(question.answer().is_none(), "said once");
+
+        let (tx, rx) = std::sync::mpsc::channel::<Answer>();
+        (question.asked, question.pending) = (Some(s(4)), Some(rx));
+        drop(tx);
+        assert!(question.answer().is_none());
+        assert!(question.due(s(5)));
+    }
+
+    /// Asked at 3 s and answered at 30 s: the others' time begins at 30 s.
+    #[test]
+    fn a_slow_answer_leaves_the_other_threads_their_time() {
+        let answered = Some(Duration::from_secs(30));
+        assert!(!ends_run(Duration::from_millis(30_100), answered, false));
+        assert!(!ends_run(Duration::from_millis(32_900), answered, false));
+        assert!(ends_run(Duration::from_secs(33), answered, false));
     }
 
     /// A removal found here ends the run only once the other threads had

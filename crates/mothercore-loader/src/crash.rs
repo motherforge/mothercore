@@ -50,12 +50,15 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 }
 
 /// Appends a failure that is not an exception (the host GPU's) to the crash
-/// log, with the title's last debug output, and prints it.
+/// log, with the title's last debug output, and then prints it: the printing
+/// waits where nobody reads the pipe, and must not cost the entry.
 pub fn log_crash(text: &str) {
     let text = format!("{text}
 {}", title_output());
-    eprint!("{text}");
     append_to_log(&text);
+    use std::io::Write;
+    // (`eprint!` panics where stderr cannot be written.)
+    let _ = write!(std::io::stderr(), "{text}");
 }
 
 fn append_to_log(text: &str) {

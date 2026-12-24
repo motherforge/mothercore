@@ -542,6 +542,32 @@ fn controls_file(
         .find(|p| p.is_file())
 }
 
+/// What is taken from each title's folder in the data folder.
+const TITLE_FILES: [&str; 4] = ["crashes.log", "gpu-stall.log", "gpu-stall.prev.log", "settings.ini"];
+
+/// Adds the logs and settings in `data_dir` as `<prefix>/...`: `stalls.log`,
+/// which holds what our threads waited for at a stall, and [`TITLE_FILES`] of
+/// each title.
+fn add_data_files(entries: &mut Vec<(String, Vec<u8>)>, prefix: &str, data_dir: &Path) {
+    let stalls = data_dir.join("stalls.log");
+    if stalls.is_file() {
+        add_text_file(entries, format!("{prefix}/stalls.log"), &stalls);
+    }
+    let Ok(rd) = fs::read_dir(data_dir) else { return };
+    for ent in rd.flatten() {
+        let sub = ent.path();
+        if sub.is_dir() {
+            let title_id = sub.file_name().unwrap_or_default().to_string_lossy();
+            for fname in TITLE_FILES {
+                let p = sub.join(fname);
+                if p.is_file() {
+                    add_text_file(entries, format!("{prefix}/{title_id}/{fname}"), &p);
+                }
+            }
+        }
+    }
+}
+
 /// The data folders to take each title's `crashes.log` and `settings.ini`
 /// from, with the folder name they get in the zip: the one mothercore uses
 /// (`configured`, `mothercore_core::Config`'s: `MOTHERCORE_DATA_DIR`, else the user's
@@ -667,22 +693,9 @@ pub fn run() -> Result<()> {
         add_file("controls.ini".to_owned(), &controls);
     }
 
-    // 3. data\*\crashes.log & settings.ini
+    // 3. data\stalls.log, data\*\crashes.log, gpu-stall.log & settings.ini
     for (prefix, data_dir) in data_dirs(configured, env_set, root) {
-        if let Ok(rd) = fs::read_dir(&data_dir) {
-            for ent in rd.flatten() {
-                let sub = ent.path();
-                if sub.is_dir() {
-                    let title_id = sub.file_name().unwrap_or_default().to_string_lossy();
-                    for fname in ["crashes.log", "settings.ini"] {
-                        let p = sub.join(fname);
-                        if p.is_file() {
-                            add_file(format!("{prefix}/{title_id}/{fname}"), &p);
-                        }
-                    }
-                }
-            }
-        }
+        add_data_files(&mut entries, prefix, &data_dir);
     }
 
     // 4. the text files beside the compiled pipelines
@@ -954,6 +967,29 @@ mod encoding_tests {
             assert_ne!(u16::from_le_bytes([zip[flags], zip[flags + 1]]) & (1 << 11), 0);
             assert_eq!(&zip[filename..filename + name.len()], name.as_bytes());
         }
+    }
+
+    #[test]
+    fn stall_logs_go_into_the_zip() {
+        let data = std::env::temp_dir().join(format!("mothercore-zip-stalls-{}", std::process::id()));
+        let title = data.join("title");
+        std::fs::create_dir_all(&title).unwrap();
+        std::fs::write(data.join("stalls.log"), "waits").unwrap();
+        std::fs::write(title.join("gpu-stall.log"), "open").unwrap();
+        std::fs::write(title.join("crashes.log"), "crash").unwrap();
+        std::fs::write(title.join("dred-armed.txt"), "not taken").unwrap();
+        let mut entries = Vec::new();
+        super::add_data_files(&mut entries, "data", &data);
+        super::add_data_files(&mut entries, "none", &data.join("missing"));
+        std::fs::remove_dir_all(data).unwrap();
+        assert_eq!(
+            entries,
+            [
+                ("data/stalls.log".into(), b"waits".to_vec()),
+                ("data/title/crashes.log".into(), b"crash".to_vec()),
+                ("data/title/gpu-stall.log".into(), b"open".to_vec()),
+            ]
+        );
     }
 
     #[test]

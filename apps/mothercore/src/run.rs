@@ -306,30 +306,31 @@ pub fn run(
     }
     drop(original);
     mothercore_loader::report_crashes();
-    // The run before ended in a host GPU failure: device-removed data on for this one, so that a failure
-    // again comes with the commands the card stood in (players send logs; few know the variable).
-    // Once for each failure: it slows the run, and a run that ends well writes no entry that would
-    // turn it off again.
+    // The run before ended in a host GPU failure, or stopped with work on the card and did not get
+    // over it: device-removed data on for this one, so that a failure again comes with the commands
+    // the card stood in (players send logs; few know the variable). Once for each: it slows the run,
+    // and a run that ends well writes no entry that would turn it off again.
     let crashes = temp.with_file_name("crashes.log");
+    let stalls = temp.with_file_name("gpu-stall.log");
     let armed = temp.with_file_name("dred-armed.txt");
+    let read = |file: &Path| std::fs::read_to_string(file).unwrap_or_default();
     if std::env::var_os("MOTHERCORE_D3D12_DRED").is_none()
-        && let Ok(text) = std::fs::read_to_string(&crashes)
         && let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        && let Some(failure) =
-            new_gpu_failure(&text, &std::fs::read_to_string(&armed).unwrap_or_default(), now.as_secs())
+        && let Some((why, entries)) = arms_dred(&read(&crashes), &read(&stalls), &read(&armed), now.as_secs())
     {
         // Not kept, the failure would be a new one at every start.
-        match std::fs::write(&armed, failure) {
+        match std::fs::write(&armed, entries) {
             Ok(()) => {
                 mothercore_gpu::dred_after_crash();
-                println!("crashes       the last run ended in a host GPU failure: device-removed data is on for this run only, which slows it (MOTHERCORE_D3D12_DRED=0 turns it off)");
+                println!("crashes       the last run {why}: device-removed data is on for this run only, which slows it (MOTHERCORE_D3D12_DRED=0 turns it off)");
             }
             Err(e) => println!(
-                "crashes       the last run ended in a host GPU failure: device-removed data stays off, {} cannot be written ({e}); MOTHERCORE_D3D12_DRED=1 turns it on",
+                "crashes       the last run {why}: device-removed data stays off, {} cannot be written ({e}); MOTHERCORE_D3D12_DRED=1 turns it on",
                 armed.display()
             ),
         }
     }
+    mothercore_gpu::stall_log_to(stalls);
     mothercore_loader::log_crashes_to(crashes);
     mothercore_hle::modules::kernel::report_host_aborts();
     mothercore_hle::runtime::use_console_timers();
@@ -486,21 +487,42 @@ pub fn run(
     Ok(())
 }
 
-/// The last entry of `crashes.log` (`text`) if it is a host GPU failure of
-/// the last three days (`now` in Unix seconds) other than `armed`, the one
-/// device-removed data was last turned on for. An entry starts with a line
+/// Whether this run gets device-removed data: what the last one did, and the
+/// lines to keep as those it was turned on for. `crashes` is `crashes.log`'s
+/// text, `stalls` that of `gpu-stall.log`, whose last entry is an open stall
+/// if the run did not get over it (a hang Windows does not reset, `TdrLevel`
+/// 0, leaves no crash entry); either may be empty. Both files' last entries
+/// are kept, so that a stall and the failure it ended in count once.
+fn arms_dred(crashes: &str, stalls: &str, armed: &str, now: u64) -> Option<(&'static str, String)> {
+    let why = if new_entry(crashes, "host GPU failure", armed, now).is_some() {
+        "ended in a host GPU failure"
+    } else {
+        new_entry(stalls, "GPU stall open", armed, now)?;
+        "stopped with work on the GPU"
+    };
+    let last = |text: &str| text.lines().rfind(|l| l.starts_with(ENTRY)).map(|l| format!("{}\n", l.trim()));
+    Some((why, [crashes, stalls].into_iter().filter_map(last).collect()))
+}
+
+/// How an entry of `crashes.log` and `gpu-stall.log` begins.
+const ENTRY: &str = "unix time ";
+
+/// The last entry of a log (`text`) if it `says` this, is of the last three
+/// days (`now` in Unix seconds) and is none of `armed`, those device-removed
+/// data was last turned on for, a line each. An entry starts with a line
 /// `unix time <seconds>, process <id>`, which is what names it here; the line
-/// after it says what ended the run.
-fn new_gpu_failure<'a>(text: &'a str, armed: &str, now: u64) -> Option<&'a str> {
+/// after it says what happened.
+fn new_entry<'a>(text: &'a str, says: &str, armed: &str, now: u64) -> Option<&'a str> {
     let lines: Vec<&str> = text.lines().collect();
-    let at = lines.iter().rposition(|l| l.starts_with("unix time "))?;
+    let at = lines.iter().rposition(|l| l.starts_with(ENTRY))?;
     let when = lines[at]
-        .strip_prefix("unix time ")
+        .strip_prefix(ENTRY)
         .and_then(|rest| rest.split(',').next())
         .and_then(|n| n.trim().parse::<u64>().ok());
-    let failure = lines.get(at + 1).is_some_and(|l| l.contains("host GPU failure"));
+    let said = lines.get(at + 1).is_some_and(|l| l.contains(says));
     let recent = when.is_some_and(|t| now.saturating_sub(t) <= 3 * 24 * 3600);
-    (failure && recent && lines[at].trim() != armed.trim()).then_some(lines[at])
+    let used = armed.lines().any(|l| l.trim() == lines[at].trim());
+    (said && recent && !used).then_some(lines[at])
 }
 
 /// The folder compiled pipelines are kept in: `MOTHERCORE_PIPELINE_CACHE_DIR`,
@@ -1413,7 +1435,11 @@ mod quiet_title_watchdog_tests {
 
 #[cfg(test)]
 mod crash_log_tests {
-    use super::new_gpu_failure;
+    use super::{arms_dred, new_entry};
+
+    fn new_gpu_failure<'a>(text: &'a str, armed: &str, now: u64) -> Option<&'a str> {
+        new_entry(text, "host GPU failure", armed, now)
+    }
 
     const GPU: &str = "unix time 1796682035, process 12996\nmothercore: host GPU failure: host GPU device removed after 12 submissions\n\n";
     const TITLE: &str = "unix time 1796690291, process 14644\nmothercore: unhandled exception 0x80000003 at mothercore-image.dll+0x1330a44\n  rax 0x0\n";
@@ -1439,6 +1465,40 @@ mod crash_log_tests {
         // The next failure counts again, in the same second too.
         let again = GPU.replace("12996", "13000");
         assert_eq!(new_gpu_failure(&format!("{GPU}{again}"), armed, now), Some("unix time 1796682035, process 13000"));
+    }
+
+    const STALL: &str = "unix time 1796682005, process 12996\nmothercore: GPU stall open: no frame begun for 3 s (frame 22701); GPU work in flight: 1 submissions, 24 lists\n  submission 9 (graphics queue): pipelines {}\n\n";
+    const ENDED: &str = "unix time 1796682009, process 12996\nmothercore: GPU stall ended after 7120 ms\n\n";
+    const NOW: u64 = 1796682035 + 3600;
+
+    #[test]
+    fn an_open_stall_arms_one_run_without_a_crash_entry() {
+        // No `crashes.log` at all, as after a hang Windows never reset.
+        let (why, armed) = arms_dred("", STALL, "", NOW).expect("an open stall");
+        assert_eq!(why, "stopped with work on the GPU");
+        assert_eq!(armed, "unix time 1796682005, process 12996\n");
+        assert_eq!(arms_dred("", STALL, &armed, NOW), None);
+        // An exception of the title's in `crashes.log` does not hide it.
+        assert!(arms_dred(TITLE, STALL, "", 1796690291 + 60).is_some());
+        // The armed run stalls again and leaves no removal: one more run.
+        let again = STALL.replace("12996", "13000");
+        assert!(arms_dred("", &format!("{STALL}{again}"), &armed, NOW).is_some());
+    }
+
+    #[test]
+    fn a_stall_the_run_got_over_arms_nothing() {
+        assert_eq!(arms_dred("", &format!("{STALL}{ENDED}"), "", NOW), None);
+        assert_eq!(arms_dred("", STALL, "", 1796682005 + 4 * 24 * 3600), None);
+        assert_eq!(arms_dred("", "", "", NOW), None);
+    }
+
+    #[test]
+    fn a_stall_and_the_failure_it_ended_in_arm_once() {
+        let (why, armed) = arms_dred(GPU, STALL, "", NOW).expect("a new failure");
+        assert_eq!(why, "ended in a host GPU failure");
+        assert_eq!(arms_dred(GPU, STALL, &armed, NOW), None);
+        // A file kept by an earlier version holds the failure's line alone.
+        assert!(arms_dred(GPU, "", "unix time 1796682035, process 12996", NOW).is_none());
     }
 }
 

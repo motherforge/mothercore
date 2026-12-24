@@ -3,6 +3,11 @@
 crates/mothercore-shader/src/**/*.rs text eol=lf
 crates/mothercore-gpu/src/shader_cache.rs text eol=lf
 
+# The store of decoded assets is keyed by these sources verbatim (`bcpack::IDENTITY`):
+# one key whatever the checkout.
+crates/mothercore-formats/src/bcpack.rs text eol=lf
+crates/mothercore-formats/src/bcpack/avx2.rs text eol=lf
+
 # Shell scripts and their env files run on Linux: LF whatever the checkout.
 linux/**/*.sh text eol=lf
 linux/*.env text eol=lf

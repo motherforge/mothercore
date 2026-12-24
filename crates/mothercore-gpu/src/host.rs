@@ -1552,11 +1552,68 @@ pub(crate) fn submitting_now() -> String {
         _ => "copying back what a submission wrote",
     };
     format!(
-        "the submitting thread is {phase} (of {} lists) for {:.1} ms",
+        "the submitting thread is {phase} (of {} lists) for {:.1} ms{}",
         SUBMITTING[1].load(Ordering::Relaxed),
-        now_us().saturating_sub(SUBMITTING[2].load(Ordering::Relaxed)) as f64 / 1000.0
+        now_us().saturating_sub(SUBMITTING[2].load(Ordering::Relaxed)) as f64 / 1000.0,
+        in_flight_line().map_or(String::new(), |line| format!("; {line}"))
     )
 }
+
+/// The submissions sent to the card and not landed, oldest first
+/// (`crate::sends`): read with no lock and no call to the driver.
+fn in_flight_now() -> Vec<crate::sends::Flying> {
+    crate::sends::NOTES.in_flight(FINISHED.load(Ordering::Acquire), STARTED.load(Ordering::Acquire))
+}
+
+/// [`in_flight_now`] in a line for the log; `None` with nothing in flight.
+pub(crate) fn in_flight_line() -> Option<String> {
+    crate::sends::line(&in_flight_now(), now_us())
+}
+
+/// What is known of a stall with work on the card, for the log and
+/// `gpu-stall.log` ahead of the device being asked: no frame has begun for
+/// `still` since `frame`; the work in flight, the pipelines of the oldest
+/// flight of each host queue, and the last things done to the host's
+/// objects. `None` while the card has nothing, or nothing it has had for
+/// long (`crate::sends::stuck`): a title that loads. Waits for no lock: what
+/// another thread holds is left out.
+pub(crate) fn stall_evidence(frame: u64, still: std::time::Duration) -> Option<String> {
+    use std::fmt::Write;
+    let now = now_us();
+    let flying = in_flight_now();
+    if !crate::sends::stuck(&flying, now) {
+        return None;
+    }
+    let mut text = format!(
+        "GPU stall open: no frame begun for {} s (frame {frame}); {}",
+        still.as_secs(),
+        crate::sends::line(&flying, now)?
+    );
+    if let Ok(line) = LINE.try_lock() {
+        let flights = flights_of(&line);
+        for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+            let Some(flight) = flights.iter().find(|f| f.queue == queue) else { continue };
+            let pipelines: std::collections::BTreeSet<std::sync::Arc<str>> = flight
+                .order
+                .iter()
+                .filter_map(|&i| flight.lists.get(i)?.host().pipelines.try_lock().ok().map(|p| p.clone()))
+                .flatten()
+                .collect();
+            let pipelines: String = format!("{pipelines:?}").chars().take(8_000).collect();
+            let _ = write!(text, "\n  submission {} ({} queue): pipelines {pipelines}", flight.number, crate::queues::name(queue));
+        }
+    }
+    if let Ok(trail) = TRAIL.try_lock() {
+        for (at, thread, what) in trail.iter().skip(trail.len().saturating_sub(16)) {
+            let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", now.saturating_sub(*at) as f64 / 1000.0);
+        }
+    }
+    Some(text)
+}
+
+/// When a list outside the counted submissions was last sent
+/// ([`Host::run_own`]; [`now_us`], 0: none was).
+static OWN_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// What was going on when the host device went: whether a submission was
 /// on the card, the pipeline creations running,
@@ -1571,7 +1628,13 @@ pub(crate) fn removal_context() -> String {
     let open = STARTED.load(Ordering::Relaxed).saturating_sub(FINISHED.load(Ordering::Relaxed));
     let card = match (phase, open) {
         (2, _) => String::new(),
-        (_, 0) => " (nothing of ours was running on the card)".to_owned(),
+        (_, 0) => match OWN_SENT.load(Ordering::Relaxed) {
+            0 => " (no counted submission was running on the card)".to_owned(),
+            at => format!(
+                " (no counted submission was running on the card; a list of frame generation's was last sent {:.1} ms before)",
+                ms(at)
+            ),
+        },
         (_, n) => format!(" ({n} submissions started and not finished)"),
     };
     let phase = match phase {
@@ -1590,6 +1653,9 @@ pub(crate) fn removal_context() -> String {
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
+    if let Some(line) = in_flight_line() {
+        let _ = write!(text, "; {line}");
+    }
     let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
     let _ = write!(text, "; the last {} things done, newest last:", trail.len());
     for (at, thread, what) in trail.iter() {
@@ -1878,8 +1944,10 @@ pub(crate) fn shutdown() {
             clock.waits[queue].notify_all();
         }
     }
-    if let Some(host) = host_if_initialized() {
-        drain_queues(host, std::time::Duration::from_secs(1));
+    // A stall's entry stays open if the card did not get through its work: a
+    // title closed because it hung is one the next start is to know of.
+    if host_if_initialized().is_none_or(|host| drain_queues(host, std::time::Duration::from_secs(1))) {
+        crate::stall_log::run_ended();
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
     loop {
@@ -1912,7 +1980,9 @@ pub(crate) fn shutdown() {
     }
 }
 
-fn drain_queues(host: &Host, timeout: std::time::Duration) {
+/// Whether the card got through everything it was sent within `timeout`, and
+/// was not removed.
+fn drain_queues(host: &Host, timeout: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         // SAFETY: plain fence queries and a device status query.
@@ -1930,7 +2000,7 @@ fn drain_queues(host: &Host, timeout: std::time::Duration) {
             && tiles_done >= tiles_sent;
         let removed = removal_reason(&host.device).is_err();
         if drained || removed {
-            return;
+            return !removed;
         }
         if std::time::Instant::now() >= deadline {
             tracing::warn!(
@@ -1940,7 +2010,7 @@ fn drain_queues(host: &Host, timeout: std::time::Duration) {
                 tiles = ?(tiles_done, tiles_sent),
                 "gpu teardown: queues not drained within timeout"
             );
-            return;
+            return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -2265,9 +2335,61 @@ fn report_clock() -> u64 {
     1 + START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
-/// Notes in [`REPORTING`] that a report has begun, the first time.
-fn report_begins() {
+/// The thread whose report ends the run (0: none yet). The process ends with
+/// the first report done, which would cut another's off.
+static REPORTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// What another thread that fails gives [`REPORTER`] to end the process
+/// before it goes on itself: it may hold a lock the report needs.
+const REPORTER_HAS: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What a thread that finds the device removed in a wait gives the relay to
+/// begin its report ([`leave_to_relay`]).
+const RELAY_HAS: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Notes in [`REPORTING`] that a report has begun, the first time. Whether
+/// the report is the calling thread's.
+fn report_begins() -> bool {
     let _ = REPORTING.compare_exchange(0, report_clock(), Ordering::Relaxed, Ordering::Relaxed);
+    claims(&REPORTER, thread_id())
+}
+
+/// Whether `thread` has `owner`, which it takes if no thread did.
+fn claims(owner: &std::sync::atomic::AtomicU32, thread: u32) -> bool {
+    match owner.compare_exchange(0, thread, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => true,
+        Err(has) => has == thread,
+    }
+}
+
+/// The relay's thread ([`relay_worker`]; 0: none).
+static RELAY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// On a thread that found the device removed: the relay has the flights'
+/// lists, so only its report can pair the breadcrumbs with their programs.
+/// Lets it begin one, for [`RELAY_HAS`] at most, if flights are open.
+fn leave_to_relay() {
+    let relay = RELAY.load(Ordering::Relaxed);
+    let open = STARTED.load(Ordering::Acquire) > FINISHED.load(Ordering::Acquire);
+    if relay == 0 || relay == thread_id() || !open {
+        return;
+    }
+    let until = std::time::Instant::now() + RELAY_HAS;
+    while !reporting() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_report_has_one_thread() {
+    let owner = std::sync::atomic::AtomicU32::new(0);
+    assert!(claims(&owner, 7));
+    assert!(claims(&owner, 7), "a submission claims ahead of `fail`");
+    assert!(!claims(&owner, 8));
+    assert_eq!(owner.load(Ordering::Relaxed), 7);
+    // Both waits together end inside the title watchdog's 30 s.
+    assert!(REPORTER_HAS + RELAY_HAS < std::time::Duration::from_secs(30));
 }
 
 /// Whether a report that ends the run has begun ([`REPORTING`]), for the
@@ -2279,8 +2401,8 @@ pub(crate) fn reporting() -> bool {
 /// `device`'s removal reason, an error once it is removed. The driver can
 /// hold the first asking after a removal for most of the title watchdog's
 /// 30 s, so the time in here is noted for the watchdog's feeder
-/// ([`removal_feeds`]).
-fn removal_reason(device: &ID3D12Device) -> windows::core::Result<()> {
+/// ([`removal_feeds`]), and an answer that took long is said.
+pub(crate) fn removal_reason(device: &ID3D12Device) -> windows::core::Result<()> {
     struct Asking;
     impl Drop for Asking {
         fn drop(&mut self) {
@@ -2291,8 +2413,18 @@ fn removal_reason(device: &ID3D12Device) -> windows::core::Result<()> {
         ASKED_AT.store(report_clock(), Ordering::Relaxed);
     }
     let _asking = Asking;
+    let began = std::time::Instant::now();
     // SAFETY: a plain query.
-    unsafe { device.GetDeviceRemovedReason() }
+    let reason = unsafe { device.GetDeviceRemovedReason() };
+    let took = began.elapsed();
+    if took >= std::time::Duration::from_secs(1) {
+        tracing::warn!(
+            ms = took.as_millis() as u64,
+            removed = reason.is_err(),
+            "host device: slow to say whether it was removed"
+        );
+    }
+    reason
 }
 
 /// Whether the title's watchdog is to be fed for a removal
@@ -2347,8 +2479,17 @@ pub(crate) fn device_removed() -> bool {
 /// the debug layer's first error, if any (`MOTHERCORE_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
-    report_begins();
+    let ours = report_begins();
     let mut text = what.to_string();
+    // Ahead of the device being asked, which the driver can hold for most of
+    // 30 s, and of the process's end by another thread's report.
+    match in_flight_line() {
+        Some(line) => tracing::error!("a failure that ends the run: {text}; {line}"),
+        None => tracing::error!("a failure that ends the run: {text}"),
+    }
+    if !ours {
+        std::thread::sleep(REPORTER_HAS);
+    }
     let mut removed = false;
     if let Some(host) = host() {
         if let Err(e) = removal_reason(&host.device) {
@@ -7926,6 +8067,7 @@ fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
     };
     let mut fetch: Option<RelayFetch> = None;
+    RELAY.store(thread_id(), Ordering::Relaxed);
     loop {
         let next = {
             let mut line = line();
@@ -7969,7 +8111,7 @@ fn relay_worker() {
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
                     host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay");
+                        wait_card(event, RELAY_WAITS);
                     })
                 };
                 if waited.is_err() {
@@ -10714,11 +10856,18 @@ impl Host {
                 if removal_reason(&self.device).is_err() {
                     // A removed device's fences read as reached (vkd3d-proton
                     // with its fault report and breadcrumbs off), so these are
-                    // every flight the line held, the ones the card finished
-                    // before the fault among them: which one it stood in is
-                    // not known here, so all are named. (With the fault
-                    // report on, fences stay blocked and the wait for the
-                    // first unfinished flight names it, [`wait_card`].)
+                    // every flight the line held. Each host queue runs its
+                    // own in order, so the card most likely stood in the
+                    // oldest of one of them: said first, then all. (Most
+                    // likely: both queues may have been at work, and a flight
+                    // may have finished just before the removal. With the
+                    // fault report on, fences stay blocked and the wait for
+                    // the first unfinished flight names it, [`wait_card`].)
+                    for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+                        if let Some(oldest) = flights.iter().find(|f| f.queue == queue) {
+                            say_flights(&[oldest], "the card most likely stood here at the removal", 0, true);
+                        }
+                    }
                     say_flights(&flights, "landing at the removal", 3, true);
                     let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
                     fail(format_args!(
@@ -10780,6 +10929,7 @@ impl Host {
             }
         }
         if last > 0 {
+            landed_late(FINISHED.load(Ordering::Acquire) + 1);
             FINISHED.store(last, Ordering::Release);
             presents_landed(last);
         }
@@ -11547,6 +11697,7 @@ impl Host {
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        OWN_SENT.store(now_us().max(1), Ordering::Relaxed);
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -12088,6 +12239,7 @@ impl Host {
         };
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
+            crate::sends::NOTES.sending(this_submission, queue, runs.len(), now_us());
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]).
@@ -12113,6 +12265,7 @@ impl Host {
                 self.behind_copies(queue);
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
+            crate::sends::NOTES.sent(this_submission, signalled.as_ref().map_or(0, |sent| sent.1), now_us());
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
@@ -12199,12 +12352,14 @@ impl Host {
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
         // Behind every copy the copy queue was sent so far, as above.
         self.behind_copies(crate::queues::GRAPHICS);
+        crate::sends::NOTES.sending(this_submission, crate::queues::GRAPHICS, runs.len(), now_us());
         for (i, group) in groups.iter().enumerate() {
             let _zone = mothercore_tracy::zone!("synchronous submission: run and wait");
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
+                    crate::sends::NOTES.sent(this_submission, value, now_us());
                     self.card_sent(crate::queues::GRAPHICS);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });
@@ -12232,7 +12387,9 @@ impl Host {
                                     tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
                                 }
                             }
-                            wait_long(self.event, "a host submission");
+                            if !wait_long(self.event, "a host submission") {
+                                self.fail_in(runs);
+                            }
                             tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
                         }
                         #[cfg(not(feature = "diagnostics"))]
@@ -12241,13 +12398,19 @@ impl Host {
                             match WaitSlice::from_win32(WaitForSingleObject(self.event, 5000)) {
                                 WaitSlice::Signaled => {}
                                 WaitSlice::TimedOut => {
-                                    tracing::warn!(submission = this_submission, "host submission: not finished after 5 s");
-                                    wait_long(self.event, "a host submission");
+                                    tracing::warn!(
+                                        submission = this_submission,
+                                        in_flight = in_flight_line().unwrap_or_default(),
+                                        "host submission: not finished after 5 s"
+                                    );
+                                    if !wait_long(self.event, "a host submission") {
+                                        self.fail_in(runs);
+                                    }
                                     tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
                                 }
                                 WaitSlice::Failed(code) => {
                                     if device_removed() {
-                                        fail(format_args!("host GPU device removed while a host submission waited for the card"));
+                                        self.fail_in(runs);
                                     }
                                     fail(format_args!(
                                         "WaitForSingleObject failed (status {code:#x}) while a host submission waited for the card"
@@ -12323,18 +12486,7 @@ impl Host {
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
         }
         if removal_reason(&self.device).is_err() {
-            // Flights sent ahead were settled before this submission was
-            // sent: the card stood in one of these lists.
-            for (n, run) in runs.iter().enumerate() {
-                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
-            }
-            fail(format_args!(
-                "host GPU device removed after a submission of {} lists{}{}",
-                runs.len(),
-                self.removal_data(runs),
-                last_notes(runs)
-            ));
+            self.fail_in(runs);
         }
         submitting(3, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Back);
@@ -12392,6 +12544,22 @@ impl Host {
         bury(this_submission);
         working(was_working);
         None
+    }
+
+    /// Ends the run: the device was removed under a submission of `runs`
+    /// that was waited for. Flights sent ahead were settled before it was
+    /// sent, so the card stood in one of these lists.
+    fn fail_in(&self, runs: &[&HostList]) -> ! {
+        for (n, run) in runs.iter().enumerate() {
+            let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
+        }
+        fail(format_args!(
+            "host GPU device removed after a submission of {} lists{}{}",
+            runs.len(),
+            self.removal_data(runs),
+            last_notes(runs)
+        ));
     }
 
     /// With `MOTHERCORE_D3D12_DRED`: the faulting address and the allocations
@@ -15070,17 +15238,17 @@ fn wait_card_bounded(
     CardWaitOutcome::LongWait
 }
 
-fn wait_long(event: HANDLE, what: &str) {
+/// Waits on for `event`, a submission's that already took long: false once
+/// the device was found removed, for the caller to report with its lists.
+fn wait_long(event: HANDLE, what: &str) -> bool {
     loop {
         match wait_card_bounded(
             60,
             |_| WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) }),
             device_removed,
         ) {
-            CardWaitOutcome::Signaled => return,
-            CardWaitOutcome::DeviceRemoved => {
-                fail(format_args!("host GPU device removed while {what} waited for the card"));
-            }
+            CardWaitOutcome::Signaled => return true,
+            CardWaitOutcome::DeviceRemoved => return false,
             CardWaitOutcome::WaitFailed(code) => {
                 #[cfg(feature = "diagnostics")]
                 unfinished_flights();
@@ -15091,18 +15259,60 @@ fn wait_long(event: HANDLE, what: &str) {
             CardWaitOutcome::LongWait => {
                 #[cfg(feature = "diagnostics")]
                 unfinished_flights();
-                tracing::warn!(what, "card wait: still not ended after another 60 s");
+                tracing::warn!(
+                    what,
+                    in_flight = in_flight_line().unwrap_or_default(),
+                    "card wait: still not ended after another 60 s"
+                );
             }
         }
     }
 }
 
+/// A wait for the card this long is said, ahead of the device being asked.
+const CARD_WAIT_SAID: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether to say a wait for the card now, `waited` into it: also where it
+/// began late, behind work the card has had for as long (`oldest`).
+fn says_wait(waited: std::time::Duration, oldest: Option<std::time::Duration>) -> bool {
+    waited >= CARD_WAIT_SAID || oldest.is_some_and(|age| age >= CARD_WAIT_SAID)
+}
+
+/// [`Host::relay_land`], ahead of `FINISHED` moving past `first`, the oldest
+/// submission landed: says one that took over a second from its send, at
+/// most once in 10 s.
+fn landed_late(first: u64) {
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    const EVERY_US: u64 = 10_000_000;
+    let now = now_us();
+    let Some(flight) = crate::sends::NOTES.read(first) else { return };
+    let took = flight.age(now);
+    if took < std::time::Duration::from_secs(1) {
+        return;
+    }
+    let said = SAID.load(Ordering::Relaxed);
+    if said != 0 && now.saturating_sub(said) < EVERY_US {
+        return;
+    }
+    SAID.store(now.max(1), Ordering::Relaxed);
+    tracing::warn!(
+        submission = flight.number,
+        queue = crate::queues::name(flight.queue),
+        lists = flight.lists,
+        ms = took.as_millis() as u64,
+        "host submission: landed late (from its send, the wait in the queue included)"
+    );
+}
+
+/// What the relay's own wait for a flight is called ([`relay_worker`]).
+const RELAY_WAITS: &str = "the relay";
+
 /// Waits for `event`, which the card sets at a fence value. Polls in 1-second
 /// slices so both release and diagnostics builds detect GPU device removal
-/// promptly and never hang indefinitely on `INFINITE`. A wait longer than 10 s
-/// is logged once when reached, then repeated every 60 s while the device is
-/// still present (and again when it eventually completes); only a removed
-/// device or wait failure ends the run.
+/// promptly and never hang indefinitely on `INFINITE`. A wait longer than 2 s
+/// ([`says_wait`]) is logged once, ahead of the device being asked, then
+/// repeated every 60 s while the device is still present (and again when it
+/// eventually completes); only a removed device or wait failure ends the run.
 fn wait_card(event: HANDLE, what: &'static str) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     let started = std::time::Instant::now();
@@ -15110,11 +15320,16 @@ fn wait_card(event: HANDLE, what: &'static str) {
     loop {
         let outcome = wait_card_bounded(
             60,
-            |slice| {
+            |_| {
                 // SAFETY: an event of ours.
                 let res = WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) });
-                if res == WaitSlice::TimedOut && slice == 9 && !warned {
+                if res == WaitSlice::TimedOut
+                    && !warned
+                    && says_wait(started.elapsed(), in_flight_now().first().map(|f| f.age(now_us())))
+                {
                     warned = true;
+                    let ms = started.elapsed().as_millis() as u64;
+                    let in_flight = in_flight_line().unwrap_or_default();
                     // Where the card stands: what each queue finished and what was sent to it.
                     match host_if_initialized() {
                         Some(host) => {
@@ -15123,14 +15338,16 @@ fn wait_card(event: HANDLE, what: &'static str) {
                             let sent = [host.signalled[0].load(Ordering::Acquire), host.signalled[1].load(Ordering::Acquire)];
                             tracing::warn!(
                                 what,
+                                ms,
+                                in_flight,
                                 graphics_done = done[0],
                                 compute_done = done[1],
                                 graphics_signalled = sent[0],
                                 compute_signalled = sent[1],
-                                "card wait: not ended after 10 s"
+                                "card wait: not ended yet"
                             );
                         }
-                        None => tracing::warn!(what, "card wait: not ended after 10 s"),
+                        None => tracing::warn!(what, ms, in_flight, "card wait: not ended yet"),
                     }
                     #[cfg(feature = "diagnostics")]
                     unfinished_flights();
@@ -15147,6 +15364,17 @@ fn wait_card(event: HANDLE, what: &'static str) {
                 return;
             }
             CardWaitOutcome::DeviceRemoved => {
+                // The removal reaches the fences as well: the relay then takes
+                // its flights and reports with their lists
+                // ([`Host::relay_land`]). Not under vkd3d-proton's fault
+                // report, which keeps them where they were.
+                // SAFETY: an event of ours.
+                if what == RELAY_WAITS
+                    && WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) }) == WaitSlice::Signaled
+                {
+                    return;
+                }
+                leave_to_relay();
                 fail(format_args!("host GPU device removed while {what} waited for the card"));
             }
             CardWaitOutcome::WaitFailed(code) => {
@@ -15159,7 +15387,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
             CardWaitOutcome::LongWait => {
                 #[cfg(feature = "diagnostics")]
                 unfinished_flights();
-                tracing::warn!(what, secs = started.elapsed().as_secs(), "card wait: still not ended; the device is still present, waiting on");
+                tracing::warn!(what, in_flight = in_flight_line().unwrap_or_default(), secs = started.elapsed().as_secs(), "card wait: still not ended; the device is still present, waiting on");
             }
         }
     }
@@ -15167,7 +15395,41 @@ fn wait_card(event: HANDLE, what: &'static str) {
 
 #[cfg(test)]
 mod card_wait_tests {
-    use super::{CardWaitOutcome, WaitSlice, wait_card_bounded};
+    use super::{CardWaitOutcome, WaitSlice, says_wait, wait_card_bounded};
+    use std::time::Duration;
+
+    /// A wait of 1 s slices is said at 2 s, and before the device is asked
+    /// that time: the driver may hold that question.
+    #[test]
+    fn a_long_wait_is_said_before_the_device_is_asked() {
+        let order = std::cell::RefCell::new(Vec::new());
+        let mut said = false;
+        let out = wait_card_bounded(
+            60,
+            |slice| {
+                if !said && says_wait(Duration::from_secs(u64::from(slice) + 1), None) {
+                    said = true;
+                    order.borrow_mut().push("said");
+                }
+                WaitSlice::TimedOut
+            },
+            || {
+                order.borrow_mut().push("asked");
+                order.borrow().len() >= 4
+            },
+        );
+        assert_eq!(out, CardWaitOutcome::DeviceRemoved);
+        assert_eq!(*order.borrow(), ["asked", "said", "asked", "asked"]);
+    }
+
+    #[test]
+    fn a_wait_begun_behind_old_work_is_said_at_once() {
+        let s = Duration::from_secs;
+        assert!(!says_wait(s(1), None));
+        assert!(!says_wait(s(1), Some(s(1))));
+        assert!(says_wait(s(1), Some(s(2))));
+        assert!(says_wait(s(2), Some(s(0))));
+    }
 
     #[test]
     fn signals_without_checking_device_removal() {

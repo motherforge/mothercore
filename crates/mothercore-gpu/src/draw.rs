@@ -4271,7 +4271,9 @@ impl State {
             let view = handle.and_then(|handle| host.mirror(index, handle, true));
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
-                    // Every 64 views while the device lives (a cheap query).
+                    // Every 64 views while the device lives: a cheap query
+                    // then, but one the driver can hold for most of 30 s once
+                    // the device is gone (`crate::host::removal_reason`).
                     if alive
                         && n % 64 == 63
                         && let Some(why) = crate::descriptor::host::device_removed()
