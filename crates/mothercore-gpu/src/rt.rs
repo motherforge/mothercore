@@ -700,8 +700,8 @@ const C_REFUSED: usize = 53;
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
 const C_PREBUILD_ZERO: usize = C_REFUSED + Refusal::ALL.len();
 static C: [AtomicU64; C_PREBUILD_ZERO + Refusal::ALL.len()] = [const { AtomicU64::new(0) }; C_PREBUILD_ZERO + Refusal::ALL.len()];
-/// Geometry descriptions beyond [`MOST_GEOMETRIES`] in a build's array, which [`job`] cannot
-/// read (telemetry only; the scan stops at the cap as before).
+/// Geometry descriptions beyond [`MOST_GEOMETRIES`] (D3D12's own limit of a bottom level) in a
+/// build's array, which [`job`] cannot give the host (counted; the first is said once).
 static GEOM_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Per program of the site table (`mothercore_shader::emit::sites::program`): its structure
@@ -2176,10 +2176,15 @@ struct Job {
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
-    let count = u64::from(count.min(4096));
+    // Every description of the call (no cap of ours: the title's batch size is its own), as many
+    // as lie in readable memory ([`batch_len`]).
+    let count = u64::from(batch_len(descs as u64, count, 80, "a build batch"));
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
+    // (sorted, for [`title_scratch`]'s search of the next range)
+    let mut sorted = scratches.clone();
+    sorted.sort_unstable();
     let mut jobs = Vec::new();
     for i in 0..count {
         let d = descs as u64 + i * 80;
@@ -2202,7 +2207,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let Some((block, span)) = placed(dest, need, what) else { continue };
-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
+            let Some(scratch) = title_scratch(dest, scratches[i as usize], &sorted) else { continue };
             job.block = Some(block);
             job.span = span.map(|s| (s, need));
             job.scratch = Some(scratch);
@@ -2216,7 +2221,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 /// title's scratch buffer (`rt_BuildBvhBatch_dup` hands each build of a batch the next range
 /// of it, on 256 bytes, of the size its prebuild returned, the host's), as the host address
 /// of the buffer's copy, and the bytes to the next build's range in the same call (`all`, the
-/// call's scratch addresses) or to the buffer's end. The title's buffer is memory the card
+/// call's scratch addresses, sorted ascending) or to the buffer's end. The title's buffer is memory the card
 /// owns (`gbuf_new_rw_transient`: the alias pool or the write-combined heap), whose copy is a
 /// buffer in the card's memory with unordered access that nothing copies in or out
 /// (`crate::shadow`, `owned_copy`), kept by the list it is used on; between batches that
@@ -2243,7 +2248,7 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
         return refuse(C_SCRATCH_NOT_OWNED);
     };
     let left = copy.left(at);
-    let range = all.iter().filter(|&&s| s > at).min().map_or(left, |&next| (next - at).min(left));
+    let range = all.get(all.partition_point(|&s| s <= at)).map_or(left, |&next| (next - at).min(left));
     let gpu = copy.gpu(at);
     // D3D12 wants a build's scratch on 256 bytes; the title's are (its cursor steps by 256 from
     // its buffer's start), so the host's are when the copy begins where the title's buffer does.
@@ -2297,7 +2302,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     let _ = cpu;
     let mut jobs = Vec::new();
     // (the description's index, its address, its destination)
-    let dests: Vec<(u64, u64, u64)> = (0..u64::from(count.min(4096)))
+    let dests: Vec<(u64, u64, u64)> = (0..u64::from(batch_len(descs as u64, count, 48, "a rehydrate batch")))
         .filter_map(|i| {
             let d = descs as u64 + i * 48;
             read::<u64>(d).filter(|&a| a != 0).map(|dest| (i, d, dest))
@@ -2447,14 +2452,19 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             let copies = &ready.copies;
             copies.copy.bind(l);
             let quads = (f.len / 16) as u32;
-            let groups = quads.div_ceil(64).clamp(1, MOST_GROUPS);
+            // One thread a quad, in as many dispatches as D3D12's limit of groups asks
+            // ([`group_parts`]; their quads are apart, the source and destination ranges do not
+            // overlap: no barrier between the parts).
+            let groups = quads.div_ceil(64).max(1);
             // SAFETY: an open list; the pool lives as long as the process, both ranges while
             // the list holds them.
             unsafe {
-                let constants = [f.at as u32, r.at as u32, quads, groups * 64];
-                l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                 l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
-                l.list.Dispatch(groups, 1, 1);
+                for (first, n) in group_parts(groups) {
+                    let constants = [f.at as u32, r.at as u32, quads, group_threads(groups), first * 64];
+                    l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
+                    l.list.Dispatch(n, 1, 1);
+                }
             }
             l.hold(Box::new([f.clone(), r.clone()]));
             state.host_compute_lost();
@@ -2570,7 +2580,8 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         job.instances = Some((gpu, (gpu & 15) as u32));
         #[cfg(feature = "diagnostics")]
         {
-            let mut d = vec![[0u32; 16]; count.min(1 << 16) as usize];
+            // (`count` is checked: its descriptions lie in the copy found above)
+            let mut d = vec![[0u32; 16]; count as usize];
             // SAFETY: plain data of that many bytes.
             let bytes = unsafe { std::slice::from_raw_parts_mut(d.as_mut_ptr().cast::<u8>(), d.len() * 64) };
             // Title memory holds the descriptions as the CPU wrote them, which is
@@ -2585,10 +2596,16 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     }
     let mut copies = Vec::new();
     let omm_enabled = mothercore_shader::emit::rt_omm_bake_enabled();
-    if count > MOST_GEOMETRIES {
-        GEOM_SKIPPED.fetch_add(u64::from(count - MOST_GEOMETRIES), Ordering::Relaxed);
+    let (kept, skipped) = geometry_limit(count);
+    if skipped > 0 {
+        skip_geometries(count, skipped);
     }
-    for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
+    // The count is the title's: no allocation or scan for a count its memory does not hold.
+    if !geometries_readable(at, kept) {
+        return refuse(Refusal::Unreadable);
+    }
+    job.geometries.reserve(kept as usize);
+    for i in 0..u64::from(kept) {
         match geometry(at + i * 56, &mut copies) {
             Ok((g, decode, positions, transform, omm_geom, seen)) => {
                 if let Some((source, triangles, swap, ib_bytes)) = decode {
@@ -2674,9 +2691,90 @@ type Seen = Source;
 #[cfg(not(feature = "diagnostics"))]
 type Seen = ();
 
-/// Geometries of one bottom level the host builds and sizes at most (the rest of a longer
-/// list are not built).
-const MOST_GEOMETRIES: u32 = 1 << 16;
+/// Geometries of one bottom level the host builds and sizes at most: D3D12's own limit (2^24,
+/// `D3D12_RAYTRACING_MAX_GEOMETRIES_PER_BOTTOM_LEVEL_ACCELERATION_STRUCTURE`). The rest of a
+/// longer list are not built: counted ([`GEOM_SKIPPED`]) and said ([`skip_geometries`]). Each
+/// geometry is kept by `usize` indices ([`Job::decodes`] and the others) and by `u32` in the
+/// passes' constants, so nothing here is narrower than the count.
+const MOST_GEOMETRIES: u32 = 1 << 24;
+
+/// The geometries of a count of `count` the host takes, and those it cannot (past
+/// [`MOST_GEOMETRIES`]).
+fn geometry_limit(count: u32) -> (u32, u32) {
+    let kept = count.min(MOST_GEOMETRIES);
+    (kept, count - kept)
+}
+
+/// A build named `count` geometries, `skipped` of them past D3D12's limit: counted, and the
+/// first said.
+fn skip_geometries(count: u32, skipped: u32) {
+    GEOM_SKIPPED.fetch_add(u64::from(skipped), Ordering::Relaxed);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(
+            count,
+            skipped,
+            most = MOST_GEOMETRIES,
+            "host ray tracing: a bottom level names more geometries than D3D12 builds; the rest are not built"
+        );
+    });
+}
+
+/// The largest `n` up to `count` for which `readable(n)` (the first `n` elements of an array lie
+/// in readable memory; true for 0) holds, found by halving from the whole count (so one probe
+/// for an array that is all readable).
+fn readable_prefix(count: u32, readable: impl Fn(u32) -> bool) -> u32 {
+    if count == 0 || readable(count) {
+        return count;
+    }
+    // `readable(lo)` holds, `readable(hi)` does not.
+    let (mut lo, mut hi) = (0u32, count);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if readable(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// Whether the first `n` elements of `size` bytes at `at` of title memory are readable, by their
+/// last byte (checked arithmetic: a count from unfilled memory overflows or ends in no memory).
+fn elements_readable(at: u64, size: u64, n: u32) -> bool {
+    n == 0
+        || u64::from(n)
+            .checked_mul(size)
+            .and_then(|bytes| at.checked_add(bytes - 1))
+            .is_some_and(|last| read::<u8>(last).is_some())
+}
+
+/// Whether `count` geometry descriptions (56 bytes each) at `at` are in readable title memory,
+/// checked before anything is allocated for them.
+fn geometries_readable(at: u64, count: u32) -> bool {
+    count == 0 || (elements_readable(at, 56, 1) && elements_readable(at, 56, count))
+}
+
+/// The elements of a batched call's array (`count` of `size` bytes at `at`) the host takes: all
+/// that lie in readable title memory, with no cap of its own. A tail memory does not hold is a
+/// count the title did not set: counted refused (unreadable), the first said.
+fn batch_len(at: u64, count: u32, size: u64, what: &str) -> u32 {
+    let n = readable_prefix(count, |n| elements_readable(at, size, n));
+    if n < count {
+        C[C_REFUSED + Refusal::Unreadable.index()].fetch_add(u64::from(count - n), Ordering::Relaxed);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                what,
+                count,
+                readable = n,
+                "host ray tracing: a batch names more descriptions than its memory holds; the rest are not built"
+            );
+        });
+    }
+    n
+}
 
 /// The 24-byte D3D12 inputs at `at` (type, flags, count, layout, pointer) as the host takes
 /// them: the level, the D3D12 build flags (the title's bits above them dropped), the count, the
@@ -2834,7 +2932,13 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     let sized = header(inputs).and_then(|h| {
         let mut geometries = Vec::new();
         if !h.top {
-            for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
+            // (counted and said by the build's [`job`], not here)
+            let kept = geometry_limit(h.count).0;
+            if !geometries_readable(h.descs, kept) {
+                return Err(Refusal::Unreadable);
+            }
+            geometries.reserve(kept as usize);
+            for i in 0..u64::from(kept) {
                 geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
             }
         }
@@ -4077,9 +4181,29 @@ fn give_sizes(
     }
 }
 
-/// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
-/// dispatched (D3D12's limit is 65535).
+/// Thread groups one dispatch of ours has in x: D3D12's limit.
 const MOST_GROUPS: u32 = 65535;
+
+/// The dispatches of a pass of `groups` thread groups (at least one) in x: (first group, groups)
+/// of at most [`MOST_GROUPS`], in order, each group in exactly one. The pass's thread `id.x` of a
+/// part is the thread `64 * first + id.x` of the whole (its `base` constant), and its threads
+/// step by [`group_threads`] of the whole, so each is one thread an element and no element is
+/// left out whatever the count.
+fn group_parts(groups: u32) -> impl Iterator<Item = (u32, u32)> {
+    let groups = groups.max(1);
+    // (`first` is below `groups`: no overflow)
+    (0..groups.div_ceil(MOST_GROUPS)).map(move |p| {
+        let first = p * MOST_GROUPS;
+        (first, (groups - first).min(MOST_GROUPS))
+    })
+}
+
+/// The threads of a pass of `groups` thread groups of 64, which it steps by (the most a `u32`
+/// holds: with a count of elements no more than a `u32` holds less 63, it is at least the
+/// count).
+fn group_threads(groups: u32) -> u32 {
+    groups.max(1).saturating_mul(64)
+}
 
 /// The instance counts the title asked top-level sizes for ([`prebuild`]): the host's size to
 /// the largest count answered with it. The title sizes a top level's memory once, by a
@@ -4170,8 +4294,11 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
             let (vb, vbias) = align(any);
             let (ib, ibias) = align(if index_size != 0 && t.IndexBuffer != 0 { t.IndexBuffer } else { any });
             let (tf, tbias) = align(if t.Transform3x4 != 0 { t.Transform3x4 } else { any });
-            let groups = triangles.div_ceil(64).clamp(1, MOST_GROUPS);
-            let constants = [
+            // One thread a triangle, in as many dispatches as D3D12's limit of groups asks
+            // ([`group_parts`]; the parts' triangles are apart, and only the part with thread 0
+            // writes the header's dwords: no barrier between the parts).
+            let groups = triangles.div_ceil(64).max(1);
+            let mut constants = [
                 triangles,
                 first,
                 g as u32,
@@ -4184,7 +4311,8 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
                 ibias,
                 u32::from(t.Transform3x4 != 0),
                 tbias,
-                groups * 64,
+                group_threads(groups),
+                // (the part's first thread, set below)
                 0,
                 0,
                 0,
@@ -4192,12 +4320,15 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
             // SAFETY: an open list; the inputs live while the list holds them (their copies, the
             // call's decode buffer), the pool as long as the process.
             unsafe {
-                l.list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
                 l.list.SetComputeRootShaderResourceView(1, vb);
                 l.list.SetComputeRootShaderResourceView(2, ib);
                 l.list.SetComputeRootShaderResourceView(3, tf);
                 l.list.SetComputeRootUnorderedAccessView(4, copies.gpu + range.at);
-                l.list.Dispatch(groups, 1, 1);
+                for (start, n) in group_parts(groups) {
+                    constants[13] = start * 64;
+                    l.list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+                    l.list.Dispatch(n, 1, 1);
+                }
             }
             first += triangles;
         }
@@ -4466,7 +4597,8 @@ const POSITIONS_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 /// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
 const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
-const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
+/// [`COPY`]: source, dest, quads, threads, base.
+const COPY_ROOT: RootShape = RootShape { constants: 5, srvs: 0, uavs: 1 };
 
 /// One of our passes, `source` compiled for a root signature of `shape`.
 fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
@@ -4714,13 +4846,15 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// UNORM n / (2^b - 1), SNORM max(n / (2^(b-1) - 1), -1), a two-component format's z 0, a
 /// fourth component not read. An index past the vertices reads the last vertex (a root view
 /// has no bounds). Thread 0 writes the geometry's dword of the header (and the first
-/// geometry's the count, the last's the total); the threads step by `threads`.
+/// geometry's the count, the last's the total); the threads step by `threads` (the whole
+/// pass's, over all its dispatches: [`group_parts`]) and a dispatch's thread 0 is thread `base`
+/// of the pass.
 const TRIANGLES: &str = r"
 cbuffer C : register(b0) {
     uint triangles; uint first; uint geometry; uint geometries;
     uint format; uint stride; uint vertices; uint vbias;
     uint index_size; uint ibias; uint transform; uint tbias;
-    uint threads; uint unused0; uint unused1; uint unused2;
+    uint threads; uint base; uint unused1; uint unused2;
 };
 ByteAddressBuffer vb : register(t0);
 ByteAddressBuffer ib : register(t1);
@@ -4765,7 +4899,8 @@ float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
 }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x == 0u) {
+    uint gid = base + id.x;
+    if (gid == 0u) {
         if (geometry == 0u) outb.Store(0u, geometries);
         outb.Store(4u + 4u * geometry, first);
         if (geometry + 1u == geometries) outb.Store(8u + 4u * geometry, first + triangles);
@@ -4773,13 +4908,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     float4 r0 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r1 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r2 = float4(0.0, 0.0, 0.0, 0.0);
-    if (transform != 0u && id.x < triangles) {
+    if (transform != 0u && gid < triangles) {
         r0 = asfloat(tf.Load4(tbias));
         r1 = asfloat(tf.Load4(tbias + 16u));
         r2 = asfloat(tf.Load4(tbias + 32u));
     }
     uint area = 4u * (geometries + 2u);
-    for (uint t = id.x; t < triangles; t += threads) {
+    for (uint t = gid; t < triangles; t += threads) {
         float3 p0 = placed(vertex(index_of(3u * t)), r0, r1, r2);
         float3 p1 = placed(vertex(index_of(3u * t + 1u)), r0, r1, r2);
         float3 p2 = placed(vertex(index_of(3u * t + 2u)), r0, r1, r2);
@@ -4792,20 +4927,21 @@ void main(uint3 id : SV_DispatchThreadID) {
 ";
 
 /// A range of the pool copied to another: `quads` 16-byte units from byte `source` to byte
-/// `dest` of u0, the threads stepping by `threads`.
+/// `dest` of u0, the threads stepping by `threads` (the whole pass's, over all its dispatches:
+/// [`group_parts`]) and a dispatch's thread 0 being thread `base` of the pass.
 ///
 /// Uses `RWStructuredBuffer<uint>` (like `indirect.rs` and `host.rs`) instead of
 /// `RWByteAddressBuffer::Load4`: Wine's builtin `d3dcompiler_47` (vkd3d-shader) does not
 /// implement `Load4` on `RWByteAddressBuffer`, which otherwise fails compilation and disables
 /// host ray tracing on Linux/Proton unless native Microsoft `d3dcompiler_47.dll` is installed.
 const COPY: &str = r"
-cbuffer C : register(b0) { uint source; uint dest; uint quads; uint threads; };
+cbuffer C : register(b0) { uint source; uint dest; uint quads; uint threads; uint base; };
 RWStructuredBuffer<uint> pool : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint s = source >> 2;
     uint d = dest >> 2;
-    for (uint q = id.x; q < quads; q += threads) {
+    for (uint q = base + id.x; q < quads; q += threads) {
         uint off = 4u * q;
         pool[d + off]      = pool[s + off];
         pool[d + off + 1u] = pool[s + off + 1u];
@@ -6373,9 +6509,12 @@ mod live_parts_tests {
     fn triangles_shader_hoists_transform_loads_and_compiles() {
         use super::{D3DCompile, ID3DBlob, PCSTR, TRIANGLES, s};
 
-        let loop_pos = TRIANGLES.find("for (uint t = id.x;").expect("triangle loop present");
+        let loop_pos = TRIANGLES.find("for (uint t = gid;").expect("triangle loop present");
         let (before_loop, in_loop) = TRIANGLES.split_at(loop_pos);
-        assert!(before_loop.contains("if (transform != 0u && id.x < triangles)"));
+        assert!(before_loop.contains("uint gid = base + id.x;"));
+        assert!(before_loop.contains("if (transform != 0u && gid < triangles)"));
+        // only the dispatch that holds the pass's thread 0 writes the header
+        assert!(before_loop.contains("if (gid == 0u)"));
         assert_eq!(before_loop.matches("tf.Load4(").count(), 3);
         assert_eq!(in_loop.matches("tf.Load4(").count(), 0);
 
@@ -6661,5 +6800,117 @@ mod g2_telemetry_tests {
         assert_eq!(counter(&line, "geom"), Some(2), "{line}");
         assert!(line.contains("refused=3 (alignment 2, unreadable 1)"), "{line}");
         assert_eq!(line.matches("RT: 10 s:").count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod limits {
+    use super::{
+        COPY, COPY_ROOT, MOST_GEOMETRIES, MOST_GROUPS, TRIANGLES_ROOT, elements_readable, geometry_limit, group_parts,
+        group_threads, readable_prefix,
+    };
+
+    #[test]
+    fn geometries_past_65536_are_kept_up_to_d3d12s_limit() {
+        assert_eq!(MOST_GEOMETRIES, 1 << 24);
+        for count in [0u32, 1, 65_535, 65_536, 65_537, 1 << 20, (1 << 24) - 1, 1 << 24] {
+            assert_eq!(geometry_limit(count), (count, 0), "{count}");
+        }
+        assert_eq!(geometry_limit((1 << 24) + 1), (1 << 24, 1));
+        assert_eq!(geometry_limit((1 << 24) + 1000), (1 << 24, 1000));
+        assert_eq!(geometry_limit(u32::MAX), (1 << 24, u32::MAX - (1 << 24)));
+    }
+
+    #[test]
+    fn a_batch_over_4096_is_taken_whole_when_readable() {
+        for count in [4_095u32, 4_096, 4_097, 10_000, 1 << 20] {
+            assert_eq!(readable_prefix(count, |_| true), count, "{count}");
+        }
+        // one probe of the whole array when it is all readable
+        let probes = std::cell::Cell::new(0);
+        assert_eq!(
+            readable_prefix(100_000, |_| {
+                probes.set(probes.get() + 1);
+                true
+            }),
+            100_000
+        );
+        assert_eq!(probes.get(), 1);
+    }
+
+    #[test]
+    fn a_batch_ends_where_readable_memory_does() {
+        // memory holds `held` elements: the first n are readable when n <= held
+        for (count, held) in [(5_000u32, 4_097u32), (5_000, 4_096), (5_000, 1), (5_000, 0), (u32::MAX, 123_456), (1, 0), (0, 0)] {
+            assert_eq!(readable_prefix(count, |n| n <= held), held.min(count), "{count} of {held}");
+        }
+    }
+
+    #[test]
+    fn counts_past_memory_overflow_to_unreadable_without_reading() {
+        // no read is made: the arithmetic fails first
+        assert!(!elements_readable(u64::MAX - 10, 80, 5));
+        assert!(!elements_readable(0x1000, u64::MAX, 3));
+        assert!(elements_readable(0, 80, 0));
+    }
+
+    /// What the dispatches of [`group_parts`] reach as `triangles` elements, as the passes' loop
+    /// (`for (t = base + id.x; t < n; t += threads)`) steps: each element's visits.
+    fn visits(elements: u32) -> Vec<u8> {
+        let groups = elements.div_ceil(64).max(1);
+        let threads = group_threads(groups);
+        let mut seen = vec![0u8; elements as usize];
+        let mut next = 0u32;
+        for (first, n) in group_parts(groups) {
+            assert_eq!(first, next, "parts follow one another");
+            assert!((1..=MOST_GROUPS).contains(&n), "a part of {n} groups");
+            next = first + n;
+            for local in 0..n * 64 {
+                let mut t = first * 64 + local;
+                while t < elements {
+                    seen[t as usize] += 1;
+                    t += threads;
+                }
+            }
+        }
+        assert_eq!(next, groups, "every group in a part");
+        seen
+    }
+
+    #[test]
+    fn group_parts_cover_every_group_once() {
+        for groups in [0u32, 1, 2, 65_534, 65_535, 65_536, 65_537, 131_070, 131_071, 200_000, 1 << 26] {
+            let parts: Vec<(u32, u32)> = group_parts(groups).collect();
+            let want = groups.max(1);
+            assert_eq!(parts.len() as u32, want.div_ceil(MOST_GROUPS), "{groups}");
+            assert_eq!(parts[0].0, 0);
+            let mut next = 0u32;
+            for &(first, n) in &parts {
+                assert_eq!(first, next);
+                assert!((1..=MOST_GROUPS).contains(&n), "{groups}: {n}");
+                next += n;
+            }
+            assert_eq!(next, want, "{groups}");
+        }
+        // 65535 groups: one dispatch; 65536: two (the second of one group)
+        assert_eq!(group_parts(65_535).collect::<Vec<_>>(), [(0, 65_535)]);
+        assert_eq!(group_parts(65_536).collect::<Vec<_>>(), [(0, 65_535), (65_535, 1)]);
+        assert_eq!(group_parts(3 * 65_535 + 7).count(), 4);
+    }
+
+    #[test]
+    fn every_element_is_reached_exactly_once_across_parts() {
+        // 65_535 groups (the old cap), one over it, the old cap's whole multiples, several parts
+        for elements in [1u32, 64, 65, 65_535 * 64, 65_535 * 64 + 1, 65_536 * 64, 2 * 65_535 * 64 + 5, 3 * 65_535 * 64 + 1] {
+            let seen = visits(elements);
+            assert!(seen.iter().all(|&n| n == 1), "{elements}: {:?}", seen.iter().position(|&n| n != 1));
+        }
+    }
+
+    #[test]
+    fn the_copy_passes_take_a_base() {
+        assert!(COPY.contains("uint base;") && COPY.contains("q = base + id.x"));
+        assert_eq!(COPY_ROOT.constants, 5);
+        assert_eq!(TRIANGLES_ROOT.constants, 16);
     }
 }

@@ -139,8 +139,11 @@ pub fn run(
     let setting_gate = mothercore_hle::settings::shared_value(&settings, "allow_gate_violations").is_some_and(|v| {
         matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes")
     });
-    // `profile::set` only honours the override for Performance; it never auto-enables it.
-    mothercore_gpu::profile::set(profile, env_gate || setting_gate);
+    // Retired: a variable or settings file left from an older version says so and changes nothing.
+    if env_gate || setting_gate {
+        tracing::warn!("allow_gate_violations is no longer supported and is ignored");
+    }
+    mothercore_gpu::profile::set(profile, false);
     mothercore_hle::console::set(profile.base_console());
     println!("console        {}", mothercore_hle::console::current().name());
     println!("profile        {} ({})", profile.label(), mothercore_gpu::profile::session_tag());

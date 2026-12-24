@@ -291,6 +291,8 @@ mod tests {
         MediumSnapshot {
             fps: if compiling { 28.0 } else { 60.0 },
             shown_fps: None,
+            shown_estimated: false,
+            fg_dropped: None,
             frame_ms: if compiling { 35.7 } else { 16.7 },
             low1_fps: if compiling { 9.0 } else { 54.0 },
             series_s: false,

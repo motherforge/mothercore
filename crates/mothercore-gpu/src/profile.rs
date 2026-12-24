@@ -1,9 +1,7 @@
 //! Runtime console/performance profiles: Series S, Series X, PS5 Pro and Performance.
 //!
-//! Gate parity is enforced by default. `allow_gate_violations` is stored separately and defaults
-//! to false for every profile; even when `Performance` is selected, it only applies Performance
-//! preset hooks and adds the non-parity session tag when explicitly enabled. It does not disable
-//! or relax shader loops, pipeline waits, or G1-G4 runtime gates.
+//! Gate parity is enforced for every profile. The old `allow_gate_violations` override is retired:
+//! `mothercore run` ignores it, and the session tag stays parity.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -45,7 +43,7 @@ pub struct ProfileTuning {
     pub lod_bias: &'static str,
     /// Whether the ultra quality preset is part of this profile's baseline.
     pub quality_ultra: bool,
-    /// Whether this profile is the FPS-first profile that may use gate-violation overrides.
+    /// Whether this is the FPS-first profile.
     pub fps_first: bool,
 }
 
@@ -99,12 +97,11 @@ pub const PS5_PRO_TUNING: ProfileTuning = ProfileTuning {
     fps_first: false,
 };
 
-/// FPS-first preset. Allow Gate Violations stays off unless `allow_gate_violations` is enabled; it
-/// only applies the Performance preset hooks and non-parity tag, never G1-G4 runtime gate relaxations.
+/// FPS-first preset: a lower render target and a performance upscaler.
 pub const PERFORMANCE_TUNING: ProfileTuning = ProfileTuning {
     id: "performance",
     label: "Performance",
-    description: "FPS-first profile: lower render target and a performance upscaler. Allow Gate Violations stays OFF by default; when enabled it only applies the Performance preset hooks (1280x720, FSR ultra performance, priority) and a non-parity tag.",
+    description: "FPS-first profile: lower render target and a performance upscaler.",
     base_console: "series-x",
     resolution: "1920x1080",
     upscaler: "fsr performance",

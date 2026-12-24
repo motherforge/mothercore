@@ -2101,6 +2101,32 @@ fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
 }
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+/// Dispatches cut to D3D12's limit of groups in a dimension, since the start
+/// ([`dispatch_cut`]): a hardware limit, not a drop.
+static DISPATCH_CUT: AtomicU64 = AtomicU64::new(0);
+
+/// A dispatch of `asked` groups had a dimension past D3D12's limit of 65,535
+/// that cannot be made in parts (x of a program with no group base, y, z):
+/// that dimension is cut to the limit. Counted, the first said.
+fn dispatch_cut(asked: [u32; 3]) {
+    DISPATCH_CUT.fetch_add(1, Ordering::Relaxed);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(
+            x = asked[0],
+            y = asked[1],
+            z = asked[2],
+            limit = crate::indirect::PART,
+            "dispatch: a dimension past D3D12's limit of groups, which cannot be made in parts, is cut to it; counted"
+        );
+    });
+}
+
+/// Dispatches cut by [`dispatch_cut`] since the start.
+pub(crate) fn dispatch_cut_now() -> u64 {
+    DISPATCH_CUT.load(Ordering::Relaxed)
+}
+
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
 fn dropped(pipeline: usize) {
@@ -4590,8 +4616,19 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
-        match group_base(p) {
-            Some((param, dword)) if x > crate::indirect::PART => {
+        // D3D12 runs at most 65,535 groups in a dimension of a dispatch (a hardware limit). x
+        // past it is made in parts where the program takes its first group's number; x of a
+        // program with none (its groups count from 0), and y and z (which the parts do not
+        // reach), are cut to the limit: said once and counted ([`dispatch_cut`]).
+        let limit = crate::indirect::PART;
+        let based = group_base(p);
+        let run = [if based.is_some() { x } else { x.min(limit) }, y.min(limit), z.min(limit)];
+        if run != [x, y, z] {
+            dispatch_cut([x, y, z]);
+        }
+        let [x, y, z] = run;
+        match based {
+            Some((param, dword)) if x > limit => {
                 // More than the host runs in one dimension: in parts.
                 // SAFETY: an open list with everything set; the parameter
                 // and dword are the pipeline's.
@@ -4599,8 +4636,8 @@ impl State {
                     let mut base = 0;
                     while base < x {
                         list.list.SetComputeRoot32BitConstant(param, base, dword);
-                        list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
-                        base += crate::indirect::PART;
+                        list.list.Dispatch((x - base).min(limit), y, z);
+                        base += limit;
                     }
                     list.list.SetComputeRoot32BitConstant(param, 0, dword);
                 }
@@ -7344,6 +7381,10 @@ impl State {
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that
         // (`crate::indirect::bounded` says no), else as the title made it.
+        // The parts are as many as the render size's groups take, with no
+        // bound of ours (`crate::indirect::parts`); the clamp cuts only a
+        // dimension past what the host runs, or x past what the parts hold,
+        // and runs a record of all ones empty (counted, `crate::indirect`).
         let based = if kind == DISPATCH && max == 1 && count.is_none() {
             group_base(p)
         } else {
@@ -7545,6 +7586,15 @@ fn split_report(frames: f64) {
         cpu + writer + screen + unread,
         by.len(),
         most.join(", "),
+    );
+    // The cuts at the host's limit of groups in a dimension (not drops), and the records of all ones
+    // that ran empty, since the start.
+    tracing::debug!(
+        "  cuts at D3D12's limit of 65,535 groups in a dimension, and records of all ones run empty, since the \
+         start: indirect records cut {}, indirect records of all ones {}, direct dispatches cut {}",
+        crate::indirect::CUT[0].load(Ordering::Relaxed),
+        crate::indirect::CUT[1].load(Ordering::Relaxed),
+        DISPATCH_CUT.load(Ordering::Relaxed),
     );
     let asked = &crate::indirect::EXEMPT_ASKED;
     let [over, largest, tag] = [0, 1, 2].map(|i| asked[i].swap(0, Ordering::Relaxed));

@@ -449,9 +449,6 @@ pub struct App {
     game: GameExe,
     /// Where the Game page is to go next, once drawn.
     goto: Option<Goto>,
-    /// A first start on an NVIDIA card still waits for its DLSS upscaler default (DLSS or the
-    /// card's suggestion may not be here yet: the first start offers to download them).
-    nv_default_pending: bool,
     /// The frame-rate cap's field is shown even when the cap is one of the chips (Custom clicked).
     rate_custom: bool,
     has_nvidia: bool,
@@ -620,7 +617,6 @@ impl App {
             setup_at: None,
             game: GameExe::Missing,
             goto: None,
-            nv_default_pending: first_open && has_nvidia,
             rate_custom: false,
             has_nvidia,
             has_intel_mfg: system::has_intel_mfg(),
@@ -1073,21 +1069,6 @@ impl App {
         if note.is_empty() { "" } else { text_in(self.lang, &format!("{note}_more")).unwrap_or("") }
     }
 
-    /// A first start on an NVIDIA card that has DLSS: the upscaler begins as the suggestion's DLSS
-    /// mode, not FSR native (the default made for every card). Tried when the card has been read
-    /// and when downloads end (the DLSS DLL may be what it waited for); done once, and never over a
-    /// choice already made ([`system::first_upscaler`]).
-    fn nvidia_default(&mut self) {
-        if !self.nv_default_pending {
-            return;
-        }
-        let Some(hw) = &self.hw else { return };
-        if let Some(upscaler) = system::first_upscaler(hw, self.has_nvidia, play::has_dlss(self.root.layer.as_ref()), self.s.get("upscaler")) {
-            self.s.set("upscaler", upscaler);
-            self.nv_default_pending = false;
-        }
-    }
-
     fn start_check(&mut self) {
         if !self.root.packaged {
             self.check = Check::Dev;
@@ -1454,7 +1435,8 @@ impl App {
             "ds_triggers" => vec![("auto".into(), t("v_auto")), ("on".into(), t("v_on")), ("off".into(), t("v_off"))],
             "upscaler" => {
                 // The sizes have one name each, FSR's here: for the default upscaler (DLSS where the card
-                // has it, else FSR) and FidelityFX Direct with their own name in its place.
+                // has it, else FSR) and FidelityFX Direct with their own name in its place. An explicit
+                // DLSS choice is a user override, so its label says so.
                 let sized = |by: &str, name: &str| {
                     play::MODES.map(|m| (format!("{by} {m}"), self.t(&format!("v_fsr_{}", m.replace(' ', "_"))).replacen("FSR", name, 1)))
                 };
@@ -1463,7 +1445,7 @@ impl App {
                 if self.has_nvidia {
                     for m in play::MODES {
                         let key = format!("v_dlss_{}", m.replace(' ', "_"));
-                        v.push((format!("dlss {m}"), self.t(&key).to_owned()));
+                        v.push((format!("dlss {m}"), format!("{} (user override)", self.t(&key))));
                     }
                 }
                 v.extend(sized("fsr", "FSR"));
@@ -1871,7 +1853,6 @@ impl App {
         {
             self.hw = Some(hw);
             self.hw_rx = None;
-            self.nvidia_default();
             if self.reco_pending_first {
                 self.reco_pending_first = false;
                 self.s.set("reco_version", system::RECO_VERSION);
@@ -1953,7 +1934,6 @@ impl App {
                     self.say(format!("Download failed:\n{e}"), Kind::Error);
                 }
                 (Some(Work::Deps(_)), Ok(lines)) => {
-                    self.nvidia_default();
                     self.refresh_setup();
                     self.say(fmt(self.t("m_deps_done"), &[&lines.join("
 ")]), Kind::Info);
@@ -2443,21 +2423,12 @@ impl App {
         crate::profiles::label(self.s.get("console"))
     }
 
-    /// Applies the profile's preset hooks. Gate-violation hooks are applied only for Performance
-    /// with the explicit override ON; every profile keeps `allow_gate_violations` off by default.
+    /// Applies the profile's preset hooks.
     fn apply_profile_hooks(&mut self, id: &str) {
         let Some(def) = crate::profiles::get(id) else { return };
-        if def.id != "performance" {
-            self.s.set("allow_gate_violations", "off");
-        }
         let was_ultra = self.s.on("quality_ultra");
         for &(key, value) in def.hooks {
             self.s.set(key, value);
-        }
-        if def.id == "performance" && self.s.on("allow_gate_violations") {
-            for &(key, value) in def.gate_violation_hooks {
-                self.s.set(key, value);
-            }
         }
         if was_ultra && !self.s.on("quality_ultra") {
             self.ultra_back();
@@ -2468,35 +2439,6 @@ impl App {
     fn set_profile(&mut self, id: &str) {
         self.s.set("console", id);
         self.apply_profile_hooks(id);
-    }
-
-    /// Shows the explicit Allow Gate Violations override (default OFF). It only applies to the
-    /// Performance profile; on other profiles it stays visibly disabled/off.
-    fn profile_card(&mut self, ui: &mut egui::Ui) {
-        let id = self.s.get("console").to_owned();
-        let performance = id == "performance";
-        if !performance && self.s.on("allow_gate_violations") {
-            self.s.set("allow_gate_violations", "off");
-        }
-        let mut allow = self.s.on("allow_gate_violations");
-        let desc = "Default: Off. Only applies when Profile = Performance (auto-cleared otherwise). Applies Performance preset hooks (1280x720, FSR ultra performance, priority) and tags the session gate_violations=true (non-parity). Does not disable or relax shader loops, pipeline waits, or G1-G4 runtime gates.";
-        let (on_word, off_word) = (self.t("on").to_owned(), self.t("off").to_owned());
-        card_why(ui, "Allow Gate Violations", desc, "", "", performance, 190.0, |ui| {
-            toggle(ui, &mut allow, &on_word, &off_word);
-        });
-        if allow != self.s.on("allow_gate_violations") {
-            self.s.set("allow_gate_violations", if allow { "on" } else { "off" });
-            if performance {
-                self.apply_profile_hooks(&id);
-            }
-        }
-        if allow && performance {
-            banner(
-                ui,
-                "Warning: Allow Gate Violations is ON - session tag: gate_violations=true (non-parity). Applies Performance preset hooks only (1280x720, FSR ultra performance, priority); does not disable or relax shader loops, pipeline waits, or G1-G4 runtime gates.",
-                true,
-            );
-        }
     }
 
     /// The Console profile picker with a subtitle that follows the active profile.
@@ -2807,12 +2749,11 @@ impl App {
         }
     }
 
-    /// Advanced tab, the game's part: the console profile and its gates, the start, and the experimental,
+    /// Advanced tab, the game's part: the console profile, the start, and the experimental,
     /// processor and diagnostics switches; F10's own follow.
     fn settings_advanced(&mut self, ui: &mut egui::Ui) {
         head(ui, "Profiles", true);
         self.console_picker_card(ui);
-        self.profile_card(ui);
         self.toggle_card(ui, "skip_intro", "skip_intro", "skip_intro_note", true);
         self.page_advanced(ui);
     }
@@ -3721,6 +3662,9 @@ impl App {
             banner(ui, self.t("native_series_s"), true);
         } else if !up.ends_with(" native") && up != "game taa" {
             banner(ui, self.t("upscaling_note"), false);
+        }
+        if up.starts_with("dlss ") {
+            banner(ui, "User override: an explicit DLSS choice differs from the console default (Default).", true);
         }
     }
 
@@ -4922,27 +4866,57 @@ mod tests {
     }
 
     #[test]
-    fn a_first_start_on_nvidia_with_dlss_begins_on_dlss_and_keeps_a_choice_made() {
+    fn a_first_start_on_rtx_with_dlss_keeps_upscaler_default_and_a_choice_made() {
         let dir = folder("nvidia", true, true);
         std::fs::create_dir_all(dir.join("bin").join("dlss")).unwrap();
         std::fs::write(dir.join("bin").join("dlss").join("nvngx_dlss.dll"), b"x").unwrap();
-        let (mut app, _ctx) = app_in(&dir);
+        let (mut app, ctx) = app_in(&dir);
         app.has_nvidia = true;
         app.hw = Some(Hardware { gpu: "NVIDIA GeForce RTX 5070".into(), vram_gb: 12.0, screen_w: 2560, screen_h: 1440, hz: 240, ram_gb: 32.0, pagefile_total_gb: 48.0, pagefile_avail_gb: 40.0, driver: None, rebar: None, bar: None, bar_none: false });
-        // Not a first start: the saved choice (here the default) stays.
-        app.nv_default_pending = false;
-        app.nvidia_default();
+        assert!(play::has_dlss(app.root.layer.as_ref()));
+        // The shipped default stays `default` on an RTX card with its DLSS DLL present, through
+        // startup frames as well.
         assert_eq!(app.s.get("upscaler"), "default");
-        // A first start: the suggestion's DLSS mode, once.
-        app.nv_default_pending = true;
-        app.nvidia_default();
+        frames(&mut app, &ctx, 4);
+        assert_eq!(app.s.get("upscaler"), "default");
+        // An explicit user choice, DLSS or another family, is kept as chosen.
+        app.s.set("upscaler", "dlss quality");
+        frames(&mut app, &ctx, 4);
         assert_eq!(app.s.get("upscaler"), "dlss quality");
-        assert!(!app.nv_default_pending);
-        // A choice already made is never taken over.
-        app.nv_default_pending = true;
         app.s.set("upscaler", "fsr balanced");
-        app.nvidia_default();
+        frames(&mut app, &ctx, 4);
         assert_eq!(app.s.get("upscaler"), "fsr balanced");
+        // Explicit DLSS modes are labelled in the picker as a user override; default is not.
+        let (values, labels) = app.choices("upscaler");
+        let label = |v: &str| labels[values.iter().position(|x| x == v).unwrap()].as_str();
+        assert_eq!(label("default"), "Default");
+        assert!(label("default quality").contains("Default") && !label("default quality").contains("user override"));
+        assert!(label("dlss quality").contains("user override"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_legacy_gate_violation_flag_loads_and_has_no_effect() {
+        let dir = folder("legacy-gate", true, true);
+        let ini = dir.join("launcher.ini");
+        let mut text = std::fs::read_to_string(&ini).unwrap();
+        text.push_str("console = performance\r\nallow_gate_violations = on\r\nresolution = 2560x1440\r\nupscaler = dlss quality\r\nframe_rate = 120\r\n");
+        std::fs::write(&ini, text).unwrap();
+        let (mut app, ctx) = app_in(&dir);
+        // The old file still loads, with its other explicit choices kept.
+        assert_eq!(app.s.get("console"), "performance");
+        assert_eq!(app.s.get("resolution"), "2560x1440");
+        assert_eq!(app.s.get("upscaler"), "dlss quality");
+        assert_eq!(app.s.get("frame_rate"), "120");
+        // The checkbox is never shown, and selecting Performance applies only its regular preset.
+        app.page = ADVANCED;
+        app.adv_launcher = false;
+        let drawn = cards(&mut app, &ctx, 1100.0);
+        assert!(!drawn.iter().any(|d| d.title == "Allow Gate Violations"));
+        app.set_profile("performance");
+        assert_eq!(app.s.get("resolution"), "1920x1080");
+        assert_eq!(app.s.get("upscaler"), "fsr performance");
+        assert!(!app.s.on("priority"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

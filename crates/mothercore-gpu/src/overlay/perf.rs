@@ -258,27 +258,107 @@ fn session(t: u32) -> u32 {
     t / 3
 }
 
+/// Whether a frame-generation rate is counted from frames actually shown, or
+/// figured from the title's rate and a multiplier. Only [`ShownRate::Exact`]
+/// may be shown as a plain count; a [`ShownRate::Estimated`] one is labelled
+/// as such wherever it is shown ([`shown_text`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ShownRate {
+    /// Counted from a monotonic total of frames actually shown, over the
+    /// same while as the title's rate.
+    Exact,
+    /// The title's rate times the last reported (or configured) multiplier:
+    /// no total of frames shown is available on this path, so the product
+    /// is an estimate, never presented as a count.
+    Estimated,
+}
+
+/// Who presents the generated pictures now, hence whose monotonic total (if
+/// any) the exact rate is counted from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum GenerationSource {
+    /// This layer presents every picture itself: the overlay's presents
+    /// count ([`presents`]) is the exact total.
+    Layer,
+    /// AMD's swap chain presents them: its callback count
+    /// (`crate::fsrfg::shown_total`) is the exact total.
+    FsrProxy,
+    /// Streamline presents them: DLSS-G's per-present account, accumulated
+    /// (`crate::slfg::shown_total`), is the exact total of its presents.
+    Streamline,
+    /// Intel's swap chain presents them: its status after each present,
+    /// accumulated (`crate::xefg::shown_total`), is the exact total.
+    Xess,
+}
+
 /// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
-/// AMD's (one added to each), and whether Streamline presents the generated frames (our presents
-/// then count only the title's).
-pub(super) fn generation() -> (u32, &'static str, bool, bool) {
-    // Intel's swap chain (`crate::xefg`) shows this many pictures for each the layer presents.
+/// AMD's (one added to each), who presents the generated frames, and whether
+/// a rate made from them is counted or estimated. Our presents count only the
+/// title's own pictures under Streamline, XeSS and AMD's swap chain; on those
+/// paths the exact rate comes from that presenter's own total, where it has
+/// one.
+pub(super) fn generation() -> (u32, &'static str, bool, GenerationSource, ShownRate) {
+    // Intel's swap chain (`crate::xefg`) shows this many pictures for each the layer presents,
+    // and says after each present how many it showed.
     if let Some((_, shown)) = crate::xefg::status() {
-        return (shown, "XeSS", false, true);
+        return (shown, "XeSS", false, GenerationSource::Xess, ShownRate::Exact);
     }
     if crate::slfg::live() {
         let n = crate::slfg::shown_per_frame();
-        return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };
+        // DLSS-G's count is its own account of its presents; with OptiScaler
+        // beside the title the generated frames are its generator's, and
+        // that count is not theirs (`crate::slfg`'s refused comment), so the
+        // screen rate from it is not exact then.
+        let kind = if crate::mfg::optiscaler().is_some() { ShownRate::Estimated } else { ShownRate::Exact };
+        return if n > 1 {
+            (n, "DLSS", false, GenerationSource::Streamline, kind)
+        } else {
+            (0, "", false, GenerationSource::Streamline, ShownRate::Exact)
+        };
     }
     match crate::dlssfg::running() {
-        Some(g) => (
-            crate::dlssfg::generated_each() + 1,
-            g.name(),
-            matches!(g, crate::dlssfg::Generator::Fsr | crate::dlssfg::Generator::Ditto),
-            false,
-        ),
-        None => (0, "", false, false),
+        Some(g) => {
+            let amd = matches!(g, crate::dlssfg::Generator::Fsr | crate::dlssfg::Generator::Ditto);
+            // Under AMD's swap chain only the title's own pictures are presented by the layer;
+            // AMD's shows the generated ones besides, and counts every one it shows.
+            let source = if g == crate::dlssfg::Generator::Fsr && crate::fsrfg::proxy() {
+                GenerationSource::FsrProxy
+            } else {
+                GenerationSource::Layer
+            };
+            (crate::dlssfg::generated_each() + 1, g.name(), amd, source, ShownRate::Exact)
+        }
+        None => (0, "", false, GenerationSource::Layer, ShownRate::Exact),
     }
+}
+
+/// The rate between two readings of a monotonic total: the count's rise over
+/// the time between them. `None` at the first reading there is both of (one
+/// sample, or the same instant), and where the total went backwards (made
+/// anew, or reset): the caller takes that reading as its new baseline and
+/// shows nothing until the next pair, rather than a rate over a negative or
+/// stale stretch.
+fn rate_between(first: (std::time::Instant, u64), second: (std::time::Instant, u64)) -> Option<f64> {
+    let secs = second.0.duration_since(first.0).as_secs_f64();
+    if secs <= 0.0 || second.1 < first.1 {
+        return None;
+    }
+    Some((second.1 - first.1) as f64 / secs)
+}
+
+/// A shown rate as it is written: a plain count when it was counted, with an
+/// `est.` suffix when it was figured from a multiplier.
+pub(super) fn shown_text(rate: f64, kind: ShownRate) -> String {
+    match kind {
+        ShownRate::Exact => format!("{rate:.0}"),
+        ShownRate::Estimated => format!("{rate:.0} est."),
+    }
+}
+
+/// Generated pictures dropped, as written: the layer's own count where it
+/// has one (a real 0 included), `N/A` where its SDK gives no drop count.
+pub(super) fn dropped_text(dropped: Option<u64>) -> String {
+    dropped.map_or_else(|| "N/A".to_owned(), |n| n.to_string())
 }
 
 /// A size as 16 bits of width over 16 of height (a side of up to 65,535).
@@ -433,6 +513,36 @@ fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
 }
 
 #[test]
+fn a_rate_is_the_totals_rise_over_the_time_between_two_readings() {
+    use std::time::{Duration, Instant};
+    let t0 = Instant::now();
+    // 240 pictures in the second between the readings: 240 a second.
+    assert_eq!(rate_between((t0, 100), (t0 + Duration::from_secs(1), 340)), Some(240.0));
+    // Nothing shown in the while: a real 0 a second, not none.
+    assert_eq!(rate_between((t0, 340), (t0 + Duration::from_millis(500), 340)), Some(0.0));
+    // One reading only (the same instant twice): no rate yet.
+    assert_eq!(rate_between((t0, 340), (t0, 340)), None);
+    // The total went backwards (made anew, or reset): no rate over it; the
+    // later reading is the caller's new baseline.
+    assert_eq!(rate_between((t0, 340), (t0 + Duration::from_secs(1), 12)), None);
+    // And from that baseline on, a rate again.
+    assert_eq!(rate_between((t0 + Duration::from_secs(1), 12), (t0 + Duration::from_secs(2), 132)), Some(120.0));
+}
+
+#[test]
+fn only_a_counted_rate_is_written_without_est() {
+    assert_eq!(shown_text(120.0, ShownRate::Exact), "120");
+    assert_eq!(shown_text(120.0, ShownRate::Estimated), "120 est.");
+}
+
+#[test]
+fn no_drop_count_is_na_but_a_real_zero_is_zero() {
+    assert_eq!(dropped_text(None), "N/A");
+    assert_eq!(dropped_text(Some(0)), "0");
+    assert_eq!(dropped_text(Some(7)), "7");
+}
+
+#[test]
 fn render_scale_is_the_square_root_of_the_area_ratio() {
     // 1440p into a 2560x1360 windowed back buffer: wider by area, 103%.
     assert_eq!(render_scale_percent([2560, 1440], [2560, 1360]), Some(103));
@@ -485,6 +595,19 @@ mod sampler {
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
+        /// AMD's swap chain's shown total (`crate::fsrfg::shown_total`) at
+        /// the last refreshes, oldest first: the exact rate under it.
+        fsr_shown: VecDeque<(Instant, u64)>,
+        /// Streamline's shown total (`crate::slfg::shown_total`) at the last
+        /// refreshes, oldest first: the exact rate under it.
+        sl_shown: VecDeque<(Instant, u64)>,
+        /// XeSS's shown total (`crate::xefg::shown_total`), likewise.
+        xe_shown: VecDeque<(Instant, u64)>,
+        /// Who presented the generated pictures at the last refresh: the
+        /// samples above are cleared when it changes (frame generation
+        /// switched, the swap chain made anew), so no rate is figured over
+        /// a stretch spanning the change.
+        shown_source: Option<super::GenerationSource>,
         /// The widest the panel was made while it shows: it does not
         /// narrow again as a row comes and goes or a figure loses a digit,
         /// which would move every value at the refresh.
@@ -525,6 +648,10 @@ mod sampler {
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                fsr_shown: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                sl_shown: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                xe_shown: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                shown_source: None,
                 columns: COLUMNS,
             });
         }
@@ -546,9 +673,31 @@ mod sampler {
             return;
         }
         s.refreshed = Some(now);
+        let source = super::generation().3;
+        if s.shown_source != Some(source) {
+            s.shown_source = Some(source);
+            s.presents.clear();
+            s.fsr_shown.clear();
+            s.sl_shown.clear();
+            s.xe_shown.clear();
+        }
         s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
+        }
+        // The other presenters' monotonic totals, sampled at the same
+        // refreshes (loads only: each total is left to its owner's count).
+        s.fsr_shown.push_back((now, crate::fsrfg::shown_total()));
+        if s.fsr_shown.len() > PRESENT_SAMPLES {
+            s.fsr_shown.pop_front();
+        }
+        s.sl_shown.push_back((now, crate::slfg::shown_total()));
+        if s.sl_shown.len() > PRESENT_SAMPLES {
+            s.sl_shown.pop_front();
+        }
+        s.xe_shown.push_back((now, crate::xefg::shown_total()));
+        if s.xe_shown.len() > PRESENT_SAMPLES {
+            s.xe_shown.pop_front();
         }
         let snap = s.medium_snapshot();
         match super::style() {
@@ -576,6 +725,16 @@ mod sampler {
         Row {
             band: Band::Plain,
             spans: vec![span(0, label, Tone::Dim), right(value, tone)],
+        }
+    }
+
+    /// The rate between the oldest and newest of a monotonic total's
+    /// samples: none until there are two (the panel just opened, or the
+    /// total made anew), never a stale stretch's.
+    fn rate_of(samples: &VecDeque<(Instant, u64)>) -> Option<f64> {
+        match (samples.front(), samples.back()) {
+            (Some(&first), Some(&second)) => super::rate_between(first, second),
+            _ => None,
         }
     }
 
@@ -685,19 +844,22 @@ mod sampler {
             }
             let fps = if n > 0 { f64::from(n) * 1000.0 / f64::from(sum.max(0.001)) } else { 0.0 };
             let frame_ms = if n > 0 { f64::from(sum) / f64::from(n) } else { 0.0 };
-            let (each, _, _, streamline) = super::generation();
+            let (each, _, _, source, kind) = super::generation();
             let shown_fps = if each <= 1 || n == 0 {
                 None
-            } else if streamline {
-                Some(fps * f64::from(each))
             } else {
-                match (self.presents.front(), self.presents.back()) {
-                    (Some(&(t0, c0)), Some(&(t1, c1))) if t1 > t0 => {
-                        let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
-                        let amd = crate::fsrfg::proxy() && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr);
-                        Some(if amd { rate * f64::from(each) } else { rate })
-                    }
-                    _ => None,
+                use super::{GenerationSource, ShownRate};
+                match (source, kind) {
+                    // Counted from the presenter's own monotonic total, over
+                    // the same samples as the title's presents.
+                    (GenerationSource::FsrProxy, _) => rate_of(&self.fsr_shown),
+                    (GenerationSource::Streamline, ShownRate::Exact) => rate_of(&self.sl_shown),
+                    (GenerationSource::Xess, _) => rate_of(&self.xe_shown),
+                    (GenerationSource::Layer, _) => rate_of(&self.presents),
+                    // No total of frames shown reaches us (Streamline with
+                    // OptiScaler): the title's rate times the multiplier,
+                    // which the panel labels an estimate.
+                    _ => Some(fps * f64::from(each)),
                 }
             };
             let low1_fps = super::frame_lows(self.minute.iter().copied()).map_or(0.0, |[one, _, _]| 1000.0 / f64::from(one.max(0.001)));
@@ -752,6 +914,8 @@ mod sampler {
             super::super::painted::medium::MediumSnapshot {
                 fps,
                 shown_fps,
+                shown_estimated: kind == super::ShownRate::Estimated,
+                fg_dropped: crate::dlssfg::dropped_generated(),
                 frame_ms,
                 low1_fps,
                 series_s: crate::console::current() == crate::console::Console::SeriesS,
@@ -801,21 +965,21 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
-            let (each, _, _, streamline) = super::generation();
-            let shown = if streamline {
-                // (Streamline presents the generated frames itself: the title's rate times them.)
-                (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each))
+            let (each, _, _, source, kind) = super::generation();
+            let title_fps = if sum > 0.0 { f64::from(n) * 1000.0 / f64::from(sum) } else { 0.0 };
+            let shown = if each <= 1 || n == 0 {
+                None
             } else {
-                match (self.presents.front(), self.presents.back()) {
-                    (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
-                        let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
-                        // Under AMD's swap chain only the title's own pictures are presented by
-                        // the layer; the swap chain shows the generated ones besides
-                        // (`crate::fsrfg::proxy`).
-                        let amd = crate::fsrfg::proxy() && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr);
-                        Some(if amd { rate * f64::from(each) } else { rate })
-                    }
-                    _ => None,
+                use super::{GenerationSource, ShownRate};
+                match (source, kind) {
+                    // Counted from the presenter's own monotonic total.
+                    (GenerationSource::FsrProxy, _) => rate_of(&self.fsr_shown),
+                    (GenerationSource::Streamline, ShownRate::Exact) => rate_of(&self.sl_shown),
+                    (GenerationSource::Xess, _) => rate_of(&self.xe_shown),
+                    (GenerationSource::Layer, _) => rate_of(&self.presents),
+                    // No total reaches us: the title's rate times the
+                    // multiplier, labelled estimated below.
+                    _ => Some(title_fps * f64::from(each)),
                 }
             };
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
@@ -825,7 +989,7 @@ mod sampler {
                 let mut after = rate.chars().count() as u16 * 2 + 1;
                 head.push(span(0, rate, Tone::Fixed));
                 if let Some(shown) = shown {
-                    let shown = format!("({shown:.0})");
+                    let shown = format!("({})", super::shown_text(shown, kind));
                     let width = shown.chars().count() as u16;
                     head.push(span(after, shown, Tone::Rgb(GENERATED)));
                     after += width + 1;
@@ -954,6 +1118,11 @@ mod sampler {
                 upscaler = format!("{upscaler} + {generator} {} x{each}", text("perf.frame_gen"));
             }
             rows.push(line(text("perf.upscaler"), upscaler, Tone::Value));
+            if each > 1 {
+                // The layer's own let-go count, or N/A where its SDK gives
+                // no drop count (Streamline, XeSS, AMD's swap chain).
+                rows.push(line("FG DROPPED", super::dropped_text(crate::dlssfg::dropped_generated()), Tone::Value));
+            }
             if let Some([game, used, total]) = super::ram() {
                 let detail = mothercore_core::i18n::format(
                     "perf.ram_detail",

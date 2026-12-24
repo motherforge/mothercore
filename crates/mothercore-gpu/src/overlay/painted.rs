@@ -52,6 +52,11 @@ struct Recorder {
     minute: VecDeque<(f64, f32)>,
     /// The presents' count and the time at the last paint, and the title's frames since.
     counts: (u64, f64, u32),
+    /// AMD's swap chain's, Streamline's and XeSS's shown totals at the last paint:
+    /// each reader's own last-seen of a monotonic total nobody takes.
+    fsr_seen: u64,
+    sl_seen: u64,
+    xe_seen: u64,
     last_paint: f64,
     /// When the last frame was noted.
     last_frame: Option<Instant>,
@@ -72,6 +77,9 @@ pub(super) fn frame(presents: u64) {
         start: Instant::now(),
         minute: VecDeque::new(),
         counts: (presents, 0.0, 0),
+        fsr_seen: crate::fsrfg::shown_total(),
+        sl_seen: crate::slfg::shown_total(),
+        xe_seen: crate::xefg::shown_total(),
         last_paint: -1e9,
         last_frame: None,
         to_paint: painter(),
@@ -126,21 +134,43 @@ impl Recorder {
         let screen = (presents - presents0) as f64 / secs;
         self.counts = (presents, now, 0);
         let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
-        let (times, _, amd, streamline) = super::perf::generation();
+        let (times, _, amd, source, kind) = super::perf::generation();
+        use super::perf::{GenerationSource, ShownRate};
+        // This paint's readings of the other presenters' monotonic totals,
+        // taken as the new baselines whatever the source now is: a total
+        // that went backwards (made anew) saturates to no rise this paint,
+        // and the next counts from here.
+        let fsr_now = crate::fsrfg::shown_total();
+        let fsr_shown = fsr_now.saturating_sub(self.fsr_seen);
+        self.fsr_seen = fsr_now;
+        let sl_now = crate::slfg::shown_total();
+        let sl_shown = sl_now.saturating_sub(self.sl_seen);
+        self.sl_seen = sl_now;
+        let xe_now = crate::xefg::shown_total();
+        let xe_shown = xe_now.saturating_sub(self.xe_seen);
+        self.xe_seen = xe_now;
         let (_, height) = output();
         Snapshot {
             fps: title,
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
             low1_fps: lows.map_or(0.0, |[ms, _, _]| 1000.0 / f64::from(ms)),
             generation: (times, amd),
-            // (Through Streamline our presents are the title's: the generated ones are its own.)
-            screen_fps: if times > 1 && streamline {
-                title * f64::from(times)
-            } else if times > 1 {
-                screen
-            } else {
+            // Counted from the presenter's own total where it has one
+            // (AMD's swap chain, Streamline, XeSS, this layer's presents);
+            // with OptiScaler beside Streamline none does: the title's rate
+            // times the multiplier, which the panel labels an estimate.
+            screen_fps: if times <= 1 {
                 title
+            } else {
+                match (source, kind) {
+                    (GenerationSource::FsrProxy, _) => fsr_shown as f64 / secs,
+                    (GenerationSource::Streamline, ShownRate::Exact) => sl_shown as f64 / secs,
+                    (GenerationSource::Xess, _) => xe_shown as f64 / secs,
+                    (GenerationSource::Layer, _) => screen,
+                    _ => title * f64::from(times),
+                }
             },
+            screen_estimated: times > 1 && kind == ShownRate::Estimated,
             counted: lows.is_some(),
 
             height,
@@ -253,6 +283,9 @@ mod tests {
             start: Instant::now(),
             minute: (0..frames).map(|i| (i as f64, 10.0)).collect(),
             counts: (0, 0.0, 0),
+            fsr_seen: 0,
+            sl_seen: 0,
+            xe_seen: 0,
             last_paint: -1e9,
             last_frame: None,
             to_paint,
@@ -291,6 +324,7 @@ mod tests {
                 low1_fps: 56.0,
                 generation: (2, false),
                 screen_fps: 120.0,
+                screen_estimated: false,
                 counted: true,
                 height: h,
             };

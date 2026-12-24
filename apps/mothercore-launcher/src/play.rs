@@ -175,13 +175,9 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     file.push(("first_person", s.get("first_person").into()));
     // V-Sync: the F10 menu's own switch (each present waits for the screen's refresh).
     file.push(("vsync", s.get("vsync").into()));
-    // Shared launcher/F10/runtime schema in `settings.ini` (`[layer]`): profile, gate override,
+    // Shared launcher/F10/runtime schema in `settings.ini` (`[layer]`): profile,
     // overlay mode (Full=classic, Medium=wide, Small=mini) and whether the panel shows at start.
     file.push(("profile", s.get("console").into()));
-    file.push((
-        "allow_gate_violations",
-        if s.get("console") == "performance" && s.on("allow_gate_violations") { "on" } else { "off" }.into(),
-    ));
     file.push(("overlay_style", overlay_style_of(s.get("overlay_style")).into()));
     file.push(("perf_overlay", if s.on("perf_panel") { "1" } else { "0" }.into()));
     let menu_style = match s.get("menu_style") {
@@ -339,9 +335,6 @@ pub fn f10_changes(before: &str, settings: &str, menu: &str, controls: &str, dls
         if let Some(p) = crate::play::normalize_profile(&v) {
             out.push(("console", p.to_owned()));
         }
-    }
-    if let Some(v) = st("allow_gate_violations") {
-        out.push(("allow_gate_violations", if matches!(v.as_str(), "on" | "1" | "true" | "yes") { "on".into() } else { "off".into() }));
     }
     if let Some(v) = st("overlay_style").or_else(|| mn("overlay_style")) {
         out.push(("overlay_style", overlay_style_of(&v).into()));
@@ -795,7 +788,6 @@ pub fn set_ini_values(path: &Path, values: &Values) -> std::io::Result<()> {
 /// `texture_upgrades_a_frame` is the title's own option, with no variable).
 const FILE_VARIABLES: &[(&str, &str)] = &[
     ("profile", "MOTHERCORE_PROFILE"),
-    ("allow_gate_violations", "MOTHERCORE_ALLOW_GATE_VIOLATIONS"),
     ("overlay_style", "MOTHERCORE_OVERLAY_STYLE"),
     ("menu_style", "MOTHERCORE_MENU_STYLE"),
     ("style", "MOTHERCORE_MENU_STYLE"),
@@ -831,9 +823,7 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     let bin = &layer.bin;
     set(&mut e, "MOTHERCORE_GAME_DIR", s.get("game_dir").trim().to_owned());
     let profile = s.get("console").trim().to_ascii_lowercase();
-    set(&mut e, "MOTHERCORE_PROFILE", profile.clone());
-    let gate_override = profile == "performance" && s.on("allow_gate_violations");
-    set(&mut e, "MOTHERCORE_ALLOW_GATE_VIOLATIONS", if gate_override { "1" } else { "0" }.to_owned());
+    set(&mut e, "MOTHERCORE_PROFILE", profile);
     set(&mut e, "MOTHERCORE_DATA_DIR", layer.home.join("data").display().to_string());
     set(&mut e, "MOTHERCORE_CACHE_DIR", crate::paths::cache_dir(&layer.home, s.get("cache_dir")).display().to_string());
     if let Some(r) = &layer.replace {
@@ -1973,23 +1963,38 @@ mod tests {
     }
 
     #[test]
-    fn profiles_pass_console_and_gate_override_stays_off_by_default() {
+    fn profiles_pass_console_and_never_set_a_gate_override() {
         let d = scratch("profiles");
         let mut s = Settings::default();
         s.set("console", "performance");
         let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
         let get = |e: &[(String, String)], k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str().to_owned());
         assert_eq!(get(&e, "MOTHERCORE_PROFILE").as_deref(), Some("performance"));
-        assert_eq!(get(&e, "MOTHERCORE_ALLOW_GATE_VIOLATIONS").as_deref(), Some("0"));
+        assert!(!e.iter().any(|(n, _)| n.eq_ignore_ascii_case("MOTHERCORE_ALLOW_GATE_VIOLATIONS")));
         assert_eq!(arguments(&s)[3..5], ["--console".to_owned(), "performance".to_owned()]);
-        s.set("allow_gate_violations", "on");
-        let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
-        assert_eq!(get(&e, "MOTHERCORE_ALLOW_GATE_VIOLATIONS").as_deref(), Some("1"));
-        // Non-performance profiles never activate the gate override even if the flag is on.
-        s.set("console", "ps5-pro");
-        let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
-        assert_eq!(get(&e, "MOTHERCORE_ALLOW_GATE_VIOLATIONS").as_deref(), Some("0"));
-        assert_eq!(arguments(&s)[3..5], ["--console".to_owned(), "ps5-pro".to_owned()]);
+        let (file, _) = menu_choices(&s, Some(&layer_in(&d, false, false)));
+        assert!(!file.iter().any(|(k, _)| *k == "allow_gate_violations"));
+        assert_eq!(file.iter().find(|(k, _)| *k == "profile").map(|(_, v)| v.as_str()), Some("performance"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_legacy_gate_violation_flag_has_no_effect() {
+        let d = scratch("legacy-gate");
+        let layer = layer_in(&d, true, false);
+        // A saved launcher file from before the checkbox was removed, with the flag on and other
+        // explicit choices alongside it.
+        let s = Settings::parse("console = performance\nallow_gate_violations = on\nresolution = 2560x1440\nupscaler = dlss quality\nframe_rate = 120\n");
+        assert_eq!(s.get("resolution"), "2560x1440");
+        assert_eq!(s.get("upscaler"), "dlss quality");
+        assert_eq!(s.get("frame_rate"), "120");
+        // No gate override reaches the runtime, by variable or by the game's settings file.
+        let e = environment(&s, &layer, true, "20260101-000000");
+        assert!(!e.iter().any(|(n, _)| n.eq_ignore_ascii_case("MOTHERCORE_ALLOW_GATE_VIOLATIONS")));
+        let (file, _) = menu_choices(&s, Some(&layer));
+        assert!(!file.iter().any(|(k, _)| *k == "allow_gate_violations"));
+        // An F10 file that still carries the flag is not fed back into the launcher.
+        assert_eq!(f10_changes("settings.profile = performance\n", "allow_gate_violations = on\n", "", "", true), Vec::<(&'static str, String)>::new());
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -128,7 +128,7 @@ pub(super) const NAV_LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.nav.advanced",
         &[
-            ("look.section.profile", &["+profile", "+allow_gate_violations"]),
+            ("look.section.profile", &["+profile"]),
             ("look.section.rendering", &["title_denoisers", "nvapi_cvv"]),
             ("look.section.compat", &["+mfg_unlocker", "+fg_backend"]),
             ("look.section.weather", &["weather_fix"]),
@@ -434,12 +434,6 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     }
                 }
             }
-            Some(&Item::Start(i))
-                if super::extra::STARTS[i].key == "allow_gate_violations"
-                    && super::extra::selected_profile(s) != "performance" =>
-            {
-                s.menu.note = Some(t("look.start.allow_gate_violations.restricted").to_owned());
-            }
             Some(&Item::Start(i)) if super::extra::STARTS[i].key == "graphics_preset" => {
                 if act & CONFIRM != 0 {
                     super::extra::toggle_performance_preset(s);
@@ -673,15 +667,12 @@ fn view(s: &mut State) -> View {
         t("look.menu_style.modern").to_owned(),
     ];
     let selected_profile = super::extra::selected_profile(s);
-    let selected_allow_gate = super::extra::start("allow_gate_violations").is_some_and(|i| {
-        super::extra::STARTS[i].values[super::extra::current(s, i)].0 == "1"
-    });
     let active_profile = mothercore_gpu::profile::current();
     let (badge_profile, badge_gate, badge_gate_ok, badge_next) = profile_badges(
         active_profile,
         mothercore_gpu::profile::allow_gate_violations(),
         selected_profile,
-        selected_allow_gate,
+        false,
     );
     let overlay_value = super::extra::start("overlay_style").map(|i| {
         super::extra::STARTS[i].values[super::extra::current(s, i)].0
@@ -779,14 +770,9 @@ fn view(s: &mut State) -> View {
                 Item::Start(i) => {
                     let o = &super::extra::STARTS[i];
                     let at = super::extra::selection(s, i);
-                    let fixed = super::extra::fixed(i)
-                        || (o.key == "allow_gate_violations" && selected_profile != "performance");
+                    let fixed = super::extra::fixed(i);
                     let pending = if o.key == "profile" {
                         o.values[at.index].0 != active_profile.id()
-                    } else if o.key == "allow_gate_violations" {
-                        let chosen = o.values[at.index].0 == "1" && selected_profile == "performance";
-                        chosen != (active_profile == mothercore_gpu::profile::Profile::Performance
-                            && mothercore_gpu::profile::allow_gate_violations())
                     } else {
                         false
                     };
@@ -912,13 +898,6 @@ fn view(s: &mut State) -> View {
             };
             if super::extra::fixed(i) {
                 notes.push(mothercore_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
-            }
-            if o.key == "allow_gate_violations" {
-                if super::extra::selected_profile(s) != "performance" {
-                    notes.push(t("look.start.allow_gate_violations.restricted").to_owned());
-                } else if at.selected(o.values.iter().position(|v| v.0 == "1").unwrap_or(0)) {
-                    notes.push(t("look.start.allow_gate_violations.warning").to_owned());
-                }
             }
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),

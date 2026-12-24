@@ -163,6 +163,14 @@ static PRESENTS: AtomicBool = AtomicBool::new(false);
 /// The frames shown to each of the title's while XeSS FG generates now (0: not generating).
 static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
+/// The pictures XeSS FG has presented since the start of the run, as its status after each
+/// present counts them (nothing is added where it reports none). Monotonic and never taken.
+static SHOWN_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// The pictures XeSS FG has presented so far (see [`SHOWN_TOTAL`]): the overlay's exact count.
+pub(crate) fn shown_total() -> u64 {
+    SHOWN_TOTAL.load(Relaxed)
+}
 
 /// For the overlay: XeSS FG's version and the multiplier while it generates.
 pub(crate) fn status() -> Option<(String, u32)> {
@@ -572,6 +580,7 @@ pub(crate) fn after_present() {
     }
     r.id = r.id.wrapping_add(1);
     r.meter.presented(status.frames_presented);
+    SHOWN_TOTAL.fetch_add(u64::from(status.frames_presented), Relaxed);
     // The next frame starts here on the presenting thread: XeLL's wait for it.
     sleep(api, r);
     if r.enabled && status.frame_gen_result < 0 {

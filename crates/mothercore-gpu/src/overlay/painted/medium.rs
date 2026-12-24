@@ -34,6 +34,10 @@ pub(crate) struct MediumSnapshot {
     /// Separate presented rate while frame generation actually outputs >1 frame
     /// per game frame (`None` when FG is off or SDK reports <= 1 frame).
     pub shown_fps: Option<f64>,
+    /// Whether `shown_fps` is figured from a multiplier rather than counted.
+    pub shown_estimated: bool,
+    /// Generated frames dropped since the start, where the active path counts them.
+    pub fg_dropped: Option<u64>,
     pub frame_ms: f64,
     /// The 1% low of the last minute's frames, in frames per second (0 before enough frames).
     pub low1_fps: f64,
@@ -199,7 +203,7 @@ pub(crate) fn paint(s: &MediumSnapshot) -> Canvas {
     // Only the FG presented-rate badge remains beside FPS; the active/compiling state lives in
     // the top-right header badge so it is never shown twice.
     if let (true, Some(shown)) = (s.counted, s.shown_fps) {
-        let pill_txt = format!("({shown:.0} FG)");
+        let pill_txt = if s.shown_estimated { format!("({shown:.0} FG est.)") } else { format!("({shown:.0} FG)") };
         let pill_x = unit_x + u_w + 8.0 * k;
         let pill_w = c.measure(9.0 * k, 600, &pill_txt) + 14.0 * k;
         c.fill_round_rect(pill_x, y + 4.0 * k, pill_w, 16.0 * k, 4.0 * k, EMERALD, 0.14);
@@ -378,7 +382,7 @@ pub(crate) fn paint(s: &MediumSnapshot) -> Canvas {
         parts.push("DLSS: ON".to_owned());
     }
     if s.shown_fps.is_some() {
-        parts.push("FG: ON".to_owned());
+        parts.push(format!("FG: ON, DROP {}", crate::overlay::perf::dropped_text(s.fg_dropped)));
     }
     if s.antilag_on {
         parts.push("ANTI-LAG 2: ON".to_owned());
@@ -388,7 +392,10 @@ pub(crate) fn paint(s: &MediumSnapshot) -> Canvas {
     } else {
         "PSO 0 active".to_owned()
     });
-    c.text(pad, foot_y, 9.5 * k, 600, O_CYAN, 0.72, Align::Left, &parts.join("  ·  "));
+    let foot = parts.join("  ·  ");
+    // (smaller where the frame-generation and compiling parts together pass the card's width)
+    let foot_size = 9.5 * k * (inner_w / c.measure(9.5 * k, 600, &foot).max(1.0)).min(1.0);
+    c.text(pad, foot_y, foot_size, 600, O_CYAN, 0.72, Align::Left, &foot);
 
     c
 }
@@ -403,7 +410,9 @@ mod tests {
     fn classic_hud_paints_at_1440p() {
         let s = MediumSnapshot {
             fps: 28.0,
-            shown_fps: None,
+            shown_fps: Some(56.0),
+            shown_estimated: true,
+            fg_dropped: None,
             frame_ms: 35.7,
             low1_fps: 9.0,
             series_s: false,

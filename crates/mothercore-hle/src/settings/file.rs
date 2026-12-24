@@ -130,7 +130,7 @@ impl File {
     }
 
     /// Sets a key in a named section in place, adding it under that section when it has no line
-    /// yet. Shared layer keys (`profile`, `allow_gate_violations`, `overlay_style`,
+    /// yet. Shared layer keys (`profile`, `overlay_style`,
     /// `perf_overlay`) live in `[layer]` of `settings.ini`.
     pub(super) fn set_section(&mut self, key: &str, value: &str, section_name: &str) {
         let line = format!("{key} = {}", written(value));
@@ -328,11 +328,6 @@ pub(super) fn default_text() -> String {
          ; Shared launcher/F10/runtime profile: default (series-x), series-x, series-s, ps5-pro, performance.\n\
          ; Takes effect at the next start.\n\
          profile = default\n\
-         \n\
-         ; Allow gate-violation preset hooks. Default default (off), off, on. Only applies when profile = performance (auto-cleared otherwise).\n\
-         ; Applies Performance preset hooks (1280x720, FSR ultra performance, priority) and tags the session gate_violations=true (non-parity).\n\
-         ; Does not disable or relax shader loops, pipeline waits, or G1-G4 runtime gates. Never enabled automatically. Takes effect at the next start.\n\
-         allow_gate_violations = default\n\
          \n\
          ; Performance overlay mode: default (classic/Full), classic (Full), wide (Medium), mini (Small).\n\
          ; Takes effect at the next start.\n\

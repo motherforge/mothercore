@@ -28,6 +28,9 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
     if s.generation.0 > 1 {
         parts.push(("FG".into(), 400, O_LABEL));
         parts.push((format!("{:.0}", s.screen_fps), 600, O_CYAN));
+        if s.screen_estimated {
+            parts.push(("est.".into(), 400, O_LABEL));
+        }
     }
     if panels::shows(Part::SmallDetail) {
         parts.push((format!("{:.1}", s.frame_ms), 600, O_CORAL));

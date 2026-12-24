@@ -852,6 +852,13 @@ static FG_STATUS: AtomicU32 = AtomicU32::new(0);
 static TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
+/// The pictures DLSS-G has presented since the start of the run, accumulated
+/// once per present from `num_frames_actually_presented` in [`after_present`]:
+/// that field is what DLSS-G actually presented for the present just made
+/// (the title's own picture included), not the configured
+/// `num_frames_to_generate`. Monotonic and never taken (swapped) by anyone;
+/// [`SHOWN`] above is the report's since-the-last-line count, taken there.
+static SHOWN_TOTAL: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 /// Presents in a row with frame generation on at which DLSS-G said it showed
 /// no generated frame ([`quiet_step`]).
@@ -1140,6 +1147,7 @@ pub(crate) fn after_present() {
         );
     }
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+    SHOWN_TOTAL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
         tracing::warn!(
@@ -1174,6 +1182,13 @@ pub(crate) fn resizing() {
 /// generated).
 pub fn shown_per_frame() -> u32 {
     if live() { FG_PER.load(Relaxed) } else { 1 }
+}
+
+/// The pictures DLSS-G has presented so far, accumulated once per present
+/// (see [`SHOWN_TOTAL`]): the overlay's exact presented count on this path,
+/// DLSS-G's own account of its presents.
+pub(crate) fn shown_total() -> u64 {
+    SHOWN_TOTAL.load(Relaxed)
 }
 
 /// For the layer's menu: what Streamline does, or why it does not.
@@ -1215,7 +1230,8 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     tracing::debug!(
-        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged, {} without inputs, {} frames shown by DLSS-G, status {:#x}",
+        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged, {} without inputs, {} frames shown by DLSS-G, \
+         generated pictures dropped N/A (DLSS-G gives no drop count), status {:#x}",
         presents as f64 / frames.max(1.0),
         TAGGED.swap(0, Relaxed),
         UNTAGGED.swap(0, Relaxed),

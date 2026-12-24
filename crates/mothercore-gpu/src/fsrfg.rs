@@ -270,6 +270,19 @@ pub(crate) fn proxy() -> bool {
     SWAP_CONTEXT.load(Relaxed) != 0
 }
 
+/// Every picture AMD's swap chain has shown, real and generated alike,
+/// counted in its present callback since the start of the run. Monotonic
+/// and never taken (swapped) by anyone: the 5 s logger in [`count_shown`]
+/// keeps its own count and last-seen, and the overlay keeps its own
+/// last-seen of this total, so neither steals from the other, and a swap
+/// chain made anew keeps counting from the same total.
+static SHOWN_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// The pictures AMD's swap chain has shown so far (see [`SHOWN_TOTAL`]).
+pub(crate) fn shown_total() -> u64 {
+    SHOWN_TOTAL.load(Relaxed)
+}
+
 /// Hands `swap_chain`, presenting on `queue`, to AMD's frame generation swap chain when it
 /// was asked for and the runtime has one. AMD's runtime does not wrap: it releases the swap
 /// chain it is given and makes a new one for the same window (FidelityFX SDK,
@@ -458,6 +471,8 @@ fn count_shown() {
 /// swap chain copies the picture as it is.
 unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut c_void) -> u32 {
     use windows::Win32::Graphics::Direct3D12::*;
+    // One atomic add on AMD's thread: the overlay's exact count ([`shown_total`]).
+    SHOWN_TOTAL.fetch_add(1, Relaxed);
     count_shown();
     let Some(host) = crate::host::host() else { return ffx::ERROR };
     // SAFETY: the runtime's description, live through the call.

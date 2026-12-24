@@ -4452,11 +4452,6 @@ unsafe fn node_name(node: &D3D12_AUTO_BREADCRUMB_NODE) -> Option<String> {
 /// budget buffers, a run late).
 static MESH_GROUPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// The indirect budget the lists spent since the last frame line (a run
-/// late, as [`MESH_GROUPS`]): the most one list's run spent, and the runs
-/// that spent all of it (their later records ran empty).
-static BUDGET_SPENT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
 /// What the clamp noted about the records it bounded (budget words 5 and
 /// 6, taken as [`MESH_GROUPS`] is): those whose counts it changed, and
 /// all.
@@ -14102,13 +14097,9 @@ impl HostList {
                 let (largest, all) = (words.add(1).read_volatile(), words.add(2).read_volatile());
                 MESH_GROUPS[0].fetch_max(u64::from(largest), Ordering::Relaxed);
                 MESH_GROUPS[1].fetch_add(u64::from(all), Ordering::Relaxed);
-                // Word 0: the budget the last run spent (with the card's
-                // copy, as the list's end copied it here).
-                let spent = u64::from(words.read_volatile());
-                BUDGET_SPENT[0].fetch_max(spent, Ordering::Relaxed);
-                if spent >= 1 << 27 {
-                    BUDGET_SPENT[1].fetch_add(1, Ordering::Relaxed);
-                }
+                // Words 3 and 4: records cut at the host's limit, and records the
+                // title had not filled (run empty).
+                crate::indirect::noted(words.add(3).read_volatile(), words.add(4).read_volatile());
                 for (k, note) in CLAMP_NOTES.iter().enumerate() {
                     note.fetch_add(u64::from(words.add(5 + k).read_volatile()), Ordering::Relaxed);
                 }
@@ -14193,7 +14184,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            // The budget spent too, for the frame line (`BUDGET_SPENT`).
+            // All the notes' words, for the frame line and the G4 line.
             self.list.CopyBufferRegion(mapped, 0, card, 0, 40);
             self.list.ResourceBarrier(&[transition(
                 card,
@@ -16162,18 +16153,15 @@ impl Meter {
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
-        let [spent, full] = [0, 1].map(|i| BUDGET_SPENT[i].swap(0, Ordering::Relaxed));
         tracing::debug!(
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame \
-             by records clamped for their own draw (alone or replayed); the most of a list's indirect budget one run spent {:.2}%, \
-             {full} runs spent all of it (their later records ran empty)",
-            spent as f64 * 100.0 / f64::from(1u32 << 27),
+             by records clamped for their own draw (alone or replayed)"
         );
         {
             let n = CLAMP_NOTES.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
             tracing::debug!(
                 "indirect records the clamp bounded per frame: for their own execution {:.1}, the counts of {:.2} of them \
-                 changed (bounds or budget)",
+                 changed (cut at the host's limit, or not filled)",
                 n[1],
                 n[0],
             );

@@ -1,12 +1,12 @@
 //! Indirect execution's arguments, bounded before the GPU reads them. The
 //! title's own compute passes write most of them; a pass we drop or
-//! translate wrongly leaves whatever the memory held, and a draw of four
-//! billion vertices or a dispatch past the host's limits runs until the
-//! host resets the display driver. So active records are copied and clamped
-//! on the GPU into a device-local scratch buffer, just before execution, by a
-//! compute shader of ours (HLSL compiled by the system's compiler; a 5.1
-//! shader with its root signature inside), leaving the title's argument and
-//! count buffers untouched.
+//! translate wrongly leaves whatever the memory held (a slot nothing wrote
+//! holds all ones), and a dispatch of billions of groups runs until the
+//! host resets the display driver. So active records are copied and
+//! bounded on the GPU into a device-local scratch buffer, just before
+//! execution, by a compute shader of ours (HLSL compiled by the system's
+//! compiler; a 5.1 shader with its root signature inside), leaving the
+//! title's argument and count buffers untouched.
 //!
 //! Each clamp of a recording writes a place of the list's scratch buffer
 //! of its own (`HostList::indirect_slot`), which stays in the common state
@@ -14,27 +14,47 @@
 //! clamp's read is the title's barrier to execute-indirect, widened to the
 //! clamp's compute read (`crate::barriers` `Read::widen`), and the clamp's
 //! write before the fetch one global barrier after it
-//! (`crate::barriers::Wait::ClampAfter`). The budget's words are touched
-//! by atomics only (in the source below), between clamps unordered. The
+//! (`crate::barriers::Wait::ClampAfter`). The notes' words are touched by
+//! atomics only (in the source below), between clamps unordered. The
 //! executions that read the scratch record no barrier of their own.
 //!
 //! When a count buffer is given, threads at or past `min(max, count)` return
-//! immediately without charging the list's budget or reading uninitialized
-//! tail slots. Each list has a budget (2^27 vertex instances or threads,
-//! groups counted as 64 threads, mesh groups as 128): active records past it
-//! run empty, saturating without 32-bit wraparound so a list of thousands of
-//! garbage records cannot run for seconds either.
+//! immediately without reading uninitialized tail slots.
 //!
-//! A draw record of 2^23 or more vertices or indices an instance, and a
-//! mesh record over 65,535 groups, is a slot the title has not filled (it
-//! leaves all ones there): such a record runs empty and charges nothing.
+//! The clamp runs the console's work: it keeps no budget of work and no
+//! bound of its own, and a record that can be work runs in full, every
+//! dimension kept. It changes a record in two cases only, each counted in
+//! the list's notes (the words after word 0, which is not used):
 //!
-//! shortcut: the bounds (below 2^23 vertices an instance, 2^26 vertex
-//! instances, 65,535 groups per dimension and 2^20 per dispatch,
-//! one-dimensional mesh dispatches, the budget) cut legitimate work beyond them; raise them if
-//! the title needs more.
+//! - A draw whose argument words are all ones (`0xFFFFFFFF`), or a dispatch
+//!   with a dimension of all ones, is a slot the title has not filled: four
+//!   billion groups in a dimension is no work any card finishes, and cut to
+//!   the limit it would run millions of groups of garbage. Such a record
+//!   runs empty (word 4 counts them). This is the garbage the clamp was
+//!   made for (a record is not judged otherwise by how much work it asks).
+//! - A dispatch's dimension over what the host runs: D3D12 runs at most
+//!   65,535 groups in one (word 3 counts the records cut). A dispatch of a
+//!   program that takes its first group's number is made in parts along x
+//!   ([`bound_split`]), as many as the render size's groups take
+//!   ([`parts`], with no bound of ours but the size of the title's
+//!   planes), so x is cut only past what the parts hold; y and z cannot be
+//!   made in parts and are cut at the limit, as is the x of a dispatch
+//!   made whole.
+//!
+//! Word 5 counts the records whose arguments the clamp changed in any way,
+//! word 6 the records it read, words 1 and 2 the mesh groups asked (the
+//! largest, the sum), words 7 to 9 the check of records executed as made.
+//! What the notes hold at the end of a list's run is read by `crate::host`
+//! (`HostList::budget`), which hands words 3 and 4 to [`noted`].
+//!
+//! shortcut: a record asking more than the parts hold (past [`parts`] times
+//! 65,535 groups in x) is cut. Sizing the parts to a record the GPU wrote
+//! needs the count of its parts on the GPU (an indirect execution of a
+//! count of parts, each setting its group base as an argument of the
+//! signature); the parts here are made from what the CPU knows, the render
+//! size.
 
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -63,44 +83,54 @@ cbuffer Record : register(b0) {
 StructuredBuffer<uint> src_args : register(t0);
 StructuredBuffer<uint> count_buf : register(t1);
 RWStructuredBuffer<uint> dst_args : register(u0);
-// The list's work so far (vertex instances, threads): past the budget,
-// records run empty.
-RWStructuredBuffer<uint> budget : register(u1);
-static const uint BUDGET = 1u << 27;
-// The vertices or indices an instance from which a draw record runs empty.
-static const uint MOST_DRAW = 1u << 23;
-// Groups of one dispatch; more run empty.
-static const uint GROUPS = 1u << 20;
-// Each group charges the budget once: the costs of its records go here,
-// one thread charges their sum, saturating as each record would in lane
-// order, and every thread then reads whether its own record fitted. A
-// compare and swap per record, 64 threads racing for one word, cost a
-// round for each record, and in memory the CPU maps (where the
-// budget was) every atomic crosses the bus on a card of its own.
-groupshared uint costs[64];
-groupshared uint fits[64];
-groupshared uint group_all_fit;
+// The list's notes (word 0 is not used; the rest are in the module's
+// documentation), touched by atomics only.
+RWStructuredBuffer<uint> notes : register(u1);
+// The most groups D3D12 runs in one dimension of a dispatch.
+static const uint LIMIT = 65535u;
+// A word nothing wrote.
+static const uint UNFILLED = 0xFFFFFFFFu;
+// Whether the `words` argument words at `at` are all ones: a slot the title
+// has not filled. No record that is work has every word so.
+bool unfilled(uint at, uint words) {
+    for (uint k = 0; k < words; k++) {
+        if (src_args[at + k] != UNFILLED) {
+            return false;
+        }
+    }
+    return true;
+}
+// Whether a dimension of a dispatch is all ones.
+bool unfilled_groups(uint3 g) {
+    return g.x == UNFILLED || g.y == UNFILLED || g.z == UNFILLED;
+}
+// Each group notes its records' counts once, in group-shared memory, and
+// one thread adds them to the list's notes: a global atomic a record, 64
+// threads racing for one word, cost a round for each, and in memory the CPU
+// maps every atomic crosses the bus on a card of its own.
 groupshared uint largest_asked;
 groupshared uint all_asked;
 groupshared uint changed_count;
+groupshared uint cut_count;
+groupshared uint empty_count;
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
     // Bit 3: the check of one dispatch record executed as made (one group,
-    // diagnostics): budget word 7 counts a record that asks more than
+    // diagnostics): note word 7 counts a record that asks more than
     // 65,535 groups in a dimension, word 8 takes the largest x, word 9 the
     // tag of a program whose record did. No record is active then: nothing
-    // else is charged or written.
+    // else is written.
     if ((has_count & 8u) != 0) {
         if (id.x == 0) {
             uint at = args_offset / 4u;
             uint3 given = uint3(src_args[at], src_args[at + 1u], src_args[at + 2u]);
             uint was;
-            if (max(given.x, max(given.y, given.z)) > 65535u) {
-                InterlockedAdd(budget[7], 1u, was);
-                InterlockedMax(budget[9], count_offset, was);
+            if (max(given.x, max(given.y, given.z)) > LIMIT) {
+                InterlockedAdd(notes[7], 1u, was);
+                InterlockedMax(notes[9], count_offset, was);
             }
-            InterlockedMax(budget[8], given.x, was);
+            InterlockedMax(notes[8], given.x, was);
         }
         eff_count = 0;
     }
@@ -109,15 +139,16 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
     }
-    // Threads past the records take part in the group's charge (cost 0)
+    // Threads past the records take part in the group's sums (as 0)
     // and store nothing.
     bool active = id.x < eff_count;
     uint stride_words = stride / 4u;
     uint src_at = (args_offset / 4u) + id.x * stride_words;
     uint dst_at = id.x * stride_words;
     uint rkind = kind;
-    uint cost = 0;
     uint asked = 0;
+    bool cut = false;
+    bool empty = false;
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
     uint3 orig = uint3(0, 0, 0);
@@ -125,178 +156,118 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         largest_asked = 0;
         all_asked = 0;
         changed_count = 0;
-        group_all_fit = 0;
+        cut_count = 0;
+        empty_count = 0;
     }
     if (active && rkind <= 1) {
-        // Draws: vertex or index count, then instances.
+        // Draws: vertex or index count, then instances; kept as they are
+        // (a count is not a bound on work), but for a record nothing wrote.
         uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
         orig = uint3(want.x, want.y, 0u);
-        // A record of MOST_DRAW vertices or indices an instance, or more, is
-        // no draw of the title's (a slot it has not filled): it runs empty
-        // and charges nothing (a window checker found 90 records of 2^24
-        // vertices in one list).
-        if (want.x >= MOST_DRAW) {
+        if (unfilled(src_at, rkind == 0 ? 4u : 5u)) {
             want = uint2(0, 0);
+            empty = true;
         }
-        uint count = want.x;
-        uint instances = min(want.y, (1u << 26) / max(count, 1u));
-        cost = count * instances;
-        draw_counts = uint2(count, instances);
+        draw_counts = want;
     } else if (active && rkind == 2) {
         uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
         orig = given;
-        uint3 g = min(given, uint3(65535u, 65535u, 65535u));
-        // In parts: one dimension, as much of it as the parts hold, and not
-        // the garbage of an argument nothing wrote.
-        if (split && g.y <= 1u && g.z <= 1u && given.x <= GROUPS) {
-            g.x = min(given.x, parts * 65535u);
+        if (unfilled_groups(given)) {
+            empty = true;
+        } else {
+            // Every dimension as it is, but at the limit of the host's (the
+            // title's counts are 32 bits).
+            uint3 g = min(given, uint3(LIMIT, LIMIT, LIMIT));
+            if (split) {
+                // In parts, x is as much as the parts hold (the parts are
+                // a count the CPU gives: never so many as overflow here).
+                uint most = parts > 65537u ? 0xFFFFFFFFu : parts * LIMIT;
+                g.x = min(given.x, most);
+            }
+            cut = g.x != given.x || g.y != given.y || g.z != given.z;
+            groups = g;
         }
-        // x * y fits 32 bits; the whole count may not.
-        if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
-            g = uint3(0, 0, 0);
-        }
-        cost = g.x * g.y * g.z * 64u;
-        groups = g;
     } else if (active) {
-        // Mesh dispatches: the console's are one-dimensional.
+        // Mesh dispatches, every dimension kept to the host's limit.
         uint3 g = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
         orig = g;
-        // A record over the most a dispatch runs is a slot the title has
-        // not filled (all ones): empty, and not counted as asked either.
-        // As 65,535 groups, its meshlets would read through the garbage
-        // beside it, past every buffer.
-        if (g.x > 65535u) {
+        if (unfilled_groups(g)) {
             g = uint3(0, 0, 0);
+            empty = true;
+        } else {
+            uint3 c = min(g, uint3(LIMIT, LIMIT, LIMIT));
+            cut = c.x != g.x || c.y != g.y || c.z != g.z;
+            g = c;
         }
         asked = g.x;
-        g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
-        cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
-    costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
-    if (active && rkind > 2 && asked != 0) {
-        // Diagnostics, in the budget buffer's next words (below): the
-        // largest group count a mesh record asked for, and the groups
-        // asked in all.
+    if (active) {
         uint was;
-        InterlockedMax(largest_asked, asked, was);
-        InterlockedAdd(all_asked, min(asked, 1u << 24), was);
+        if (rkind > 2 && asked != 0) {
+            // Diagnostics, in the notes' next words (below): the largest
+            // group count a mesh record asked for, and the groups asked in
+            // all.
+            InterlockedMax(largest_asked, asked, was);
+            InterlockedAdd(all_asked, min(asked, 1u << 24), was);
+        }
+        // Diagnostics: aggregate changed records in group-shared memory
+        // instead of issuing per-thread global atomics, reusing the cached
+        // original words instead of re-reading src_args.
+        bool changed;
+        if (rkind <= 1) {
+            changed = draw_counts.x != orig.x || draw_counts.y != orig.y;
+        } else {
+            changed = groups.x != orig.x || groups.y != orig.y || groups.z != orig.z;
+        }
+        if (changed) {
+            InterlockedAdd(changed_count, 1u, was);
+        }
+        if (cut) {
+            InterlockedAdd(cut_count, 1u, was);
+        }
+        if (empty) {
+            InterlockedAdd(empty_count, 1u, was);
+        }
     }
+    GroupMemoryBarrierWithGroupSync();
     // The group's own records: none for a group past a count buffer's
     // count (an execution may ask for thousands and count a few), which
-    // touches the budget not at all, as its threads did not before.
+    // touches the notes not at all.
     uint first = id.x - gi;
     uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
     if (gi == 0 && n > 0) {
-        // Pre-sum the group's cost once, breaking immediately with sticky
-        // `BUDGET + 1u` on overflow so `BUDGET - total_cost` can never
-        // underflow or wrap 32-bit unsigned arithmetic. When the whole group
-        // fits, the CAS retries in O(1) and skips the per-record `fits[]`
-        // pass; otherwise we fall back to the exact lane-order saturating walk.
-        uint total_cost = 0;
-        for (uint j = 0; j < n; j++) {
-            uint c = costs[j];
-            if (c > BUDGET - total_cost) {
-                total_cost = BUDGET + 1u;
-                break;
-            }
-            total_cost += c;
-        }
-        if (total_cost == 0) {
-            group_all_fit = 1u;
-        } else {
-            uint before;
-            InterlockedOr(budget[0], 0, before);
-            bool all_fit = false;
-            while (before < BUDGET) {
-                uint next;
-                if (total_cost <= BUDGET - before) {
-                    next = before + total_cost;
-                    all_fit = true;
-                } else {
-                    all_fit = false;
-                    next = before;
-                    for (uint j = 0; j < n; j++) {
-                        uint c = costs[j];
-                        if (c > 0 && next < BUDGET) {
-                            next = (BUDGET - next <= c) ? BUDGET : (next + c);
-                        }
-                    }
-                }
-                if (next == before) break;
-                uint prev;
-                InterlockedCompareExchange(budget[0], before, next, prev);
-                if (prev == before) break;
-                before = prev;
-            }
-            if (all_fit && before < BUDGET) {
-                group_all_fit = 1u;
-            } else {
-                uint at = before;
-                for (uint k = 0; k < n; k++) {
-                    uint c = costs[k];
-                    uint fit = 1;
-                    if (c > 0) {
-                        fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                        at = (at >= BUDGET || BUDGET - at <= c) ? BUDGET : (at + c);
-                    }
-                    fits[k] = fit;
-                }
-            }
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-    bool over = active && group_all_fit == 0u && fits[gi] == 0u;
-    if (active) {
-        // Diagnostics, budget words 5 and 6: aggregate changed records in
-        // group-shared memory instead of issuing per-thread global atomics,
-        // reusing the cached original words instead of re-reading src_args.
-        bool changed;
-        if (rkind <= 1) {
-            uint2 out2 = over ? uint2(0, 0) : draw_counts;
-            changed = out2.x != orig.x || out2.y != orig.y;
-        } else {
-            uint3 out3 = over ? uint3(0, 0, 0) : groups;
-            changed = out3.x != orig.x || out3.y != orig.y || out3.z != orig.z;
-        }
-        if (changed) {
-            uint was;
-            InterlockedAdd(changed_count, 1u, was);
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (gi == 0 && n > 0) {
         uint was;
         if (rkind > 2 && all_asked != 0) {
-            InterlockedMax(budget[1], largest_asked, was);
-            InterlockedAdd(budget[2], all_asked, was);
+            InterlockedMax(notes[1], largest_asked, was);
+            InterlockedAdd(notes[2], all_asked, was);
         }
-        InterlockedAdd(budget[6], n, was);
+        InterlockedAdd(notes[6], n, was);
         if (changed_count != 0) {
-            InterlockedAdd(budget[5], changed_count, was);
+            InterlockedAdd(notes[5], changed_count, was);
+        }
+        if (cut_count != 0) {
+            InterlockedAdd(notes[3], cut_count, was);
+        }
+        if (empty_count != 0) {
+            InterlockedAdd(notes[4], empty_count, was);
         }
     }
     if (!active) {
         return;
     }
     if (rkind <= 1) {
-        if (over) {
-            draw_counts = uint2(0, 0);
-        }
         dst_args[dst_at] = draw_counts.x;
         dst_args[dst_at + 1u] = draw_counts.y;
         for (uint off = 2u; off < stride_words; off += 1u) {
             dst_args[dst_at + off] = src_args[src_at + off];
         }
     } else {
-        if (over) {
-            groups = uint3(0, 0, 0);
-        }
         if (split) {
             for (uint part = 0; part < parts; part++) {
-                uint before = part * 65535u;
-                uint x = groups.x > before ? min(groups.x - before, 65535u) : 0u;
+                uint before = part * LIMIT;
+                uint x = groups.x > before ? min(groups.x - before, LIMIT) : 0u;
                 dst_args[dst_at + part * 3u] = x;
                 dst_args[dst_at + part * 3u + 1u] = groups.y;
                 dst_args[dst_at + part * 3u + 2u] = groups.z;
@@ -457,9 +428,11 @@ const TILE_GROUPS: u32 = 8;
 /// (115,200 groups there).
 const FEWEST_PARTS: u32 = 2;
 
-/// The most parts: what the clamp lets one dispatch run (2^20 groups), and
-/// what 7680x4320 takes, the largest size the settings give (1,036,800).
-const MOST_PARTS: u32 = 16;
+/// The parts where the render size is not known yet: what 7680x4320 takes
+/// (1,036,800 groups), the largest size the settings give. A size that is
+/// known has no bound but its own: 16384x16384, the largest plane D3D12
+/// makes, takes 129.
+const UNKNOWN_SIZE_PARTS: u32 = 16;
 
 /// The 16x16 tiles of the render size the layer last gave the title
 /// ([`renders_at`]), and of the largest plane the title presented
@@ -504,13 +477,14 @@ pub(crate) fn parts() -> u32 {
     parts_for(tiles())
 }
 
-/// [`parts`] for a render size of `tiles` tiles; the most where it is not
-/// known (0).
+/// [`parts`] for a render size of `tiles` tiles: the parts that hold the
+/// groups of [`TILE_GROUPS`] for each, and at least [`FEWEST_PARTS`];
+/// [`UNKNOWN_SIZE_PARTS`] where the size is not known (0).
 fn parts_for(tiles: u32) -> u32 {
     if tiles == 0 {
-        return MOST_PARTS;
+        return UNKNOWN_SIZE_PARTS;
     }
-    tiles.saturating_mul(TILE_GROUPS).div_ceil(PART).clamp(FEWEST_PARTS, MOST_PARTS)
+    tiles.saturating_mul(TILE_GROUPS).div_ceil(PART).max(FEWEST_PARTS)
 }
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
@@ -525,10 +499,18 @@ fn parts_for(tiles: u32) -> u32 {
 /// to what the host runs, the tiles at the bottom of the screen kept what
 /// they showed before. 3840x2160 asks 259,200, more than two parts hold:
 /// with two at every size, the record was cut to its first 65,535 and three
-/// quarters of the screen kept old light.
-/// The scratch buffer, and where in it the records are.
+/// quarters of the screen kept old light. Only x past what the `parts` hold
+/// is cut (counted, [`noted`]); y and z are cut at [`PART`], and a record
+/// of all ones runs empty.
+/// The scratch buffer, and where in it the records are. `None`, with
+/// nothing recorded, for a number of parts the clamp's constants cannot
+/// hold (more than the 2^24 its bits from [`PARTS_SHIFT`] up take, which a
+/// render size never asks).
 pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64), parts: u32) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, 12, 1);
+    if parts >= 1u32 << (32 - PARTS_SHIFT) {
+        return None;
+    }
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
     let bytes = u64::from(parts) * PART_BYTES;
@@ -548,6 +530,41 @@ fn in_parts(parts: u32) -> u32 {
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
+
+/// Records the clamp cut at the host's limit of groups in a dimension, and
+/// records of all ones it ran empty, since the start (the notes' words 3 and
+/// 4, as lists finish; see [`noted`]).
+pub(crate) static CUT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The clamp's notes of a list's last run: `cut` records had a dimension
+/// cut to [`PART`] (or x to what the parts hold), `empty` records were all
+/// ones (a slot the title had not filled) and ran empty. Counted ([`CUT`]),
+/// and the first of each said. Called with the notes' words 3 and 4 where
+/// the host takes the list's notes (`HostList::budget`).
+pub(crate) fn noted(cut: u32, empty: u32) {
+    if cut != 0 {
+        CUT[0].fetch_add(u64::from(cut), Relaxed);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                records = cut,
+                limit = PART,
+                "indirect dispatch: a dimension past the host's limit of groups (x past what its parts hold) is cut; \
+                 counted"
+            );
+        });
+    }
+    if empty != 0 {
+        CUT[1].fetch_add(u64::from(empty), Relaxed);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                records = empty,
+                "indirect execution: a record of all ones, a slot the title did not fill, runs empty; counted"
+            );
+        });
+    }
+}
 
 /// Why an indirect dispatch of a program with a group base is executed as
 /// the title made it, not in parts ([`bounded`]): what keeps its record at
@@ -694,9 +711,9 @@ fn bounded_at(hash: &str, tiles: u32) -> Option<Bound> {
 
 /// Diagnostics: in `list`, before the execution of the record at `src` of a
 /// program [`bounded`] exempts, one group of the clamp's pipeline that reads
-/// the record and notes in the list's budget words whether a dimension
+/// the record and notes in the list's notes whether a dimension
 /// passes [`PART`] (word 7) and the largest x (word 8). It writes no record
-/// and charges no budget: no barrier after it. The title's barrier that
+/// and charges nothing: no barrier after it. The title's barrier that
 /// orders the clamp's read of a record (`crate::barriers` `Read::widen`)
 /// orders it. Replaces the list's compute root signature and pipeline
 /// (callers bind theirs after). False, with nothing recorded, if the
@@ -717,8 +734,8 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
     let constants = [2u32, 12, 1, args_offset, CHECK, tag];
     // SAFETY: an open list; our root signature and pipeline; the record's
-    // buffer and the list's budget words, live. Nothing is written but the
-    // budget's words 7 and 8, by atomics.
+    // buffer and the list's notes, live. Nothing is written but the
+    // notes' words 7 to 9, by atomics.
     unsafe {
         let l = &list.list;
         l.SetComputeRootSignature(&c.root);
@@ -734,7 +751,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     true
 }
 
-/// Diagnostics, from the budget words of a list's last run (word 7: exempt
+/// Diagnostics, from the notes' words of a list's last run (word 7: exempt
 /// records that asked more than [`PART`] groups in a dimension; word 8: the
 /// largest x one asked; word 9: the tag of a program one of them was of,
 /// its hash's first eight digits), since the last report.
@@ -788,6 +805,16 @@ fn record_clamp_at(
     ) else {
         return false;
     };
+    // One thread a record, 64 to a group, and D3D12 runs at most [`PART`] groups of a
+    // dispatch: more records are not clamped, said and refused (the caller runs the
+    // execution as it can, or not at all) and never cut silently.
+    if records.div_ceil(64) > PART {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(records, "argument clamp: more records than one dispatch of the clamp runs; refused");
+        });
+        return false;
+    }
     // SAFETY: live D3D12 buffer resources.
     let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
     if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
@@ -867,8 +894,8 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
 #[cfg(test)]
 mod parts_tests {
     use super::{
-        BOUNDED, Bound, MOST_PARTS, OVER, PART, TILE_GROUPS, bounded_at, parts, parts_for, presented, renders_at, sizes_reset,
-        tiles_of,
+        BOUNDED, Bound, OVER, PART, TILE_GROUPS, UNKNOWN_SIZE_PARTS, bounded_at, parts, parts_for, presented, renders_at,
+        sizes_reset, tiles_of,
     };
 
     /// Rendered natively at each output size the settings give, at the
@@ -887,6 +914,10 @@ mod parts_tests {
             (3840, 2160, 259_200, 4),
             (5120, 2160, 345_600, 6),
             (7680, 4320, 1_036_800, 16),
+            // Past the 16 parts the clamp once had: a size the settings do
+            // not give, up to the largest plane D3D12 makes.
+            (15_360, 8_640, 4_147_200, 64),
+            (16_384, 16_384, 8_388_608, 129),
         ] {
             let tiles = tiles_of(width, height);
             assert_eq!(tiles * TILE_GROUPS, groups, "{width}x{height}");
@@ -899,7 +930,7 @@ mod parts_tests {
     /// none (the title's own upscaler), the largest plane presented.
     #[test]
     fn the_parts_follow_the_render_size_over_a_frame_reset() {
-        assert_eq!(parts(), MOST_PARTS, "no size known yet");
+        assert_eq!(parts(), UNKNOWN_SIZE_PARTS, "no size known yet");
         presented(3840, 2160);
         assert_eq!(parts(), 4);
         renders_at(1920, 1088);
@@ -933,6 +964,211 @@ mod parts_tests {
     }
 }
 
+/// What the clamp makes of one record, as its shader does (the tests of
+/// the records, and the check of the shader on hardware, are made against
+/// it).
+#[cfg(test)]
+struct Made {
+    /// The words the execution reads from the record's place: a draw's two
+    /// counts, a dispatch's three, and for a dispatch in parts three for
+    /// each part.
+    words: Vec<u32>,
+    /// The counts after the clamp, before the parts (a draw's count and
+    /// instances, then 0; a dispatch's groups).
+    counts: [u32; 3],
+    /// A dimension cut (word 3 of the notes).
+    cut: bool,
+    /// All ones: run empty (word 4).
+    empty: bool,
+}
+
+/// [`Made`] for `record` (its words) of `kind` (0 draw, 1 indexed draw, 2
+/// dispatch, 10 mesh dispatch), in `parts` parts if it is a dispatch.
+#[cfg(test)]
+fn reference(kind: u32, parts: Option<u32>, record: &[u32]) -> Made {
+    let args = match kind {
+        0 => 4,
+        1 => 5,
+        _ => 3,
+    };
+    let ones = |w: &u32| *w == u32::MAX;
+    let empty = if kind <= 1 { record[..args].iter().all(ones) } else { record[..args].iter().any(ones) };
+    if kind <= 1 {
+        let counts = if empty { [0; 3] } else { [record[0], record[1], 0] };
+        return Made { words: counts[..2].to_vec(), counts, cut: false, empty };
+    }
+    let given = [record[0], record[1], record[2]];
+    let mut counts = if empty { [0; 3] } else { given.map(|g| g.min(PART)) };
+    if let (Some(parts), false) = (parts, empty) {
+        counts[0] = given[0].min(if parts > 65_537 { u32::MAX } else { parts * PART });
+    }
+    let cut = !empty && counts != given;
+    let words = match parts {
+        Some(parts) => (0..parts)
+            .flat_map(|part| {
+                let before = part * PART;
+                let x = if counts[0] > before { (counts[0] - before).min(PART) } else { 0 };
+                [x, counts[1], counts[2]]
+            })
+            .collect(),
+        None => counts.to_vec(),
+    };
+    Made { words, counts, cut, empty }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::{PART, SOURCE, reference};
+
+    const ONES: u32 = u32::MAX;
+
+    /// Records the old clamp cut or emptied for the work they ask run in
+    /// full now: draws past 2^23 vertices, 2^26 instances and the old budget;
+    /// dispatches past 2^20 groups in all, of every shape; mesh dispatches
+    /// of every shape.
+    #[test]
+    fn records_over_the_old_caps_run_in_full() {
+        for (kind, record) in [
+            (0, vec![1 << 23, 1, 0, 0]),
+            (0, vec![1 << 24, 1 << 27, 7, 11]),
+            (0, vec![100_000, 1 << 20, 0, 0]),
+            (0, vec![ONES, 1, 0, 0]),
+            (0, vec![1, ONES, 0, 0]),
+            (1, vec![1 << 23, 1 << 26, 1, 2, 3]),
+        ] {
+            let made = reference(kind, None, &record);
+            assert_eq!(made.words, [record[0], record[1]], "{kind} {record:?}");
+            assert!(!made.cut && !made.empty, "{kind} {record:?}");
+        }
+        // A dispatch made whole: any shape up to the host's limit in each dimension.
+        for record in [[65_535, 65_535, 65_535], [65_535, 65_535, 1], [1, 65_535, 65_535], [4_096, 4_096, 64]] {
+            let made = reference(2, None, &record);
+            assert_eq!(made.words, record, "{record:?}");
+            assert!(!made.cut && !made.empty, "{record:?}");
+        }
+        // In parts: y and z kept (the old clamp kept only a record of one group a dimension), and
+        // x past the old 2^20 groups and the old 16 parts, with the parts a size takes.
+        let made = reference(2, Some(4), &[259_200, 3, 2]);
+        assert_eq!(made.words, [65_535, 3, 2, 65_535, 3, 2, 65_535, 3, 2, 62_595, 3, 2]);
+        assert!(!made.cut);
+        let made = reference(2, Some(19), &[1_200_000, 1, 1]);
+        assert_eq!(made.words.len(), 19 * 3);
+        assert_eq!(made.words.chunks(3).map(|c| u64::from(c[0])).sum::<u64>(), 1_200_000);
+        assert!(!made.cut && !made.empty);
+        let made = reference(2, Some(129), &[8_388_608, 1, 1]);
+        assert_eq!(made.words.chunks(3).map(|c| u64::from(c[0])).sum::<u64>(), 8_388_608);
+        assert!(!made.cut);
+        // Mesh: y and z kept (the old clamp forced them to 1), x at the limit and not past it.
+        for record in [[10, 7, 5], [65_535, 1, 1], [1, 65_535, 65_535]] {
+            let made = reference(10, None, &record);
+            assert_eq!(made.words, record, "{record:?}");
+            assert!(!made.cut && !made.empty, "{record:?}");
+        }
+    }
+
+    /// A record of all ones is a slot nothing wrote, and runs empty, of every
+    /// kind; so does a dispatch with one dimension of ones, but not a draw
+    /// with one word of ones among words of work.
+    #[test]
+    fn all_ones_records_run_empty_and_others_do_not() {
+        assert_eq!(reference(0, None, &[ONES; 4]).words, [0, 0]);
+        assert_eq!(reference(1, None, &[ONES; 5]).words, [0, 0]);
+        for kind in [2, 10] {
+            for parts in [None, Some(4)] {
+                let made = reference(kind, parts, &[ONES; 3]);
+                assert!(made.empty && !made.cut, "{kind} {parts:?}");
+                assert!(made.words.iter().all(|&w| w == 0), "{kind} {parts:?}: {:?}", made.words);
+                assert_eq!(made.words.len(), 3 * parts.unwrap_or(1) as usize);
+            }
+        }
+        // Not all ones: the draw runs as asked. A dimension of ones: the dispatch runs empty.
+        let made = reference(0, None, &[ONES, 1, 0, 0]);
+        assert_eq!(made.words, [ONES, 1]);
+        assert!(!made.empty);
+        let made = reference(2, None, &[ONES, 1, 1]);
+        assert_eq!(made.words, [0, 0, 0]);
+        assert!(made.empty && !made.cut);
+        let made = reference(10, None, &[1, ONES, 1]);
+        assert_eq!(made.words, [0, 0, 0]);
+        assert!(made.empty && !made.cut);
+        // One group fewer is a count, cut to the limit.
+        let made = reference(2, None, &[ONES - 1, 1, 1]);
+        assert_eq!(made.words, [PART, 1, 1]);
+        assert!(made.cut && !made.empty);
+        // A draw's other words do not make it a record of work or not: the first two with
+        // the rest all ones is a draw.
+        let made = reference(0, None, &[3, 1, ONES, ONES]);
+        assert_eq!(made.words, [3, 1]);
+        assert!(!made.empty);
+    }
+
+    /// The host's limit of 65,535 groups in a dimension, where a record
+    /// cannot be made in parts: counted as cut, not emptied.
+    #[test]
+    fn a_dimension_past_the_limit_is_cut_where_it_cannot_be_split() {
+        for (kind, record, want) in [
+            (2, [65_536, 1, 1], [65_535, 1, 1]),
+            (2, [1, 65_536, 1], [1, 65_535, 1]),
+            (2, [1, 1, 100_000], [1, 1, 65_535]),
+            (2, [70_000, 70_000, 70_000], [65_535, 65_535, 65_535]),
+            (10, [65_536, 2, 3], [65_535, 2, 3]),
+            (10, [2, 65_536, 3], [2, 65_535, 3]),
+        ] {
+            let made = reference(kind, None, &record);
+            assert_eq!(made.words, want, "{kind} {record:?}");
+            assert!(made.cut && !made.empty, "{kind} {record:?}");
+        }
+        // In parts: y and z at the limit, x at what the parts hold.
+        let made = reference(2, Some(2), &[259_200, 65_536, 1]);
+        assert_eq!(made.words, [65_535, 65_535, 1, 65_535, 65_535, 1]);
+        assert!(made.cut);
+        let made = reference(2, Some(3), &[ONES - 1, 1, 1]);
+        assert_eq!(made.words, [65_535, 1, 1, 65_535, 1, 1, 65_535, 1, 1]);
+        assert!(made.cut);
+        // Within the parts: nothing cut, and the parts after the record's last group are empty.
+        let made = reference(2, Some(3), &[40_000, 1, 1]);
+        assert_eq!(made.words, [40_000, 1, 1, 0, 1, 1, 0, 1, 1]);
+        assert!(!made.cut);
+    }
+
+    /// What the notes say of cuts and empty records is counted, apart.
+    #[test]
+    fn cuts_and_empty_records_are_counted() {
+        use super::{CUT, noted};
+        use std::sync::atomic::Ordering::Relaxed;
+        let before = [CUT[0].load(Relaxed), CUT[1].load(Relaxed)];
+        noted(0, 0);
+        assert_eq!([CUT[0].load(Relaxed), CUT[1].load(Relaxed)], before);
+        noted(3, 0);
+        noted(0, 2);
+        assert_eq!([CUT[0].load(Relaxed) - before[0], CUT[1].load(Relaxed) - before[1]], [3, 2]);
+    }
+
+    /// The shader keeps none of the old bounds of work.
+    #[test]
+    fn the_shader_has_no_budget_and_no_caps_of_work() {
+        for gone in [
+            "BUDGET",
+            "MOST_DRAW",
+            "GROUPS",
+            "1u << 27",
+            "1u << 26",
+            "1u << 23",
+            "min(g.y, 1u)",
+            "min(g.z, 1u)",
+            "total_cost",
+            "costs[",
+            "fits[",
+        ] {
+            assert!(!SOURCE.contains(gone), "{gone}");
+        }
+        // What it keeps: the host's limit and the unfilled record.
+        assert!(SOURCE.contains("static const uint LIMIT = 65535u;"));
+        assert!(SOURCE.contains("static const uint UNFILLED = 0xFFFFFFFFu;"));
+        assert_eq!(PART, 65_535);
+    }
+}
+
 #[cfg(test)]
 mod clamp_shader_tests {
     use windows::Win32::Foundation::CloseHandle;
@@ -943,15 +1179,16 @@ mod clamp_shader_tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
 
-    use super::{SOURCE, in_parts, make_for, record_clamp_at};
+    use super::{SOURCE, in_parts, make_for, record_clamp_at, reference};
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
-        assert!(SOURCE.contains("InterlockedAdd(budget[6], n, was)"));
-        assert!(SOURCE.contains("InterlockedAdd(budget[5], changed_count, was)"));
-        assert!(!SOURCE.contains("InterlockedAdd(budget[6], 1u"));
-        assert!(!SOURCE.contains("InterlockedAdd(budget[5], 1u"));
-        assert!(SOURCE.contains("if (c > BUDGET - total_cost) {\n                total_cost = BUDGET + 1u;\n                break;\n            }"));
+        assert!(SOURCE.contains("InterlockedAdd(notes[6], n, was)"));
+        assert!(SOURCE.contains("InterlockedAdd(notes[5], changed_count, was)"));
+        assert!(SOURCE.contains("InterlockedAdd(notes[3], cut_count, was)"));
+        assert!(SOURCE.contains("InterlockedAdd(notes[4], empty_count, was)"));
+        assert!(!SOURCE.contains("InterlockedAdd(notes[6], 1u"));
+        assert!(!SOURCE.contains("InterlockedAdd(notes[5], 1u"));
 
         let mut code: Option<ID3DBlob> = None;
         let mut errors: Option<ID3DBlob> = None;
@@ -1027,103 +1264,99 @@ mod clamp_shader_tests {
             }
         };
 
-        // 1. Multi-group draw clamping fast path (70 records across 2 groups: 69 valid + 1 sentinel).
-        let (src, src_p) = make_shared(4096);
-        let (dst, dst_p) = make_shared(4096);
-        let (budget, budget_p) = make_shared(256);
-        // SAFETY: writing within the 4096-byte mapped src buffer (70 * 16 = 1120 bytes).
-        unsafe {
-            for i in 0..70u32 {
-                let base = (i * 4) as usize;
-                if i == 5 {
-                    // Unfilled sentinel slot (>= 2^23) -> clamped to (0, 0), changed = true.
-                    *src_p.add(base) = 1 << 24;
-                    *src_p.add(base + 1) = 1;
-                } else {
-                    *src_p.add(base) = 100;
-                    *src_p.add(base + 1) = 3;
+        const ONES: u32 = u32::MAX;
+        // The argument words of a record of each kind.
+        let words_of = |kind: u32| -> usize {
+            match kind {
+                0 => 4,
+                1 => 5,
+                _ => 3,
+            }
+        };
+        // (name, kind, parts, records): the cases, each with buffers of its own, clamped in
+        // one list and checked against `reference` and the notes it implies.
+        let mut cases: Vec<(String, u32, Option<u32>, Vec<Vec<u32>>)> = Vec::new();
+        // 1. 70 draws across 2 groups: one of all ones (empty), one over the old caps (2^24
+        // vertices in 2^27 instances: runs), one with a word of ones among work (runs).
+        let draws: Vec<Vec<u32>> = (0..70u32)
+            .map(|i| match i {
+                5 => vec![ONES; 4],
+                6 => vec![1 << 24, 1 << 27, 7, 11],
+                7 => vec![ONES, 1, 0, 0],
+                _ => vec![100, 3, 7, 11],
+            })
+            .collect();
+        cases.push(("draws".to_owned(), 0, None, draws));
+        // 2. Indexed draws: over the old caps, all ones, empty, and an ordinary one.
+        cases.push((
+            "indexed draws".to_owned(),
+            1,
+            None,
+            vec![vec![1 << 23, 1 << 26, 1, 2, 3], vec![ONES; 5], vec![0; 5], vec![500, 2, 4, 5, 6]],
+        ));
+        // 3. 64 draws of 2^26 instances: the old budget of 2^27 let two run; all do.
+        cases.push((
+            "64 draws of 2^26 instances".to_owned(),
+            0,
+            None,
+            (0..64u32).map(|i| vec![1, 1 << 26, i, i + 1]).collect(),
+        ));
+        // 4. One dispatch in parts: the groups asked in x (and y, z), the parts, and the groups
+        // each part gets: the final gather of indirect light at 2560x1440 and 3840x2160,
+        // fewer than the first part holds, more than the parts hold, past the old 2^20 groups
+        // and 16 parts, the garbage of an argument nothing wrote, a dimension past the limit.
+        for (x, y, z, parts) in [
+            (115_200, 1, 1, 2),
+            (259_200, 1, 1, 4),
+            (40_000, 1, 1, 3),
+            (259_200, 1, 1, 2),
+            (1_200_000, 3, 2, 19),
+            (8_388_608, 1, 1, 129),
+            (ONES, 1, 1, 4),
+            (ONES, ONES, ONES, 4),
+            (10, 65_536, 7, 2),
+            (0, 0, 0, 2),
+        ] {
+            cases.push((format!("{x}x{y}x{z} in {parts} parts"), 2, Some(parts), vec![vec![x, y, z]]));
+        }
+        // 5. Dispatches made whole.
+        cases.push((
+            "dispatches".to_owned(),
+            2,
+            None,
+            vec![
+                vec![65_535, 65_535, 65_535],
+                vec![65_536, 3, 2],
+                vec![9, 65_536, 65_537],
+                vec![ONES; 3],
+                vec![ONES, 1, 1],
+                vec![0; 3],
+            ],
+        ));
+        // 6. Mesh dispatches: ordinary, over the old shape (y, z), all ones, over the limit.
+        cases.push((
+            "mesh".to_owned(),
+            10,
+            None,
+            vec![vec![10, 1, 1], vec![50, 1, 1], vec![ONES; 3], vec![10, 7, 5], vec![100_000, 1, 1]],
+        ));
+
+        let bufs: Vec<_> = cases
+            .iter()
+            .map(|(_, kind, _, records)| {
+                let (src, dst, notes) = (make_shared(4096), make_shared(4096), make_shared(256));
+                let w = words_of(*kind);
+                // SAFETY: the records fit the 4096-byte mapped buffer.
+                unsafe {
+                    for (i, record) in records.iter().enumerate() {
+                        for (k, word) in record.iter().enumerate() {
+                            *src.1.add(i * w + k) = *word;
+                        }
+                    }
                 }
-                *src_p.add(base + 2) = 7;
-                *src_p.add(base + 3) = 11;
-            }
-        }
-
-        // 1b. Single-group budget saturation slow path (deterministic lane order).
-        let (ov_src, ov_src_p) = make_shared(256);
-        let (ov_dst, ov_dst_p) = make_shared(256);
-        let (ov_budget, ov_budget_p) = make_shared(256);
-        // SAFETY: writing 4 draw records (64 bytes) and pre-seeding budget[0].
-        unsafe {
-            for i in 0..4u32 {
-                let base = (i * 4) as usize;
-                *ov_src_p.add(base) = if i == 3 { 0 } else { 500 };
-                *ov_src_p.add(base + 1) = if i == 3 { 0 } else { 2 }; // cost = 1000 each
-                *ov_src_p.add(base + 2) = i;
-                *ov_src_p.add(base + 3) = i + 10;
-            }
-            // Room for 2,500 -> records 0 & 1 fit (2,000), record 2 overflows (1,000 > 500),
-            // record 3 has cost 0 so still passes unchanged.
-            *ov_budget_p.add(0) = (1u32 << 27) - 2_500;
-        }
-
-        // 2. One dispatch in parts (`in_parts`): the groups asked in x, the
-        // parts, and the groups each part gets.
-        let splits: [(u32, u32, &[u32]); 5] = [
-            // The final gather of indirect light at 2560x1440 and 3840x2160.
-            (115_200, 2, &[65_535, 49_665]),
-            (259_200, 4, &[65_535, 65_535, 65_535, 62_595]),
-            // Fewer than the first part holds: the others run empty.
-            (40_000, 3, &[40_000, 0, 0]),
-            // More than the parts hold: as many as they do.
-            (259_200, 2, &[65_535, 65_535]),
-            // The garbage of an argument nothing wrote: one part's.
-            (u32::MAX, 4, &[65_535, 0, 0, 0]),
-        ];
-        let splits = splits.map(|(asked, parts, want)| {
-            let (src, dst, budget) = (make_shared(256), make_shared(256), make_shared(256));
-            // SAFETY: writing 3 dwords into a 256-byte buffer.
-            unsafe {
-                *src.1.add(0) = asked;
-                *src.1.add(1) = 1;
-                *src.1.add(2) = 1;
-            }
-            (src.0, dst, budget, asked, parts, want)
-        });
-
-        // 3. Test mesh indirect (rkind = 10) with 3 records: 2 valid (10, 50) + 1 invalid (0xFFFF_FFFF).
-        let (mesh_src, mesh_src_p) = make_shared(256);
-        let (mesh_dst, mesh_dst_p) = make_shared(256);
-        let (mesh_budget, mesh_budget_p) = make_shared(256);
-        // SAFETY: writing 9 dwords into 256-byte buffer.
-        unsafe {
-            *mesh_src_p.add(0) = 10;
-            *mesh_src_p.add(1) = 1;
-            *mesh_src_p.add(2) = 1;
-            *mesh_src_p.add(3) = 50;
-            *mesh_src_p.add(4) = 1;
-            *mesh_src_p.add(5) = 1;
-            *mesh_src_p.add(6) = u32::MAX;
-            *mesh_src_p.add(7) = 1;
-            *mesh_src_p.add(8) = 1;
-        }
-
-        // 4. Upper-bound saturation stress test: 64 active draw records each at the
-        // max per-record draw cost (vertex_count = 1, instance_count = 1 << 26 -> cost = 2^26).
-        // Combined with the source invariant check above, verifies that only the first 2
-        // records (2 * 2^26 == BUDGET == 2^27) pass and records 2..64 are clamped to 0.
-        let (wrap_src, wrap_src_p) = make_shared(4096);
-        let (wrap_dst, wrap_dst_p) = make_shared(4096);
-        let (wrap_budget, wrap_budget_p) = make_shared(256);
-        // SAFETY: writing 64 * 16 = 1024 bytes into 4096-byte buffer.
-        unsafe {
-            for i in 0..64u32 {
-                let base = (i * 4) as usize;
-                *wrap_src_p.add(base) = 1;
-                *wrap_src_p.add(base + 1) = 1u32 << 26;
-                *wrap_src_p.add(base + 2) = i;
-                *wrap_src_p.add(base + 3) = i + 1;
-            }
-        }
+                (src, dst, notes)
+            })
+            .collect();
 
         // SAFETY: plain D3D12 command queue/list execution and fence sync.
         unsafe {
@@ -1140,58 +1373,22 @@ mod clamp_shader_tests {
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
                 .expect("CreateCommandList");
 
-            assert!(record_clamp_at(
-                &clamp,
-                &list,
-                (&dst, 0),
-                budget.GetGPUVirtualAddress(),
-                (&src, 0),
-                None,
-                (0, 16, 70),
-                0,
-            ));
-            assert!(record_clamp_at(
-                &clamp,
-                &list,
-                (&ov_dst, 0),
-                ov_budget.GetGPUVirtualAddress(),
-                (&ov_src, 0),
-                None,
-                (0, 16, 4),
-                0,
-            ));
-            for (src, dst, budget, _, parts, _) in &splits {
-                assert!(record_clamp_at(
-                    &clamp,
-                    &list,
-                    (&dst.0, 0),
-                    budget.0.GetGPUVirtualAddress(),
-                    (src, 0),
-                    None,
-                    (2, 12, 1),
-                    in_parts(*parts),
-                ));
+            for ((name, kind, parts, records), (src, dst, notes)) in cases.iter().zip(&bufs) {
+                let stride = words_of(*kind) as u32 * 4;
+                assert!(
+                    record_clamp_at(
+                        &clamp,
+                        &list,
+                        (&dst.0, 0),
+                        notes.0.GetGPUVirtualAddress(),
+                        (&src.0, 0),
+                        None,
+                        (*kind, stride, records.len() as u32),
+                        (*parts).map_or(0, in_parts),
+                    ),
+                    "{name}"
+                );
             }
-            assert!(record_clamp_at(
-                &clamp,
-                &list,
-                (&mesh_dst, 0),
-                mesh_budget.GetGPUVirtualAddress(),
-                (&mesh_src, 0),
-                None,
-                (10, 12, 3),
-                0,
-            ));
-            assert!(record_clamp_at(
-                &clamp,
-                &list,
-                (&wrap_dst, 0),
-                wrap_budget.GetGPUVirtualAddress(),
-                (&wrap_src, 0),
-                None,
-                (0, 16, 64),
-                0,
-            ));
 
             list.Close().expect("Close");
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
@@ -1202,61 +1399,41 @@ mod clamp_shader_tests {
             WaitForSingleObject(event, INFINITE);
             let _ = CloseHandle(event);
 
-            // Verify Case 1 (70 draws across 2 groups: record 5 sentinel -> 0, all 69 valid preserved).
-            assert_eq!((*dst_p.add(0), *dst_p.add(1), *dst_p.add(2), *dst_p.add(3)), (100, 3, 7, 11));
-            assert_eq!((*dst_p.add(5 * 4), *dst_p.add(5 * 4 + 1)), (0, 0));
-            assert_eq!((*dst_p.add(69 * 4), *dst_p.add(69 * 4 + 1)), (100, 3));
-            assert_eq!(*budget_p.add(0), 69 * 300);
-            assert_eq!(*budget_p.add(1), 0, "non-mesh dispatch must not touch largest_asked");
-            assert_eq!(*budget_p.add(2), 0, "non-mesh dispatch must not touch all_asked");
-            assert_eq!(*budget_p.add(5), 1, "only sentinel draw changed");
-            assert_eq!(*budget_p.add(6), 70, "all 70 draw records counted");
-
-            // Verify Case 1b (budget saturation slow path).
-            assert_eq!((*ov_dst_p.add(0), *ov_dst_p.add(1)), (500, 2));
-            assert_eq!((*ov_dst_p.add(4), *ov_dst_p.add(5)), (500, 2));
-            assert_eq!((*ov_dst_p.add(8), *ov_dst_p.add(9)), (0, 0));
-            assert_eq!((*ov_dst_p.add(12), *ov_dst_p.add(13)), (0, 0));
-            assert_eq!(*ov_budget_p.add(0), 1u32 << 27, "budget should saturate cleanly");
-            assert_eq!(*ov_budget_p.add(5), 1, "only record 2 overflowed");
-            assert_eq!(*ov_budget_p.add(6), 4, "all 4 records counted");
-
-            // Verify Case 2 (one dispatch in parts).
-            for (_, (_, dst), (_, budget), asked, parts, want) in &splits {
-                let got: Vec<u32> = (0..*parts as usize).map(|part| *dst.add(part * 3)).collect();
-                assert_eq!(got, *want, "{asked} groups in {parts} parts");
-                for part in 0..*parts as usize {
-                    assert_eq!((*dst.add(part * 3 + 1), *dst.add(part * 3 + 2)), (1, 1), "{asked} groups, part {part}");
+            for ((name, kind, parts, records), (_, dst, notes)) in cases.iter().zip(&bufs) {
+                let w = words_of(*kind);
+                // The notes' words: 1 and 2 the mesh groups asked (largest, sum), 3 the records
+                // cut, 4 the records of all ones, 5 the records changed, 6 the records read.
+                let mut sums = [0u32; 7];
+                for (i, record) in records.iter().enumerate() {
+                    let made = reference(*kind, *parts, record);
+                    let at = i * w;
+                    for (k, want) in made.words.iter().enumerate() {
+                        assert_eq!(*dst.1.add(at + k), *want, "{name}: record {i} word {k}");
+                    }
+                    if parts.is_none() {
+                        // The words past the counts are the title's, as it wrote them.
+                        for k in made.words.len()..w {
+                            assert_eq!(*dst.1.add(at + k), record[k], "{name}: record {i} word {k}");
+                        }
+                    }
+                    let orig = &record[..if *kind <= 1 { 2 } else { 3 }];
+                    sums[3] += u32::from(made.cut);
+                    sums[4] += u32::from(made.empty);
+                    sums[5] += u32::from(&made.counts[..orig.len()] != orig);
+                    sums[6] += 1;
+                    if *kind == 10 && made.counts[0] != 0 {
+                        sums[1] = sums[1].max(made.counts[0]);
+                        sums[2] += made.counts[0].min(1 << 24);
+                    }
                 }
-                assert_eq!(*dst.add(*parts as usize * 3), 0, "{asked} groups: nothing past the last part");
-                let run: u32 = want.iter().sum();
-                assert_eq!(*budget.add(0), run * 64);
-                assert_eq!(*budget.add(5), u32::from(run != *asked), "{asked} groups: counted as changed only where cut");
-                assert_eq!(*budget.add(6), 1);
+                if let Some(parts) = parts {
+                    assert_eq!(*dst.1.add(*parts as usize * 3), 0, "{name}: nothing past the last part");
+                }
+                assert_eq!(*notes.1.add(0), 0, "{name}: word 0 is not used");
+                for (k, want) in sums.iter().enumerate().skip(1) {
+                    assert_eq!(*notes.1.add(k), *want, "{name}: notes word {k}");
+                }
             }
-
-            // Verify Case 3 (mesh: 10 + 50 valid, u32::MAX clamped to 0).
-            assert_eq!((*mesh_dst_p.add(0), *mesh_dst_p.add(1), *mesh_dst_p.add(2)), (10, 1, 1));
-            assert_eq!((*mesh_dst_p.add(3), *mesh_dst_p.add(4), *mesh_dst_p.add(5)), (50, 1, 1));
-            assert_eq!((*mesh_dst_p.add(6), *mesh_dst_p.add(7), *mesh_dst_p.add(8)), (0, 0, 0));
-            assert_eq!(*mesh_budget_p.add(0), 60 * 128);
-            assert_eq!(*mesh_budget_p.add(1), 50, "largest_asked = 50");
-            assert_eq!(*mesh_budget_p.add(2), 60, "all_asked = 10 + 50");
-            assert_eq!(*mesh_budget_p.add(5), 1, "1 mesh sentinel record changed");
-            assert_eq!(*mesh_budget_p.add(6), 3, "all 3 mesh records counted");
-
-            // Verify Case 4 (64 * 2^26 upper-bound saturation stress test: only records 0 and 1 fit).
-            for i in 0..64usize {
-                let expected = if i < 2 { (1, 1u32 << 26) } else { (0, 0) };
-                assert_eq!(
-                    (*wrap_dst_p.add(i * 4), *wrap_dst_p.add(i * 4 + 1)),
-                    expected,
-                    "record {i} mismatch in 64x2^26 upper-bound saturation test"
-                );
-            }
-            assert_eq!(*wrap_budget_p.add(0), 1u32 << 27, "budget must saturate at BUDGET");
-            assert_eq!(*wrap_budget_p.add(5), 62, "records 2..64 (62 records) must be clamped");
-            assert_eq!(*wrap_budget_p.add(6), 64, "all 64 records counted");
         }
     }
 }

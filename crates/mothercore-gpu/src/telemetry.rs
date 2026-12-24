@@ -100,6 +100,11 @@ struct G4 {
     indirect_dropped: u64,
     dispatch_mesh: u64,
     execute_indirect: u64,
+    /// Indirect records cut at the host's limit, those not filled (run empty), and direct
+    /// dispatches cut at the limit.
+    indirect_cut: u64,
+    indirect_unfilled: u64,
+    dispatch_cut: u64,
 }
 
 impl G4 {
@@ -113,7 +118,7 @@ impl G4 {
         };
         format!(
             "G4: 10 s: loops_stopped={}{remark}, loop_limit={}, mesh_yz_ignored={}, indirect_dropped={}, \
-             DispatchMesh={}, ExecuteIndirect={}, mesh_x_cut={}",
+             DispatchMesh={}, ExecuteIndirect={}, mesh_x_cut={}, indirect_cut={}, indirect_unfilled={}, dispatch_cut={}",
             self.loops_stopped.unwrap_or(0),
             self.loop_limit,
             self.mesh_yz_cut,
@@ -121,6 +126,9 @@ impl G4 {
             self.dispatch_mesh,
             self.execute_indirect,
             self.mesh_x_cut,
+            self.indirect_cut,
+            self.indirect_unfilled,
+            self.dispatch_cut,
         )
     }
 }
@@ -135,6 +143,9 @@ pub(crate) fn log_g4_ten_seconds() {
     let loops_stopped = crate::loopreport::take_stopped();
     #[cfg(not(feature = "diagnostics"))]
     let loops_stopped = None;
+    // The rise of totals kept since the start.
+    static CUT_SAID: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    let rise = |i: usize, total: u64| total.saturating_sub(CUT_SAID[i].swap(total, Ordering::Relaxed));
     let line = G4 {
         loops_stopped,
         loop_limit: mothercore_shader::emit::loop_limit(),
@@ -143,6 +154,9 @@ pub(crate) fn log_g4_ten_seconds() {
         indirect_dropped: G4_INDIRECT_DROPPED.swap(0, Ordering::Relaxed),
         dispatch_mesh: G4_DISPATCH_MESH.swap(0, Ordering::Relaxed),
         execute_indirect: G4_EXECUTE_INDIRECT.swap(0, Ordering::Relaxed),
+        indirect_cut: rise(0, crate::indirect::CUT[0].load(Ordering::Relaxed)),
+        indirect_unfilled: rise(1, crate::indirect::CUT[1].load(Ordering::Relaxed)),
+        dispatch_cut: rise(2, crate::draw::dispatch_cut_now()),
     }
     .line();
     tracing::info!("{line}");
@@ -365,7 +379,7 @@ mod tests {
         assert_eq!(
             line,
             "G4: 10 s: loops_stopped=0 (no loop has a limit), loop_limit=0, mesh_yz_ignored=0, indirect_dropped=0, \
-             DispatchMesh=0, ExecuteIndirect=0, mesh_x_cut=0"
+             DispatchMesh=0, ExecuteIndirect=0, mesh_x_cut=0, indirect_cut=0, indirect_unfilled=0, dispatch_cut=0"
         );
         for (key, want) in [
             ("loops_stopped", 0),
@@ -375,6 +389,9 @@ mod tests {
             ("DispatchMesh", 0),
             ("ExecuteIndirect", 0),
             ("mesh_x_cut", 0),
+            ("indirect_cut", 0),
+            ("indirect_unfilled", 0),
+            ("dispatch_cut", 0),
         ] {
             assert_eq!(counter(&line, key), Some(want), "{key} in {line}");
         }
@@ -388,13 +405,16 @@ mod tests {
             indirect_dropped: 7,
             dispatch_mesh: 123,
             execute_indirect: 456,
+            indirect_cut: 5,
+            indirect_unfilled: 6,
+            dispatch_cut: 8,
             ..G4::default()
         }
         .line();
         assert_eq!(
             line,
             "G4: 10 s: loops_stopped=0 (no loop has a limit), loop_limit=0, mesh_yz_ignored=3, indirect_dropped=7, \
-             DispatchMesh=123, ExecuteIndirect=456, mesh_x_cut=2"
+             DispatchMesh=123, ExecuteIndirect=456, mesh_x_cut=2, indirect_cut=5, indirect_unfilled=6, dispatch_cut=8"
         );
         assert_eq!(counter(&line, "mesh_yz_ignored"), Some(3));
         assert_eq!(counter(&line, "mesh_x_cut"), Some(2));

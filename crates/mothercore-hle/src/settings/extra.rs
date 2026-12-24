@@ -139,12 +139,6 @@ pub(super) const STARTS: &[Start] = &[
         first: None,
     },
     Start {
-        key: "allow_gate_violations",
-        store: Store::Settings,
-        values: OFF_ON,
-        first: None,
-    },
-    Start {
         key: "perf_overlay",
         store: Store::Settings,
         values: OFF_ON,
@@ -317,7 +311,7 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
             } else {
                 super::file_value(s, o.key).or_else(|| menu::value(s, o.key))
             };
-            let mut index = raw
+            raw
                 .as_deref()
                 .and_then(|k| {
                     o.values
@@ -325,11 +319,7 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
                         .position(|(v, _)| *v == k)
                         .or_else(|| match_first_value(o, k))
                 })
-                .unwrap_or_else(|| default_of(o));
-            if o.key == "allow_gate_violations" && selected_profile(s) != "performance" {
-                index = 0;
-            }
-            index
+                .unwrap_or_else(|| default_of(o))
         }
     };
     Selection { index, custom: None }
@@ -522,23 +512,13 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         return;
     }
     if o.store == Store::Settings {
-        if o.key == "allow_gate_violations" && value == "1" && selected_profile(s) != "performance" {
-            s.menu.note = Some(mothercore_core::i18n::text("look.start.allow_gate_violations.restricted").to_owned());
-            return;
-        }
         // Keep explicit shared values in settings.ini so the launcher sees F10 changes even
         // when the choice is returned to its default first value.
         super::set_file_value(s, o.key, Some(value));
-        if o.key == "profile" && value != "performance" {
-            // Gate violations are restricted to Performance and are never left armed elsewhere.
-            super::set_file_value(s, "allow_gate_violations", Some("off"));
-        }
         if o.key == "overlay_style" {
             mothercore_gpu::overlay::perf::set_style(mothercore_gpu::overlay::perf::Style::of(value));
         }
-        let note = if o.key == "allow_gate_violations" && value == "1" {
-            format!("; {}", mothercore_core::i18n::text("look.start.allow_gate_violations.warning"))
-        } else if live_now(o) {
+        let note = if live_now(o) {
             String::new()
         } else {
             " at the next start".to_owned()

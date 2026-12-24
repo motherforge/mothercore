@@ -177,20 +177,40 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
-        // The driver's compiler crashed on this pipeline before: never made,
-        // without waking a worker. Ported from RedHex, from eikkapine/jaxe
-        // amd 09023980 (mothercore #208: amdxc64.dll+0x861b9f).
-        if is_bad_key(&self.key) {
-            SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "pipeline: not made, the driver's compiler crashed on it before (MOTHERCORE_WARM_BAD=0: the list is unread)");
-            let _ = self.made.set(None);
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
-            return;
+        // A driver compiler crash recorded in warm-bad.txt: retried by
+        // default; skipped only with both explicit non-parity opt-ins
+        // (`MOTHERCORE_ALLOW_NON_PARITY=1` and
+        // `MOTHERCORE_SKIP_CRASHED_PIPELINES=1`). Ported from RedHex, from
+        // eikkapine/jaxe amd 09023980 (mothercore #208: amdxc64.dll+0x861b9f).
+        let listed_bad_key = is_bad_key(&self.key);
+        if listed_bad_key {
+            if recorded_crash_mode() == RecordedCrashAction::SkipNonParity {
+                SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    pipeline = %self.key,
+                    shaders = ?self.shaders,
+                    "pipeline: not made, the driver's compiler crashed on it before and MOTHERCORE_SKIP_CRASHED_PIPELINES=1 with MOTHERCORE_ALLOW_NON_PARITY=1 is set (non-parity; recorded in warm-bad.txt)"
+                );
+                let _ = self.made.set(None);
+                let (lock, done) = &DONE;
+                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                done.notify_all();
+                return;
+            }
+            RETRIED_BAD.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                pipeline = %self.key,
+                shaders = ?self.shaders,
+                "pipeline: the driver's compiler crashed on it before (recorded in warm-bad.txt); it is being retried on this start (skipping crashed pipelines needs MOTHERCORE_SKIP_CRASHED_PIPELINES=1 with MOTHERCORE_ALLOW_NON_PARITY=1, non-parity)"
+            );
         }
         if let Some(why) = left_out(&self.shaders) {
-            tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
+            tracing::info!(
+                pipeline = %self.key,
+                reason = why,
+                left_out = LEFT_OUT_NON_PARITY.load(Ordering::Relaxed),
+                "pipeline: left out (non-parity)"
+            );
             let _ = self.made.set(None);
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -301,6 +321,11 @@ impl Pending {
             done.notify_all();
             return;
         };
+        // A pipeline listed after a past crash that compiles cleanly again:
+        // clear its stale warm-bad.txt entry (never one from this run).
+        if listed_bad_key && made.is_some() {
+            clear_stale_bad_key(&self.key);
+        }
         // A worker or the progress thread can pause retention while the driver builds.
         // A draw that asked meanwhile still wins under the queue lock in release_if_unasked.
         let keep_finished = always_keep
@@ -3207,6 +3232,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
 /// the ones that leave promptly. A thread stuck in a driver call past the short
 /// deadline is left detached so a hung driver cannot freeze process exit.
 pub(crate) fn shutdown() {
+    say_left_out_non_parity();
     crate::SHUTTING_DOWN.store(true, Ordering::SeqCst);
     {
         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -3258,6 +3284,7 @@ static HOLD_PEAK: AtomicU64 = AtomicU64::new(0);
 /// a batch of 10 or more.
 fn say_drained() {
     use super::blobs::{LOADED, MADE};
+    say_left_out_non_parity();
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
         let (from_blob, compiled) = super::blobs::in_play_counts();
         tracing::debug!(
@@ -3282,6 +3309,8 @@ fn say_drained() {
             created_graphics = CREATED[0].load(Ordering::Relaxed),
             created_compute = CREATED[1].load(Ordering::Relaxed),
             skipped_compiler_crash_list = SKIPPED_BAD.load(Ordering::Relaxed),
+            retried_compiler_crash_list = RETRIED_BAD.load(Ordering::Relaxed),
+            left_out_non_parity = LEFT_OUT_NON_PARITY.load(Ordering::Relaxed),
             workers_lost_to_compiler_crashes = GUARD_CAUGHT.load(Ordering::Relaxed),
             short_wait_episodes = SHORT[0].load(Ordering::Relaxed),
             short_wait_episode_ms = SHORT[1].load(Ordering::Relaxed),
@@ -3322,26 +3351,106 @@ fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
     (hashes, invalid)
 }
 
-/// Shader hashes whose pipelines are skipped via `MOTHERCORE_LEAVE_OUT=<hash>[,...]`.
+/// Whether an explicit opt-in variable is `1` (surrounding whitespace
+/// ignored); gate-relaxing switches are opt-in only.
+fn opt_in_one(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// What `MOTHERCORE_LEAVE_OUT` does under `MOTHERCORE_ALLOW_NON_PARITY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaveOutAction {
+    /// Unset or blank: nothing is left out.
+    Off,
+    /// Set without `MOTHERCORE_ALLOW_NON_PARITY=1`: ignored with one warning.
+    IgnoredNoOptIn,
+    /// Both set: non-parity, pipelines using the listed shader hashes are left out.
+    NonParity,
+}
+
+fn leave_out_action(leave_out: Option<&str>, allow_non_parity: Option<&str>) -> LeaveOutAction {
+    if !leave_out.is_some_and(|v| !v.trim().is_empty()) {
+        return LeaveOutAction::Off;
+    }
+    if !opt_in_one(allow_non_parity) {
+        return LeaveOutAction::IgnoredNoOptIn;
+    }
+    if parse_leave_out(leave_out).0.is_empty() {
+        LeaveOutAction::Off
+    } else {
+        LeaveOutAction::NonParity
+    }
+}
+
+/// Pipelines left out via `MOTHERCORE_LEAVE_OUT` in this run (non-parity).
+static LEFT_OUT_NON_PARITY: AtomicU64 = AtomicU64::new(0);
+/// Highest left-out total already said as a warning.
+static LEFT_OUT_REPORTED: AtomicU64 = AtomicU64::new(0);
+
+/// Logs the total pipelines left out by `MOTHERCORE_LEAVE_OUT` so far, once
+/// per new total (`non-parity`): at a queue drain and at shutdown.
+fn say_left_out_non_parity() {
+    let left_out = LEFT_OUT_NON_PARITY.load(Ordering::Relaxed);
+    if left_out > LEFT_OUT_REPORTED.swap(left_out, Ordering::Relaxed) {
+        tracing::warn!(
+            pipelines = left_out,
+            "pipelines: {} left out via MOTHERCORE_LEAVE_OUT (non-parity)",
+            left_out
+        );
+    }
+}
+
+/// Shader hashes whose pipelines are skipped via `MOTHERCORE_LEAVE_OUT=<hash>[,...]`
+/// only with the explicit `MOTHERCORE_ALLOW_NON_PARITY=1` opt-in.
 fn leave_out() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
         let value = std::env::var("MOTHERCORE_LEAVE_OUT").ok();
+        let allow = std::env::var("MOTHERCORE_ALLOW_NON_PARITY").ok();
+        let action = leave_out_action(value.as_deref(), allow.as_deref());
         let (hashes, invalid) = parse_leave_out(value.as_deref());
-        if !invalid.is_empty() {
-            tracing::warn!(
-                invalid = ?invalid,
-                valid = hashes.len(),
-                "MOTHERCORE_LEAVE_OUT ignored invalid shader hash entries"
-            );
+        match action {
+            LeaveOutAction::Off => {
+                if !invalid.is_empty() {
+                    tracing::warn!(
+                        invalid = ?invalid,
+                        valid = hashes.len(),
+                        "MOTHERCORE_LEAVE_OUT ignored invalid shader hash entries"
+                    );
+                }
+                Vec::new()
+            }
+            LeaveOutAction::IgnoredNoOptIn => {
+                tracing::warn!(
+                    hashes = hashes.len(),
+                    "MOTHERCORE_LEAVE_OUT is ignored without MOTHERCORE_ALLOW_NON_PARITY=1; no pipelines are left out"
+                );
+                Vec::new()
+            }
+            LeaveOutAction::NonParity => {
+                if !invalid.is_empty() {
+                    tracing::warn!(
+                        invalid = ?invalid,
+                        valid = hashes.len(),
+                        "MOTHERCORE_LEAVE_OUT ignored invalid shader hash entries"
+                    );
+                }
+                tracing::warn!(
+                    hashes = hashes.len(),
+                    "MOTHERCORE_LEAVE_OUT is active (non-parity): pipelines using the {} listed shader hash(es) are left out",
+                    hashes.len()
+                );
+                hashes
+            }
         }
-        hashes
     })
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
-    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
-        return Some("named in MOTHERCORE_LEAVE_OUT");
+    let hashes = leave_out();
+    if !hashes.is_empty() && shaders.iter().any(|s| hashes.contains(&s.hash)) {
+        LEFT_OUT_NON_PARITY.fetch_add(1, Ordering::Relaxed);
+        return Some("named in MOTHERCORE_LEAVE_OUT (non-parity)");
     }
     None
 }
@@ -3354,15 +3463,75 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 /// `<key> ...` lines remain compatible and `#` begins a comment.
 pub(crate) const WARM_BAD_FILE: &str = "warm-bad.txt";
 
-/// Pipelines not made for being on the warm-bad list: the driver's compiler
-/// crashed on them before.
+/// Pipelines skipped from `warm-bad.txt` only with both explicit non-parity
+/// opt-ins (`MOTHERCORE_SKIP_CRASHED_PIPELINES=1` and
+/// `MOTHERCORE_ALLOW_NON_PARITY=1`).
 static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
+/// Pipelines recorded in `warm-bad.txt` that were retried by default
+/// (`MOTHERCORE_SKIP_CRASHED_PIPELINES=1` with `MOTHERCORE_ALLOW_NON_PARITY=1` skips them).
+static RETRIED_BAD: AtomicU64 = AtomicU64::new(0);
 /// Workers the driver's compiler crashed under and `lost` replaced.
 static GUARD_CAUGHT: AtomicU64 = AtomicU64::new(0);
 
 /// The keys of the pipelines the driver's compiler crashed or hung on.
 /// Loaded on first use; `MOTHERCORE_WARM_BAD=0` leaves the file unread.
 static BAD_KEYS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// Serializes edits of `warm-bad.txt` by crashed workers and by a pipeline
+/// that compiles cleanly again.
+static WARM_BAD_FILE_LOCK: Mutex<()> = Mutex::new(());
+/// Keys whose compile crashed in this run: a successful compile of another
+/// copy must not clear a crash recorded now.
+static CRASHED_THIS_RUN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// What a pipeline recorded in `warm-bad.txt` does on a later start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordedCrashAction {
+    /// Not on the list: nothing to retry or skip.
+    NotListed,
+    /// On the list, but skipping is not double-opted-in: try it again and log
+    /// that it is being retried.
+    Retry,
+    /// Both `MOTHERCORE_SKIP_CRASHED_PIPELINES=1` and
+    /// `MOTHERCORE_ALLOW_NON_PARITY=1`: leave it out (non-parity).
+    SkipNonParity,
+}
+
+fn recorded_crash_action(
+    listed: bool,
+    skip_crashed: Option<&str>,
+    allow_non_parity: Option<&str>,
+) -> RecordedCrashAction {
+    if !listed {
+        return RecordedCrashAction::NotListed;
+    }
+    if opt_in_one(skip_crashed) && opt_in_one(allow_non_parity) {
+        RecordedCrashAction::SkipNonParity
+    } else {
+        RecordedCrashAction::Retry
+    }
+}
+
+/// The recorded-crash policy for this process: retried by default, skipped
+/// only with both explicit opt-ins, with one warning when skip is ignored.
+fn recorded_crash_mode() -> RecordedCrashAction {
+    static MODE: OnceLock<RecordedCrashAction> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let skip = std::env::var("MOTHERCORE_SKIP_CRASHED_PIPELINES").ok();
+        let allow = std::env::var("MOTHERCORE_ALLOW_NON_PARITY").ok();
+        let action = recorded_crash_action(true, skip.as_deref(), allow.as_deref());
+        match action {
+            RecordedCrashAction::SkipNonParity => tracing::warn!(
+                "MOTHERCORE_SKIP_CRASHED_PIPELINES=1 is active (non-parity): pipelines recorded in warm-bad.txt are left out"
+            ),
+            _ if opt_in_one(skip.as_deref()) => tracing::warn!(
+                "MOTHERCORE_SKIP_CRASHED_PIPELINES=1 is ignored without MOTHERCORE_ALLOW_NON_PARITY=1; recorded crashed pipelines are retried"
+            ),
+            _ => {}
+        }
+        action
+    })
+}
 
 /// Whether `warm-bad.txt` is ignored (`MOTHERCORE_WARM_BAD=0`).
 fn warm_bad_disabled() -> bool {
@@ -3483,12 +3652,122 @@ fn has_strike(listed: &str, key: &str, fingerprint: &str) -> bool {
     })
 }
 
+/// Whether a `warm-bad.txt` line applies to `key` under `fingerprint`
+/// (the format [`parse_bad_keys`] and [`has_strike`] read), including its
+/// `# strike` comment lines.
+fn bad_line_matches(line: &str, key: &str, fingerprint: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix("# strike ") {
+        let tag = format!("fp={fingerprint}");
+        let mut parts = rest.split_whitespace();
+        return parts.next() == Some(key) && parts.next() == Some(tag.as_str());
+    }
+    if trimmed.starts_with('#') {
+        return false;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if let Some(second) = parts.next() {
+        if let Some(fp) = second.strip_prefix("fp=")
+            && is_hex(fp, 16)
+        {
+            return first == key && fp == fingerprint;
+        }
+        if is_hex(first, 16) && is_hex(second, 32) {
+            return first == fingerprint && second == key;
+        }
+    }
+    first == key
+}
+
+/// Removes `key`'s entries (and strikes) for `fingerprint` from `warm-bad.txt`
+/// text, keeping every other line; `None` when nothing matched. Bare-key
+/// lines apply regardless of fingerprint and are removed as well.
+fn remove_bad_key_lines(text: &str, key: &str, fingerprint: &str) -> Option<String> {
+    let mut kept = Vec::new();
+    let mut removed = false;
+    for line in text.lines() {
+        if bad_line_matches(line, key, fingerprint) {
+            removed = true;
+        } else {
+            kept.push(line);
+        }
+    }
+    if !removed {
+        return None;
+    }
+    let mut updated = kept.join("\n");
+    if !updated.is_empty() {
+        updated.push('\n');
+    }
+    Some(updated)
+}
+
+fn note_crashed_this_run(key: &str) {
+    let mut crashed = CRASHED_THIS_RUN.lock().unwrap_or_else(|e| e.into_inner());
+    crashed.get_or_insert_with(HashSet::new).insert(key.to_owned());
+}
+
+fn crashed_this_run(key: &str) -> bool {
+    CRASHED_THIS_RUN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|keys| keys.contains(key))
+}
+
+/// Clears `key`'s stale `warm-bad.txt` entry after it compiles successfully.
+/// Only entries for the current fingerprint (or bare-key lines) are removed;
+/// other lines stay. Rewritten under [`WARM_BAD_FILE_LOCK`] through a
+/// temporary file; a crash recorded in this run is left in place.
+fn clear_stale_bad_key(key: &str) {
+    let Some(dir) = super::blobs::dir() else {
+        return;
+    };
+    let path = dir.join(WARM_BAD_FILE);
+    let fingerprint = warm_fingerprint();
+    let _file = WARM_BAD_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if crashed_this_run(key) {
+        return;
+    }
+    let listed = std::fs::read_to_string(&path).unwrap_or_default();
+    let Some(updated) = remove_bad_key_lines(&listed, key, &fingerprint) else {
+        bad_keys(|keys| {
+            keys.remove(key);
+        });
+        return;
+    };
+    let tmp = dir.join(format!("{WARM_BAD_FILE}.tmp"));
+    let written = std::fs::write(&tmp, updated.as_bytes()).is_ok()
+        && match std::fs::rename(&tmp, &path) {
+            Ok(()) => true,
+            Err(_) => {
+                let ok = std::fs::write(&path, updated.as_bytes()).is_ok();
+                let _ = std::fs::remove_file(&tmp);
+                ok
+            }
+        };
+    if written {
+        bad_keys(|keys| {
+            keys.remove(key);
+        });
+    } else {
+        tracing::debug!(path = %path.display(), "warm-bad.txt: stale crash entry could not be cleared");
+    }
+}
+
 fn bad_keys<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
     let mut keys = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
     let keys = keys.get_or_insert_with(|| {
         if warm_bad_disabled() {
             return Default::default();
         }
+        let _ = recorded_crash_mode();
         let listed = super::blobs::dir()
             .and_then(|d| std::fs::read_to_string(d.join(WARM_BAD_FILE)).ok())
             .unwrap_or_default();
@@ -3713,9 +3992,9 @@ fn warm_mesh(p: &HostPipeline) {
 /// first pages in `amdxc64.dll`, mothercore #208) and the thread that deals with
 /// what it left. The handler does the least there is: it notes where,
 /// signals, and leaves the worker asleep for good. No allocation, no lock,
-/// no file: the crash may have been under any of them. The watcher puts the
-/// pipeline on the list of those left out (`warm-bad.txt`), says it is not
-/// made and starts another worker.
+/// no file: the crash may have been under any of them. The watcher records the
+/// pipeline in `warm-bad.txt` (retried by default; skipped only with the
+/// non-parity opt-ins), says so and starts another worker.
 fn guard_start() {
     use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
     use windows_sys::Win32::System::Threading::CreateEventW;
@@ -3844,7 +4123,7 @@ const STUCK_AFTER_CRASH: Duration = Duration::from_secs(120);
 /// it for good and the title stands frozen. So after a crash, pipelines
 /// in the making with none created or loaded by the driver for
 /// [`STUCK_AFTER_CRASH`] end the run as a host failure: the pipeline is on
-/// `warm-bad.txt` already, and the next run passes over it.
+/// `warm-bad.txt` already, and later runs retry it by default.
 fn watch() {
     use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
     let created = || super::blobs::MADE.load(Ordering::Relaxed) + super::blobs::LOADED.load(Ordering::Relaxed);
@@ -3876,7 +4155,9 @@ fn watch() {
                 crate::host::fail(format_args!(
                     "pipelines: none created in {} s since the driver's compiler crashed, with {} in the making: \
                      the driver is stuck where the crash left it. The pipeline it crashed on is in warm-bad.txt, \
-                     and the next run passes over it (mothercore #208; MOTHERCORE_COMPILER_GUARD=0: not caught)",
+                     and later runs retry it unless skipping crashed pipelines is explicitly enabled with \
+                     MOTHERCORE_SKIP_CRASHED_PIPELINES=1 and MOTHERCORE_ALLOW_NON_PARITY=1 (non-parity; \
+                     mothercore #208; MOTHERCORE_COMPILER_GUARD=0: not caught)",
                     STUCK_AFTER_CRASH.as_secs(),
                     making_now()
                 ));
@@ -3900,29 +4181,32 @@ fn lost(slot: usize) {
         shaders = ?p.shaders,
         rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
         address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
-        "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (mothercore #208; MOTHERCORE_COMPILER_GUARD=0: not caught)"
+        "the driver's compiler crashed making a pipeline: it is recorded in warm-bad.txt and retried on the next start by default, the worker is replaced (non-parity skip only with MOTHERCORE_SKIP_CRASHED_PIPELINES=1 and MOTHERCORE_ALLOW_NON_PARITY=1; mothercore #208; MOTHERCORE_COMPILER_GUARD=0: not caught)"
     );
-    // Left out for the rest of this run either way.
-    let known = bad_keys(|keys| !keys.insert(p.key.clone()));
-    if !known
-        && let Some(dir) = super::blobs::dir()
+    let path = super::blobs::dir().map(|dir| dir.join(WARM_BAD_FILE));
     {
-        use std::io::Write;
-        let path = dir.join(WARM_BAD_FILE);
-        let fingerprint = warm_fingerprint();
-        // These crashes depend on load and do not hit the same pipelines
-        // every run, and a lasting pipeline left out stays broken in every
-        // later run: the first crash is only a strike (a comment, which no
-        // reader of the file takes as an entry); a second crash of the same
-        // pipeline under the same fingerprint, in a later run, lists it.
-        let listed = std::fs::read_to_string(&path).unwrap_or_default();
-        let line = if has_strike(&listed, &p.key, &fingerprint) {
-            format_bad_entry(&p.key, &fingerprint, &format!("ended the compiler in two runs: {:?}", p.shaders))
-        } else {
-            strike_line(&p.key, &fingerprint, &format!("{:?}", p.shaders))
-        };
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = writeln!(f, "{line}");
+        let _file = WARM_BAD_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        note_crashed_this_run(&p.key);
+        // Listed for the rest of this run; by default later starts retry it.
+        let known = bad_keys(|keys| !keys.insert(p.key.clone()));
+        if !known
+            && let Some(path) = &path
+        {
+            use std::io::Write;
+            let fingerprint = warm_fingerprint();
+            // These crashes depend on load and do not hit the same pipelines
+            // every run: the first crash is only a strike (a comment, which no
+            // reader of the file takes as an entry); a second crash of the same
+            // pipeline under the same fingerprint, in a later run, lists it.
+            let listed = std::fs::read_to_string(path).unwrap_or_default();
+            let line = if has_strike(&listed, &p.key, &fingerprint) {
+                format_bad_entry(&p.key, &fingerprint, &format!("ended the compiler in two runs: {:?}", p.shaders))
+            } else {
+                strike_line(&p.key, &fingerprint, &format!("{:?}", p.shaders))
+            };
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(f, "{line}");
+            }
         }
     }
     let _ = p.made.set(None);
@@ -3944,7 +4228,8 @@ fn lost(slot: usize) {
     if caught > MAX_GUARD_REPLACEMENTS {
         crate::host::fail(format_args!(
             "pipelines: the driver's compiler crashed {caught} times in this run; each crash is noted in warm-bad.txt \
-             and a pipeline that crashes it in two runs is left out from then on (mothercore #208; MOTHERCORE_COMPILER_GUARD=0: \
+             and later starts retry the pipeline unless MOTHERCORE_SKIP_CRASHED_PIPELINES=1 with \
+             MOTHERCORE_ALLOW_NON_PARITY=1 is set (non-parity; mothercore #208; MOTHERCORE_COMPILER_GUARD=0: \
              not caught)"
         ));
     } else if !spawn_worker() {
@@ -4599,6 +4884,71 @@ mod tests {
     }
 
     #[test]
+    fn recorded_compiler_crashes_are_retried_unless_both_opt_ins_are_set() {
+        let opt_in = |v: Option<&str>| v.is_some_and(|s| s.trim() == "1");
+        for skip in [None, Some(""), Some("0"), Some("1"), Some(" 1 "), Some("true"), Some("on")] {
+            for allow in [None, Some(""), Some("0"), Some("1"), Some(" 1 "), Some("true"), Some("on")] {
+                // Not listed: nothing to act on.
+                assert_eq!(
+                    recorded_crash_action(false, skip, allow),
+                    RecordedCrashAction::NotListed,
+                    "not listed: skip={skip:?} allow={allow:?}"
+                );
+                // Listed: retried by default; skipped only with both opt-ins.
+                let expected = if opt_in(skip) && opt_in(allow) {
+                    RecordedCrashAction::SkipNonParity
+                } else {
+                    RecordedCrashAction::Retry
+                };
+                assert_eq!(
+                    recorded_crash_action(true, skip, allow),
+                    expected,
+                    "listed: skip={skip:?} allow={allow:?}"
+                );
+            }
+        }
+        assert_eq!(recorded_crash_action(true, None, None), RecordedCrashAction::Retry);
+        assert_eq!(recorded_crash_action(true, Some("1"), None), RecordedCrashAction::Retry);
+        assert_eq!(recorded_crash_action(true, None, Some("1")), RecordedCrashAction::Retry);
+        assert_eq!(recorded_crash_action(true, Some("1"), Some("0")), RecordedCrashAction::Retry);
+        assert_eq!(recorded_crash_action(true, Some("1"), Some("1")), RecordedCrashAction::SkipNonParity);
+    }
+
+    #[test]
+    fn a_successful_pipeline_clears_only_its_stale_warm_bad_entry() {
+        let key = "0123456789abcdef0123456789abcdef";
+        let other = "fedcba9876543210fedcba9876543210";
+        let fp = "8899aabbccddeeff";
+        let other_fp = "0011223344556677";
+        let entry = format_bad_entry(key, fp, "ended the compiler in two runs: [\"aa\"]");
+        let strike = strike_line(key, fp, "[\"aa\"]");
+        let other_fp_entry = format_bad_entry(key, other_fp, "other translator");
+        let other_fp_strike = strike_line(key, other_fp, "[\"aa\"]");
+        let other_entry = format_bad_entry(other, fp, "another pipeline");
+        let fp_first = format!("{fp} {key} legacy fp-first");
+        let bare = format!("{key} bare key");
+        let bad_tag = format!("{key} fp=nothex bad tag still applies");
+        let text = format!(
+            "# comment\n{entry}\n{strike}\n{other_fp_entry}\n{other_fp_strike}\n{other_entry}\n{fp_first}\n{bare}\n{bad_tag}\n"
+        );
+
+        let updated = remove_bad_key_lines(&text, key, fp).expect("matching lines removed");
+        assert_eq!(parse_bad_keys(&updated, fp), HashSet::from([other.to_owned()]));
+        assert_eq!(parse_bad_keys(&updated, other_fp), HashSet::from([key.to_owned()]));
+        assert!(updated.contains("# comment"));
+        assert!(updated.contains(&other_fp_entry));
+        assert!(updated.contains(&other_fp_strike));
+        assert!(updated.contains(&other_entry));
+        for removed in [&entry, &strike, &fp_first, &bare, &bad_tag] {
+            assert!(!updated.contains(removed.as_str()), "still contains {removed:?}");
+        }
+        // Only the current fingerprint's entries (and bare keys) are cleared.
+        assert_eq!(remove_bad_key_lines(&other_fp_entry, key, fp), None);
+        assert_eq!(remove_bad_key_lines(&other_entry, key, fp), None);
+        assert_eq!(remove_bad_key_lines("# comment\n\n", key, fp), None);
+    }
+
+    #[test]
     fn quad_mask_variants_stay_resident_only_while_commit_headroom_holds() {
         assert!(keeps_quad_variant(true, false));
         // Low Windows commit headroom pauses their retention, as the drawn pipelines'.
@@ -5232,7 +5582,7 @@ mod tests {
 mod leave_out_tests {
     use std::sync::{Arc, OnceLock};
 
-    use super::{left_out, parse_leave_out, Shader};
+    use super::{LeaveOutAction, Shader, leave_out_action, left_out, parse_leave_out};
 
     #[test]
     fn glass_prepass_is_not_skipped_automatically_on_amd() {
@@ -5266,5 +5616,38 @@ mod leave_out_tests {
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn leave_out_is_ignored_without_the_explicit_non_parity_opt_in() {
+        let hash = "cad3ecfdcdcf2a7d";
+        let all_allow = [None, Some(""), Some("0"), Some("1"), Some(" 1 "), Some("true"), Some("on")];
+        let all_leave = [None, Some(""), Some("   "), Some("0"), Some(hash), Some("not-a-hash")];
+        for allow in all_allow {
+            for leave in all_leave {
+                let configured = leave.is_some_and(|v| !v.trim().is_empty());
+                let expected = if !configured {
+                    LeaveOutAction::Off
+                } else if !allow.is_some_and(|v| v.trim() == "1") {
+                    LeaveOutAction::IgnoredNoOptIn
+                } else if leave == Some(hash) {
+                    LeaveOutAction::NonParity
+                } else {
+                    LeaveOutAction::Off
+                };
+                assert_eq!(
+                    leave_out_action(leave, allow),
+                    expected,
+                    "leave={leave:?} allow={allow:?}"
+                );
+            }
+        }
+        // The default and portable/hash forms of the opt-in do not enable it.
+        assert_eq!(leave_out_action(Some(hash), None), LeaveOutAction::IgnoredNoOptIn);
+        assert_eq!(leave_out_action(Some(hash), Some("true")), LeaveOutAction::IgnoredNoOptIn);
+        assert_eq!(leave_out_action(Some(hash), Some("on")), LeaveOutAction::IgnoredNoOptIn);
+        assert_eq!(leave_out_action(Some(hash), Some("0")), LeaveOutAction::IgnoredNoOptIn);
+        assert_eq!(leave_out_action(Some(hash), Some("1")), LeaveOutAction::NonParity);
+        assert_eq!(leave_out_action(Some(hash), Some(" 1 ")), LeaveOutAction::NonParity);
     }
 }
