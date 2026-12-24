@@ -1,5 +1,5 @@
-# Pipelines the title's draws are known to ask for, used by a first run only: one with no
-# drawn-pipelines.txt and no quad-pipelines.txt of its own (created.rs, `first_run`).
+# Pipelines the title's draws are known to ask for, used by a first run only: one whose own
+# drawn-pipelines.txt is missing or has fewer than 200 keys (created.rs, `first_run`).
 # A line each, sorted: the pipeline's key (make.rs, `key_of`: a BLAKE3 hash of its shaders'
 # hashes and its draw state, the same on every PC), and " q" where a draw also asked for its
 # quad mask variant (the dithered fade-in). Hashes only, nothing of the title's. A key the

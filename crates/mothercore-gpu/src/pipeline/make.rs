@@ -776,8 +776,9 @@ fn drawn_for_hold(first_run: bool, own: impl FnOnce() -> usize) -> usize {
     if first_run { 0 } else { own() }
 }
 
-/// Entries the drawn list needs for a `drawn` hold ([`hold_drawn`]).
-const DRAWN_HOLD_MIN: usize = 200;
+/// Entries the drawn list needs for a `drawn` hold ([`hold_drawn`]); with
+/// fewer the run counts as a first one (`super::created::first_run`).
+pub(super) const DRAWN_HOLD_MIN: usize = 200;
 
 fn parse_hold_drawn(value: Option<&str>) -> bool {
     match value.map(str::trim) {
@@ -1986,7 +1987,7 @@ fn listed() {
         tracing::info!(
             drawn = first.drawn.len(),
             quad_mask_variants = first.quads.len(),
-            "pipelines: a first run (no list of drawn pipelines here yet): those of the shipped list are made while the \
+            "pipelines: a first run (no list of drawn pipelines here yet, or a short one): those of the shipped list are made while the \
              title is held and kept"
         );
     }

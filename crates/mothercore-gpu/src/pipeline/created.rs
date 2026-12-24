@@ -63,8 +63,8 @@ const CATALOG_BUFFER_CAPACITY: usize = 64 * 1024;
 const QUADS_FILE: &str = "quad-pipelines.txt";
 /// The keys of the graphics pipelines a draw actually used, a line each.
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
-/// The keys a first run starts from in place of the two lists above, which it
-/// has not written yet ([`first_run`]).
+/// The keys a first run starts from beside the two lists above, which it has
+/// not written yet, or only the start of ([`first_run`]).
 const FIRST_RUN: &str = include_str!("created/first-run-pipelines.txt");
 /// The keys of the compute pipelines a dispatch asked for, a line each
 /// ([`note_dispatched`]): a `drawn` hold makes those first
@@ -903,16 +903,25 @@ impl FirstRun {
         read
     }
 
-    /// For a run whose lists are in `dir`: `None` once either has a key, and
-    /// where one is there but cannot be read.
+    /// For a run whose lists are in `dir`: the shipped keys and those the lists
+    /// have, while the drawn one has too few for a `drawn` hold
+    /// (`make::DRAWN_HOLD_MIN`): none, or what a first run that was ended early
+    /// left, often its menu's alone. `None` with more, and where that list is
+    /// there but cannot be read. The variants' list does not count: a PC that
+    /// has played for long can have few.
     fn for_lists_in(dir: Option<&Path>) -> Option<FirstRun> {
-        let none = |file| dir.is_none_or(|dir| try_read_key_file(dir, file).is_ok_and(|keys| keys.is_empty()));
-        (none(DRAWN_FILE) && none(QUADS_FILE)).then(|| FirstRun::read(FIRST_RUN))
+        let own = dir.map_or_else(|| Ok(HashSet::new()), |dir| try_read_key_file(dir, DRAWN_FILE)).ok()?;
+        (own.len() < super::make::DRAWN_HOLD_MIN).then(|| {
+            let mut first = FirstRun::read(FIRST_RUN);
+            first.drawn.extend(own);
+            first.quads.extend(dir.map(|dir| read_key_file(dir, QUADS_FILE)).unwrap_or_default());
+            first
+        })
     }
 }
 
 /// The shipped keys of pipelines and quad mask variants draws ask for, in a run
-/// that began with neither list of its own; `None` in every other. Settled at the
+/// that began with no drawn list of its own or a short one; `None` in every other. Settled at the
 /// first call, which comes before this run's first draw (`make::created`), so
 /// what this run then lists changes nothing.
 pub(crate) fn first_run() -> Option<&'static FirstRun> {
@@ -1911,19 +1920,34 @@ mod seed_tests {
     }
 
     #[test]
-    fn the_first_run_list_is_used_only_without_a_list_of_its_own() {
+    fn the_first_run_list_is_used_only_with_a_short_list_or_none() {
         assert!(FirstRun::for_lists_in(None).is_some());
         let dir = temp_dir("first-run");
         assert!(FirstRun::for_lists_in(Some(&dir)).is_some(), "no files");
         std::fs::write(dir.join(DRAWN_FILE), "\n").unwrap();
         assert!(FirstRun::for_lists_in(Some(&dir)).is_some(), "a file without a key");
-        for file in [DRAWN_FILE, QUADS_FILE] {
-            std::fs::write(dir.join(file), "aaa\n").unwrap();
-            assert!(FirstRun::for_lists_in(Some(&dir)).is_none(), "{file} has a key");
-            std::fs::remove_file(dir.join(file)).unwrap();
-        }
+        let keys = |n: usize| (0..n).map(|k| format!("own{k}\n")).collect::<String>();
+        let min = super::super::make::DRAWN_HOLD_MIN;
+        assert_eq!(min, 200);
+        // One short of enough: the shipped keys, with its own beside them.
+        std::fs::write(dir.join(DRAWN_FILE), keys(min - 1)).unwrap();
+        std::fs::write(dir.join(QUADS_FILE), "ownquad\n").unwrap();
+        let shipped = FirstRun::read(FIRST_RUN);
+        let first = FirstRun::for_lists_in(Some(&dir)).expect("a short list");
+        assert!(first.drawn.is_superset(&shipped.drawn) && first.drawn.contains("own198"));
+        assert!(first.quads.is_superset(&shipped.quads) && first.quads.contains("ownquad"));
+        assert_eq!(first.drawn.len(), shipped.drawn.len() + min - 1);
+        // A key written twice is one.
+        std::fs::write(dir.join(DRAWN_FILE), keys(min - 1) + "own0\n").unwrap();
+        assert!(FirstRun::for_lists_in(Some(&dir)).is_some(), "199 keys on 200 lines");
+        // Enough: its own alone, however few variants it lists.
+        std::fs::write(dir.join(DRAWN_FILE), keys(min)).unwrap();
+        assert!(FirstRun::for_lists_in(Some(&dir)).is_none(), "200 keys");
+        std::fs::remove_file(dir.join(QUADS_FILE)).unwrap();
+        assert!(FirstRun::for_lists_in(Some(&dir)).is_none(), "200 keys, no variants");
         // There but not to be read: not taken for a first run.
-        std::fs::create_dir_all(dir.join(QUADS_FILE)).unwrap();
+        std::fs::remove_file(dir.join(DRAWN_FILE)).unwrap();
+        std::fs::create_dir_all(dir.join(DRAWN_FILE)).unwrap();
         assert!(FirstRun::for_lists_in(Some(&dir)).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
