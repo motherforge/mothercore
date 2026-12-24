@@ -344,6 +344,7 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
         return t.as_ref();
     }
     let began = std::time::Instant::now();
+    let before = make::spent().translating;
     let mut made_here = false;
     let t = cell.get_or_init(|| {
         made_here = true;
@@ -351,6 +352,8 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     });
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    // (set, not added to: a variant's includes its program's, timed inside it)
+    make::spend(|spent| spent.translating = before + began.elapsed());
     t.as_ref()
 }
 
@@ -1033,6 +1036,7 @@ pub fn stacks_at_stall(dump: fn()) {
 }
 
 pub use make::configure_graphics_pipeline_residency;
+pub(crate) use make::{BlockedSoFar, present_gap};
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.

@@ -63,6 +63,9 @@ const CATALOG_BUFFER_CAPACITY: usize = 64 * 1024;
 const QUADS_FILE: &str = "quad-pipelines.txt";
 /// The keys of the graphics pipelines a draw actually used, a line each.
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
+/// The keys a first run starts from in place of the two lists above, which it
+/// has not written yet ([`first_run`]).
+const FIRST_RUN: &str = include_str!("created/first-run-pipelines.txt");
 /// The keys of the compute pipelines a dispatch asked for, a line each
 /// ([`note_dispatched`]): a `drawn` hold makes those first
 /// (`make::hold_drawn`). Appended to, never aged or capped: the title's
@@ -876,6 +879,47 @@ pub(crate) fn quads() -> HashSet<String> {
     super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file(dir, QUADS_FILE))
 }
 
+/// What a first run knows of the title's draws before it has seen any
+/// ([`first_run`]).
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct FirstRun {
+    /// As [`drawn`] has them.
+    pub(crate) drawn: HashSet<String>,
+    /// As [`quads`] has them.
+    pub(crate) quads: HashSet<String>,
+}
+
+impl FirstRun {
+    /// Reads [`FIRST_RUN`]: a key a line, " q" behind those of [`FirstRun::quads`].
+    fn read(text: &str) -> FirstRun {
+        let mut read = FirstRun::default();
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let (key, quad) = line.strip_suffix(" q").map_or((line, false), |key| (key, true));
+            read.drawn.insert(key.to_owned());
+            if quad {
+                read.quads.insert(key.to_owned());
+            }
+        }
+        read
+    }
+
+    /// For a run whose lists are in `dir`: `None` once either has a key, and
+    /// where one is there but cannot be read.
+    fn for_lists_in(dir: Option<&Path>) -> Option<FirstRun> {
+        let none = |file| dir.is_none_or(|dir| try_read_key_file(dir, file).is_ok_and(|keys| keys.is_empty()));
+        (none(DRAWN_FILE) && none(QUADS_FILE)).then(|| FirstRun::read(FIRST_RUN))
+    }
+}
+
+/// The shipped keys of pipelines and quad mask variants draws ask for, in a run
+/// that began with neither list of its own; `None` in every other. Settled at the
+/// first call, which comes before this run's first draw (`make::created`), so
+/// what this run then lists changes nothing.
+pub(crate) fn first_run() -> Option<&'static FirstRun> {
+    static SETTLED: std::sync::OnceLock<Option<FirstRun>> = std::sync::OnceLock::new();
+    SETTLED.get_or_init(|| FirstRun::for_lists_in(super::blobs::dir().map(|dir| dir.as_path()))).as_ref()
+}
+
 /// The most drawn pipelines kept resident (`make::drawn_before`): each holds
 /// its driver code in memory for the run (some 150 to 200 KB of the host's and
 /// 70 KB of the card's each, measured on an RX 7800 XT), so a list that grows
@@ -1407,6 +1451,30 @@ mod tests {
     }
 
     #[test]
+    fn the_shipped_first_run_list_is_whole() {
+        let lines: Vec<&str> = FIRST_RUN.lines().filter(|l| !l.starts_with('#')).collect();
+        assert!(lines.windows(2).all(|pair| pair[0] < pair[1]), "sorted, each key once");
+        for line in &lines {
+            let key = line.strip_suffix(" q").unwrap_or(line);
+            assert!(key.len() == 32 && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{line}");
+        }
+        let read = FirstRun::read(FIRST_RUN);
+        assert_eq!((read.drawn.len(), read.quads.len()), (2777, 399));
+        assert!(read.quads.is_subset(&read.drawn));
+        assert!(read.drawn.len() <= DRAWN_CAP);
+    }
+
+    #[test]
+    fn the_first_run_list_is_read_with_either_line_ending() {
+        let want = FirstRun {
+            drawn: HashSet::from(["aa".to_owned(), "bb".to_owned()]),
+            quads: HashSet::from(["bb".to_owned()]),
+        };
+        assert_eq!(FirstRun::read("# note q\naa\nbb q\n\n"), want);
+        assert_eq!(FirstRun::read("# note q\r\naa\r\nbb q\r\n"), want);
+    }
+
+    #[test]
     fn the_drawn_list_keeps_its_latest_keys_up_to_its_cap() {
         let text = b"aaa\nbbb\nccc\nbbb\nddd\n";
         assert_eq!(latest_drawn(text, 2), HashSet::from(["ddd".to_owned(), "bbb".to_owned()]));
@@ -1840,6 +1908,24 @@ mod seed_tests {
             std::fs::write(dir.join(QUADS_FILE), "q1\n\nq2\n").unwrap();
             std::fs::write(dir.join(DRAWN_FILE), "d1\n").unwrap();
         }
+    }
+
+    #[test]
+    fn the_first_run_list_is_used_only_without_a_list_of_its_own() {
+        assert!(FirstRun::for_lists_in(None).is_some());
+        let dir = temp_dir("first-run");
+        assert!(FirstRun::for_lists_in(Some(&dir)).is_some(), "no files");
+        std::fs::write(dir.join(DRAWN_FILE), "\n").unwrap();
+        assert!(FirstRun::for_lists_in(Some(&dir)).is_some(), "a file without a key");
+        for file in [DRAWN_FILE, QUADS_FILE] {
+            std::fs::write(dir.join(file), "aaa\n").unwrap();
+            assert!(FirstRun::for_lists_in(Some(&dir)).is_none(), "{file} has a key");
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
+        // There but not to be read: not taken for a first run.
+        std::fs::create_dir_all(dir.join(QUADS_FILE)).unwrap();
+        assert!(FirstRun::for_lists_in(Some(&dir)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

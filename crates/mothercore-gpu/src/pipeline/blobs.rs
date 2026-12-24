@@ -865,6 +865,7 @@ fn note_in_play(from_blob: bool, driver: Duration) {
         &COUNTS.in_play_compiled
     };
     counts.add(driver);
+    super::make::spend(|spent| spent.driver += driver);
 }
 
 /// What [`read`] found for a pipeline.
@@ -1032,7 +1033,9 @@ fn pipeline_in<T>(
     let kind_name = kind;
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
+    let entry = store.map_or(Found::Absent, |store| read(store, name));
+    super::make::spend(|spent| spent.blob += began.elapsed());
+    let (found, replace) = match entry {
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
@@ -1105,6 +1108,7 @@ fn pipeline_in<T>(
     let blob = cached_blob(&pso);
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
+    super::make::spend(|spent| spent.blob += asked.elapsed());
     match blob {
         Ok(blob) if !blob.is_empty() => keep(store, name, blob, replace),
         Ok(_) => {

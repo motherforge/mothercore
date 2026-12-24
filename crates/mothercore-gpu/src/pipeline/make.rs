@@ -639,6 +639,11 @@ fn drawn_list() -> &'static HashSet<String> {
             return HashSet::new();
         }
         refresh_drawn_commit_guard();
+        // A first run keeps what the shipped list names, as the next start
+        // keeps what this one draws.
+        if let Some(first) = super::created::first_run() {
+            return first.drawn.clone();
+        }
         let drawn = super::created::drawn();
         tracing::info!(
             count = drawn.len(),
@@ -726,7 +731,9 @@ fn hold_drawn() -> bool {
             tracing::info!("pipelines: the title is held until every queued pipeline is made (MOTHERCORE_PIPELINE_HOLD=all)");
             return false;
         }
-        let drawn = drawn_list().len();
+        // The shipped list of a first run is no reason for the shorter hold: with
+        // nothing on disk the rest would be compiled beside the world.
+        let drawn = drawn_for_hold(super::created::first_run().is_some(), || drawn_list().len());
         if drawn < DRAWN_HOLD_MIN {
             tracing::warn!(
                 drawn,
@@ -761,6 +768,12 @@ fn hold_mode() -> &'static str {
         None if parse_hold_drawn(std::env::var("MOTHERCORE_PIPELINE_HOLD").ok().as_deref()) => "drawn (asked)",
         None => "all",
     }
+}
+
+/// The drawn pipelines that count towards a `drawn` hold ([`hold_drawn`]): this
+/// PC's own list, never the one shipped for a `first_run`.
+fn drawn_for_hold(first_run: bool, own: impl FnOnce() -> usize) -> usize {
+    if first_run { 0 } else { own() }
 }
 
 /// Entries the drawn list needs for a `drawn` hold ([`hold_drawn`]).
@@ -1201,10 +1214,14 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
+    blocked().enter(started);
     let here = claim(p);
+    let mut spent = Spent::default();
     if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
+        SPENT.set(Spent::default());
         make_here(p);
+        spent = SPENT.get();
     } else {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
         // A worker took it ([`claim`] saw it taken, and [`Queue::pop`] set
@@ -1228,18 +1245,24 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    blocked().leave(Instant::now());
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
     crate::host::hitch::note_hitch_us(crate::host::hitch::PSO_WAIT, waited.as_micros() as u64);
     if long_in_play(waited, holding_input()) {
-        // Said for the first 16 and then at each power of two: which pipeline
-        // a frame of the world stood for, and whether this thread made it.
+        // Said for the first 16, then at each power of two and whenever it is
+        // over [`FREEZE`]: which pipeline a frame of the world stood for,
+        // whether this thread made it, and on what it spent the time (the rest
+        // of `ms` is in none of the three: root signature, locks).
         static SAID: AtomicU64 = AtomicU64::new(0);
         let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-        if nth <= 16 || nth.is_power_of_two() {
+        if wait_is_said(nth, waited) {
             let (from_blob, compiled) = super::blobs::in_play_counts();
             tracing::info!(
                 ms = waited.as_millis() as u64,
                 made_by_this_thread = here,
+                translating_ms = spent.translating.as_millis() as u64,
+                driver_ms = spent.driver.as_millis() as u64,
+                blob_ms = spent.blob.as_millis() as u64,
                 compute = p.computes(),
                 lasting = p.lasting(),
                 shaders = ?p.shaders,
@@ -1274,6 +1297,120 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
 
 /// A wait for a pipeline long enough to be seen as a hitch.
 const LONG_WAIT: Duration = Duration::from_millis(250);
+
+/// A stop long enough to be seen as a freeze: every wait in play over it is
+/// said ([`wait_is_said`]), and every time between two presents
+/// ([`freeze_line`]).
+const FREEZE: Duration = Duration::from_millis(500);
+
+/// Whether the `nth` long wait in play is said in a line of its own.
+fn wait_is_said(nth: u64, waited: Duration) -> bool {
+    nth <= 16 || nth.is_power_of_two() || waited > FREEZE
+}
+
+/// On what a title thread spent the making of a pipeline it waited for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Spent {
+    /// Translating its shaders, or waiting for another thread to.
+    pub(super) translating: Duration,
+    /// In the driver's creation call.
+    pub(super) driver: Duration,
+    /// Reading its blob, and getting the new one from the driver.
+    pub(super) blob: Duration,
+}
+
+thread_local! {
+    /// This thread's, since [`wait_for`] last began to make one here.
+    static SPENT: std::cell::Cell<Spent> = const { std::cell::Cell::new(Spent {
+        translating: Duration::ZERO,
+        driver: Duration::ZERO,
+        blob: Duration::ZERO,
+    }) };
+}
+
+/// This thread's [`Spent`] so far.
+pub(super) fn spent() -> Spent {
+    SPENT.get()
+}
+
+/// Changes this thread's [`Spent`].
+pub(super) fn spend(change: impl FnOnce(&mut Spent)) {
+    let mut spent = SPENT.get();
+    change(&mut spent);
+    SPENT.set(spent);
+}
+
+/// The time in which at least one title thread waited for a pipeline: waits
+/// that overlap count once, unlike in [`BLOCKED_US`].
+#[derive(Debug, Default)]
+struct Blocked {
+    inside: u32,
+    since: Option<Instant>,
+    total: Duration,
+    waits: u64,
+}
+
+impl Blocked {
+    fn enter(&mut self, now: Instant) {
+        if self.inside == 0 {
+            self.since = Some(now);
+        }
+        self.inside += 1;
+        self.waits += 1;
+    }
+
+    fn leave(&mut self, now: Instant) {
+        self.inside = self.inside.saturating_sub(1);
+        if self.inside == 0
+            && let Some(since) = self.since.take()
+        {
+            self.total += now.saturating_duration_since(since);
+        }
+    }
+
+    /// The time so far, with that of a wait under way at `now`, and the waits begun.
+    fn at(&self, now: Instant) -> (Duration, u64) {
+        let under_way = self.since.map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+        (self.total + under_way, self.waits)
+    }
+}
+
+static BLOCKED: Mutex<Blocked> = Mutex::new(Blocked { inside: 0, since: None, total: Duration::ZERO, waits: 0 });
+
+fn blocked() -> std::sync::MutexGuard<'static, Blocked> {
+    BLOCKED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What [`freeze_line`] compares two presents by: the time title threads
+/// waited for pipelines so far and their waits.
+pub(crate) type BlockedSoFar = (Duration, u64);
+
+/// At a present, `gap` after the one before, when it had `before`: a gap over
+/// [`FREEZE`] in play is said with how much of it title threads waited for
+/// pipelines. Many short waits, none said by itself, show here, and so does a
+/// freeze that pipelines have no part in. Returns the figures now.
+pub(crate) fn present_gap(gap: Option<Duration>, before: BlockedSoFar) -> BlockedSoFar {
+    let now = blocked().at(Instant::now());
+    if let Some(gap) = gap
+        && !holding_input()
+        && let Some(line) = freeze_line(gap, before, now)
+    {
+        tracing::info!(frame = crate::frame::current(), being_made = waiting(), "{line}");
+    }
+    now
+}
+
+fn freeze_line(gap: Duration, before: BlockedSoFar, now: BlockedSoFar) -> Option<String> {
+    (gap > FREEZE).then(|| {
+        let waited = now.0.saturating_sub(before.0).min(gap);
+        format!(
+            "freeze: {} ms between two presents, {} ms of it with title threads waiting for pipelines ({} waits)",
+            gap.as_millis(),
+            waited.as_millis(),
+            now.1.saturating_sub(before.1)
+        )
+    })
+}
 
 /// Whether a wait of `waited` is said in the log ([`wait_for`]): a long one
 /// once the title has its input (while it is held at its menu every draw
@@ -1698,17 +1835,32 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     // dithered fade-in flickering), or made on the draw thread with
     // `MOTHERCORE_QUAD_VARIANT_WAIT=1`. `shared` and the queue hand back the
     // one already queued or made, so a variant is never queued twice.
-    if (quad_prewarm() || PHASES_DONE.load(Ordering::Relaxed))
-        && let Some(g) = p.graphics.as_deref()
-        && g.takes_quad_mask()
-    {
-        let q = shared(Pending::quad_of(&p));
-        if q.made.get().is_none() {
-            queue(&q);
-            QUAD_AT_CREATION.fetch_add(1, Ordering::Relaxed);
+    // A first run has no list of variants, but the shipped one names those
+    // draws are known to ask for: these too are queued here, so the hold it
+    // begins with makes them (without it 14 of a first run's 16 longest waits in
+    // play, 0.25 to 1.6 s each, were for such a variant).
+    if let Some(g) = p.graphics.as_deref() {
+        let shipped = super::created::first_run().is_some_and(|first| first.quads.contains(p.key()));
+        let every = quad_prewarm() || PHASES_DONE.load(Ordering::Relaxed);
+        if created_quad_variant(shipped, every, g.takes_quad_mask()) {
+            let q = shared(Pending::quad_of(&p));
+            if q.made.get().is_none() {
+                queue(&q);
+                QUAD_AT_CREATION.fetch_add(1, Ordering::Relaxed);
+                if shipped {
+                    QUAD_SHIPPED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
     p
+}
+
+/// Whether a pipeline's quad mask variant is queued with its creation
+/// ([`created`]): one a first run's list names (`shipped`), else with `every`
+/// one that can take the mask.
+fn created_quad_variant(shipped: bool, every: bool, takes: bool) -> bool {
+    shipped || (every && takes)
 }
 
 /// Pipelines made and kept because the title created them during its
@@ -1830,6 +1982,14 @@ fn listed() {
     // What the hold is for, settled before anything is queued: a creation
     // queues in the first lane or behind it by it ([`start`]).
     hold_drawn();
+    if let Some(first) = super::created::first_run() {
+        tracing::info!(
+            drawn = first.drawn.len(),
+            quad_mask_variants = first.quads.len(),
+            "pipelines: a first run (no list of drawn pipelines here yet): those of the shipped list are made while the \
+             title is held and kept"
+        );
+    }
     let _ = HELD_FROM.set(Instant::now());
     if hold_none() {
         DRAWN_RELEASED.store(true, Ordering::Relaxed);
@@ -1943,6 +2103,9 @@ fn parse_quad_prewarm(value: Option<&str>) -> bool {
 /// (`MOTHERCORE_QUAD_PREWARM` before the render phases, or after them).
 static QUAD_AT_CREATION: AtomicU64 = AtomicU64::new(0);
 
+/// Those of them a first run's list names (`super::created::first_run`).
+static QUAD_SHIPPED: AtomicU64 = AtomicU64::new(0);
+
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 
@@ -2050,6 +2213,13 @@ pub fn wait_until_all_made() {
         ms = began.elapsed().as_millis() as u64,
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
+    if super::created::first_run().is_some() {
+        tracing::info!(
+            quad_mask_variants = QUAD_SHIPPED.load(Ordering::Relaxed),
+            kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+            "pipelines: a first run: made ahead of their first draw from the shipped list"
+        );
+    }
     if keep_world_load() {
         tracing::info!(
             world_load_kept = WORLD_LOAD_KEPT.load(Ordering::Relaxed),
@@ -4751,6 +4921,59 @@ mod tests {
         assert!(long_in_play(Duration::from_secs(5), false));
         assert!(!long_in_play(LONG_WAIT - Duration::from_millis(1), false));
         assert!(!long_in_play(Duration::from_secs(5), true));
+    }
+
+    #[test]
+    fn every_wait_over_half_a_second_is_said() {
+        let short = LONG_WAIT;
+        assert!(wait_is_said(1, short) && wait_is_said(16, short) && wait_is_said(32, short));
+        assert!(!wait_is_said(17, short));
+        assert!(!wait_is_said(17, FREEZE), "over it, not at it");
+        assert!(wait_is_said(17, FREEZE + Duration::from_millis(1)));
+        assert!(wait_is_said(1001, Duration::from_millis(2714)));
+    }
+
+    #[test]
+    fn waits_that_overlap_are_counted_once() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut blocked = Blocked::default();
+        blocked.enter(at(0));
+        blocked.enter(at(50));
+        blocked.leave(at(100));
+        assert_eq!(blocked.at(at(150)), (Duration::from_millis(150), 2), "one is still under way");
+        blocked.leave(at(200));
+        blocked.enter(at(1000));
+        blocked.leave(at(1010));
+        assert_eq!(blocked.at(at(5000)), (Duration::from_millis(210), 3));
+    }
+
+    #[test]
+    fn a_freeze_is_said_with_the_pipelines_part_of_it() {
+        let ms = Duration::from_millis;
+        assert_eq!(freeze_line(FREEZE, (ms(0), 0), (ms(500), 9)), None);
+        assert_eq!(
+            freeze_line(ms(2714), (ms(1000), 5), (ms(3600), 45)).unwrap(),
+            "freeze: 2714 ms between two presents, 2600 ms of it with title threads waiting for pipelines (40 waits)"
+        );
+        // One that pipelines have no part in.
+        assert!(freeze_line(ms(900), (ms(70), 3), (ms(70), 3)).unwrap().contains(" 0 ms of it "));
+        // A wait begun before the last present counts no more than the gap.
+        assert!(freeze_line(ms(600), (ms(0), 1), (ms(900), 1)).unwrap().contains(" 600 ms of it "));
+    }
+
+    #[test]
+    fn a_first_run_keeps_the_full_hold() {
+        assert!(drawn_for_hold(true, || 2777) < DRAWN_HOLD_MIN);
+        assert_eq!(drawn_for_hold(false, || 2777), 2777);
+    }
+
+    #[test]
+    fn a_shipped_quad_variant_is_queued_with_its_pipeline() {
+        assert!(created_quad_variant(true, false, true));
+        assert!(!created_quad_variant(false, false, true), "no guessing");
+        assert!(created_quad_variant(false, true, true));
+        assert!(!created_quad_variant(false, true, false));
     }
 
     #[test]
