@@ -8,6 +8,7 @@ mod options;
 mod paths;
 mod play;
 mod profiles;
+pub mod recommend;
 mod services;
 mod settings;
 mod system;

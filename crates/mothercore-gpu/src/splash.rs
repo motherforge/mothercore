@@ -77,13 +77,14 @@ const ICON: i32 = 64;
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
 }
-// The launcher's colours (`theme.rs`): card, card_line, field, text, sub, accent.
+// The launcher's colours (`theme.rs`): card, card_line, field, text, sub, accent, cyan.
 const CARD: COLORREF = rgb(20, 32, 48);
 const EDGE: COLORREF = rgb(38, 57, 80);
 const SLOT: COLORREF = rgb(26, 40, 58);
 const TEXT: COLORREF = rgb(236, 243, 250);
 const SUB: COLORREF = rgb(144, 168, 192);
 const ACCENT: COLORREF = rgb(242, 108, 91);
+const CYAN: COLORREF = rgb(56, 232, 255);
 
 /// Closes the splash when dropped: `run` holds it, so an error that ends the start ends it too.
 #[must_use]
@@ -368,6 +369,11 @@ impl Picture {
         let line = self.at(1).max(1);
         self.fill([0, 0, w, h], EDGE);
         self.fill([line, line, w - line, h - line], CARD);
+        // Top Mothercore accent bar (coral + cyber cyan highlight).
+        let bar_h = self.at(3).max(2);
+        let split = line + ((w - 2 * line) * 7) / 10;
+        self.fill([line, line, split, line + bar_h], ACCENT);
+        self.fill([split, line, w - line, line + bar_h], CYAN);
         let (left, right) = (self.at(MARGIN), w - self.at(MARGIN));
         let mut beside = left;
         if !self.icon.is_invalid() {
@@ -384,13 +390,19 @@ impl Picture {
         self.text(crate::host::build_name(), 13, NORMAL, SUB, [beside, self.at(58), right - time], DT_LEFT);
 
         let count = view.count.map_or(0, |(made, of)| {
-            self.text(&format!("{made} / {of}"), 13, NORMAL, SUB, [left, self.at(98), right], DT_RIGHT) + self.at(12)
+            self.text(&format!("{made} / {of}"), 13, NORMAL, CYAN, [left, self.at(96), right], DT_RIGHT)
+                + self.at(12)
         });
-        let status = self.text(&view.status, 13, NORMAL, TEXT, [left, self.at(98), right - count], DT_LEFT);
-        let (top, bottom) = (self.at(122), self.at(126));
+        let status = self.text(&view.status, 13, NORMAL, TEXT, [left, self.at(96), right - count], DT_LEFT);
+        let (top, bottom) = (self.at(120), self.at(126));
         self.fill([left, top, right, bottom], SLOT);
         if let Some((made, of)) = view.count {
-            self.fill([left, top, left + filled(made, of, right - left), bottom], ACCENT);
+            let fill_w = filled(made, of, right - left);
+            if fill_w > 0 {
+                self.fill([left, top, left + fill_w, bottom], ACCENT);
+                let tip = self.at(6).min(fill_w);
+                self.fill([left + fill_w - tip, top, left + fill_w, bottom], CYAN);
+            }
         }
         status <= right - count - left
     }

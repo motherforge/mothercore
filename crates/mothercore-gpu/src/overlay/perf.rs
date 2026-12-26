@@ -184,20 +184,172 @@ pub fn size() -> Size {
     Size::of(toggles())
 }
 
-/// Whether F9 is held, as last seen.
+/// The panel's corner on screen (`MOTHERCORE_PANEL_POSITION`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Corner {
+    TopLeft = 0,
+    TopRight = 1,
+    BottomLeft = 2,
+    BottomRight = 3,
+}
+
+impl Corner {
+    pub fn of(value: &str) -> Corner {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "top-right" | "topright" | "tr" => Corner::TopRight,
+            "bottom-left" | "bottomleft" | "bl" => Corner::BottomLeft,
+            "bottom-right" | "bottomright" | "br" => Corner::BottomRight,
+            _ => Corner::TopLeft,
+        }
+    }
+
+    pub fn value(self) -> &'static str {
+        match self {
+            Corner::TopLeft => "top-left",
+            Corner::TopRight => "top-right",
+            Corner::BottomLeft => "bottom-left",
+            Corner::BottomRight => "bottom-right",
+        }
+    }
+}
+
+/// Sentinel for `PANEL_KEY`: 0 = follow `MOTHERCORE_PANEL_KEY` (default F9), 0xFF = disabled.
+static PANEL_KEY: AtomicU32 = AtomicU32::new(0);
+/// 0 = follow `MOTHERCORE_PANEL_POSITION`, 1..=4 = explicit corner.
+static CORNER: AtomicU32 = AtomicU32::new(0);
+/// 0 = follow `MOTHERCORE_OVERLAY_OPACITY`, 40..=100 = explicit percent.
+static OPACITY: AtomicU32 = AtomicU32::new(0);
+/// 0 = follow `MOTHERCORE_PERF_HW_LINE` (default on), 1 = off, 2 = on.
+static HW_LINE: AtomicU32 = AtomicU32::new(0);
+
+/// Parses a function-key shortcut (`f1`..`f12`, excluding reserved `f10`) or `off`/`none`/`0`.
+/// Returns `Ok(None)` when disabled, `Ok(Some(vk))` for a valid key, or `Err` on unknown input.
+pub fn parse_panel_key(value: &str) -> Result<Option<u8>, ()> {
+    let trimmed = value.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "default" {
+        return Ok(Some(0x78)); // F9
+    }
+    if matches!(trimmed.as_str(), "off" | "none" | "0" | "disabled") {
+        return Ok(None);
+    }
+    if let Some(num) = trimmed.strip_prefix('f').and_then(|s| s.parse::<u8>().ok()) {
+        if (1..=12).contains(&num) && num != 10 {
+            return Ok(Some(0x70 + (num - 1)));
+        }
+    }
+    Err(())
+}
+
+/// Sets the performance overlay shortcut key live (`None` disables the hotkey).
+pub fn set_panel_key(vk: Option<u8>) {
+    let encoded = match vk {
+        None => 0xFF,
+        Some(0x79) => 0x78, // F10 stays reserved for the settings menu
+        Some(k) => u32::from(k),
+    };
+    PANEL_KEY.store(encoded, Ordering::Relaxed);
+}
+
+/// Active virtual-key code for the performance overlay shortcut (`None` when disabled).
+pub fn panel_key_vk() -> Option<u8> {
+    match PANEL_KEY.load(Ordering::Relaxed) {
+        0xFF => None,
+        0 => {
+            let env = std::env::var("MOTHERCORE_PANEL_KEY").unwrap_or_default();
+            parse_panel_key(&env).unwrap_or(Some(0x78))
+        }
+        vk => Some(vk as u8),
+    }
+}
+
+/// Sets the panel corner live.
+pub fn set_corner(corner: Corner) {
+    CORNER.store(corner as u32 + 1, Ordering::Relaxed);
+}
+
+/// Active panel corner (in-game override, else `MOTHERCORE_PANEL_POSITION`, default top-left).
+pub fn corner() -> Corner {
+    match CORNER.load(Ordering::Relaxed) {
+        1 => Corner::TopLeft,
+        2 => Corner::TopRight,
+        3 => Corner::BottomLeft,
+        4 => Corner::BottomRight,
+        _ => Corner::of(&std::env::var("MOTHERCORE_PANEL_POSITION").unwrap_or_default()),
+    }
+}
+
+/// Parses an opacity value (`40`..`100`, `85%`, or `0.40`..`1.00`), clamped to `40..=100`.
+pub fn parse_opacity(value: &str) -> Option<u8> {
+    let trimmed = value.trim().trim_end_matches('%').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(n) = trimmed.parse::<u32>() {
+        return Some(n.clamp(40, 100) as u8);
+    }
+    if let Ok(f) = trimmed.parse::<f32>() {
+        if f.is_finite() {
+            let pct = if f <= 1.0 { (f * 100.0).round() } else { f.round() };
+            return Some((pct as i32).clamp(40, 100) as u8);
+        }
+    }
+    None
+}
+
+/// Sets overlay background opacity percent live (clamped to `40..=100`).
+pub fn set_opacity_percent(pct: u8) {
+    OPACITY.store(u32::from(pct.clamp(40, 100)), Ordering::Relaxed);
+}
+
+/// Active overlay background opacity percent (`40..=100`, default `80`).
+pub fn opacity_percent() -> u8 {
+    match OPACITY.load(Ordering::Relaxed) {
+        0 => std::env::var("MOTHERCORE_OVERLAY_OPACITY")
+            .ok()
+            .and_then(|v| parse_opacity(&v))
+            .unwrap_or(80),
+        v => v as u8,
+    }
+}
+
+/// Toggles the hardware/driver info line in the performance overlay live.
+pub fn set_hw_line_enabled(enabled: bool) {
+    HW_LINE.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+/// Whether the hardware/driver info line is shown in the performance overlay (default `true`).
+pub fn hw_line_enabled() -> bool {
+    match HW_LINE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => !matches!(
+            std::env::var("MOTHERCORE_PERF_HW_LINE")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "off" | "false" | "no"
+        ),
+    }
+}
+
+/// Whether the overlay hotkey is held, as last seen.
 static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// F9 seen held or not (by the title's input or by [`poll_key`]): a press shows the next size.
+/// Overlay hotkey seen held or not (by the title's input or by [`poll_key`]): a press shows the next size.
 pub fn key(held: bool) {
     if HELD.swap(held, Ordering::AcqRel) != held && held {
         toggle();
     }
 }
 
-/// F9 read while the game's window has the focus, at most every [`POLL_EVERY_MS`]: the title does not
+/// Overlay hotkey read while the game's window has the focus, at most every [`POLL_EVERY_MS`]: the title does not
 /// poll its input at every moment (at the start, while it loads), and a press then was lost. (A
 /// press is held for longer than that, and the queries are system calls: not made at each present.)
 fn poll_key() {
+    let Some(vk) = panel_key_vk() else {
+        return;
+    };
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
@@ -216,7 +368,7 @@ fn poll_key() {
     };
     if ours {
         // SAFETY: as above.
-        key(unsafe { GetAsyncKeyState(0x78) } as u16 & 0x8000 != 0);
+        key(unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000 != 0);
     }
 }
 
