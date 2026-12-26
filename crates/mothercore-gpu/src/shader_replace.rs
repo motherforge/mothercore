@@ -1,14 +1,12 @@
 //! Our own compiled shaders in place of the translator's output, chosen by
 //! the title program's hash (the binding contract: `shaders/replace/README.md`).
 //!
-//! The folder ([`folder`]) is `MOTHERCORE_SHADER_REPLACE=<folder>` when that is
-//! set, else the first that exists of `shader-replace` in the executable's
-//! folder (a distribution's layout), then the build tree's
-//! `target\shader-replace`, where the build compiles the replacements
-//! ([`candidates`] lists them).
-//! `mothercore run` and `translate` stop at their start, with the folders
-//! they looked for, when none is found or it cannot be read ([`open`]):
-//! the programs the layer runs are those with their replacements.
+//! Off by default, and non-parity: a replacement is not the title's program.
+//! The folder is `MOTHERCORE_SHADER_REPLACE=<folder>`, read only with
+//! `MOTHERCORE_ALLOW_NON_PARITY=1` set too ([`choice`]); without that opt-in it
+//! is ignored with one warning, and every program runs as translated.
+//! `mothercore run` and `translate` stop at their start when a folder that is
+//! asked for cannot be read ([`open`]).
 //!
 //! The folder holds `<hash>.<stage>.dxil`: the 16 hex digits the layer
 //! prints for a program, and `vertex`, `pixel`, `compute` or `mesh`. Only
@@ -317,22 +315,53 @@ pub(super) fn missing_wide_variants() -> usize {
         .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
 }
 
-/// Reads the folder, once. Called at the start of `mothercore run` and
+/// What `MOTHERCORE_SHADER_REPLACE` does under `MOTHERCORE_ALLOW_NON_PARITY`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Choice {
+    /// Unset, blank or an off value: every program runs as translated.
+    Off,
+    /// A folder without `MOTHERCORE_ALLOW_NON_PARITY=1`: ignored with one warning.
+    IgnoredNoOptIn,
+    /// Both set: non-parity, the folder's replacements are used.
+    NonParity(PathBuf),
+}
+
+fn choice(value: Option<&std::ffi::OsStr>, allow_non_parity: Option<&str>) -> Choice {
+    match value.and_then(named_folder).filter(|p| !p.to_str().is_some_and(off_value)) {
+        None => Choice::Off,
+        Some(_) if !crate::profile::opt_in_one(allow_non_parity) => Choice::IgnoredNoOptIn,
+        Some(dir) => Choice::NonParity(dir),
+    }
+}
+
+/// Reads the folder, once, where both opt-ins are set ([`choice`]). Called at the start of `mothercore run` and
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
     FOLDER
         .get_or_init(|| {
-            let explicit = std::env::var_os("MOTHERCORE_SHADER_REPLACE")
-                .as_deref()
-                .and_then(named_folder)
-                .filter(|p| !p.to_str().is_some_and(off_value));
-            let Some(dir) = explicit else {
-                tracing::info!(
-                    "shader replacements: off (native DXIL mode; set MOTHERCORE_SHADER_REPLACE=<dir> to override)"
-                );
-                return Ok(HashMap::new());
+            let value = std::env::var_os("MOTHERCORE_SHADER_REPLACE");
+            let allow = std::env::var("MOTHERCORE_ALLOW_NON_PARITY").ok();
+            let dir = match choice(value.as_deref(), allow.as_deref()) {
+                Choice::Off => {
+                    tracing::info!(
+                        "shader replacements: off (native DXIL mode; non-parity: MOTHERCORE_SHADER_REPLACE=<dir> with \
+                         MOTHERCORE_ALLOW_NON_PARITY=1 overrides)"
+                    );
+                    return Ok(HashMap::new());
+                }
+                Choice::IgnoredNoOptIn => {
+                    tracing::warn!(
+                        "MOTHERCORE_SHADER_REPLACE is ignored without MOTHERCORE_ALLOW_NON_PARITY=1; every shader runs as translated"
+                    );
+                    return Ok(HashMap::new());
+                }
+                Choice::NonParity(dir) => dir,
             };
+            tracing::warn!(
+                folder = %dir.display(),
+                "MOTHERCORE_SHADER_REPLACE is active (non-parity): the folder's shaders run in place of the title's"
+            );
             // Before the files load: an edit while reading changes this, so it fails closed.
             let _ = READ_IDENTITY.set(folder_identity(&dir));
             read(&dir).map(compact)
@@ -352,7 +381,7 @@ fn switched_off() -> bool {
 /// Whether a `MOTHERCORE_SHADER_REPLACE` value is an off value: `0`, `off` or
 /// `none`, in any case, the spaces around it left out. (`OFF` was taken
 /// for a folder of that name, and `mothercore run` stopped at the start.)
-fn off_value(value: &str) -> bool {
+pub(crate) fn off_value(value: &str) -> bool {
     let value = value.trim();
     ["0", "off", "none"].iter().any(|off| value.eq_ignore_ascii_case(off))
 }
@@ -1365,6 +1394,24 @@ mod env_tests {
     use super::{named_folder, off_value};
     use std::ffi::OsStr;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_folder_is_ignored_without_the_non_parity_opt_in() {
+        use super::{Choice, choice};
+        let folder = OsStr::new(r"D:\shaders");
+        for allow in [None, Some(""), Some("0"), Some("on"), Some("true")] {
+            assert_eq!(choice(Some(folder), allow), Choice::IgnoredNoOptIn, "{allow:?}");
+        }
+        for allow in [Some("1"), Some(" 1 ")] {
+            assert_eq!(choice(Some(folder), allow), Choice::NonParity(PathBuf::from(folder)), "{allow:?}");
+        }
+        // Off by default, and the opt-in alone reads no folder.
+        for allow in [None, Some("1")] {
+            for off in [None, Some(""), Some("  "), Some("0"), Some("off"), Some("None")] {
+                assert_eq!(choice(off.map(OsStr::new), allow), Choice::Off, "{off:?} {allow:?}");
+            }
+        }
+    }
 
     #[test]
     fn the_off_values_are_read_whatever_their_case_and_spaces() {

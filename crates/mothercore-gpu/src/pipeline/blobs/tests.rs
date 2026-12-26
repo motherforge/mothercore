@@ -257,7 +257,8 @@ fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory()
         ("blobs-pix", b"legacy PIX blob".as_slice()),
     ];
     for (folder, blob) in legacy_blobs {
-        write(&scratch.0.join(folder), PSO, blob, false);
+        let dir = scratch.0.join(folder);
+        write(&dir, &DiskIndex::scan(&dir), PSO, blob, false);
     }
 
     let memory = Store::new(&scratch.0, Scope::NativeWindows(None), CAP);
@@ -323,7 +324,8 @@ fn corrupt_or_refused_blob_is_repaired_once_and_other_scope_stays_warm() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
 
     let incompatible = b"intact blob the test driver will reject";
-    write(a.entries.as_deref().unwrap(), PSO, incompatible, true);
+    let dir = a.entries.as_deref().unwrap();
+    write(dir, &DiskIndex::scan(dir), PSO, incompatible, true);
     driver.request(&a, BLOB_A, false);
     driver.assert_calls(&[Call::Rejected(incompatible), Call::Compiled]);
     await_persistence(&a, BLOB_A);
@@ -347,7 +349,7 @@ fn wine_preserves_existing_blob_paths_and_reads() {
         (true, Some(build), "blobs-pix"),
     ] {
         let legacy = scratch.0.join(folder);
-        write(&legacy, PSO, BLOB_A, false);
+        write(&legacy, &DiskIndex::scan(&legacy), PSO, BLOB_A, false);
         let store = Store::new(&scratch.0, Scope::Wine { pix, vkd3d }, CAP);
         assert_eq!(store.entries.as_deref(), Some(legacy.as_path()));
         assert!(driver.request(&store, BLOB_A, true));

@@ -4602,7 +4602,7 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        self.observe_rr_dispatch(p);
+        self.observe_rr_dispatch(list, p);
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -4648,6 +4648,14 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
+        // The order after the distant windows' culling on AMD cards, ported from
+        // JIANGCHE (commit `4e0514678fa4803de2931100ca6ba6734fe3c1b1`,
+        // `engine/crates/larp-gpu/src/draw.rs`, GPL-3.0-or-later).
+        if crate::barriers::night_barrier_on()
+            && let Some(wait) = p.stages.first().and_then(|s| crate::barriers::Wait::after_compute(&s.shader.hash, true))
+        {
+            crate::barriers::wait(list, wait);
+        }
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         count_dispatched();
@@ -5553,10 +5561,29 @@ impl State {
             .collect()
     }
 
+    /// Reads `[reflection_width, reflection_height]` from the resolve CBV (`REFL_CBV`)
+    /// using `rrhit::read_cbv_refl_size` (honoring `regions::touches_taken`).
+    fn resolve_cbv_refl_size(&self, slot: u8, offset_dwords: u32) -> Option<[f32; 2]> {
+        let &Root::Table(table) = self.roots_ref(true).get(usize::from(slot))? else {
+            return None;
+        };
+        let view = crate::descriptor::view(table.wrapping_add(u64::from(offset_dwords) * 4))?;
+        let (addr, size) = match &view {
+            crate::descriptor::View::Constant(addr, size) => (*addr, *size),
+            _ => {
+                let (addr, size) = crate::descriptor::host::buffer_range(&view)?;
+                (addr, size.min(u64::from(u32::MAX)) as u32)
+            }
+        };
+        crate::rrhit::read_cbv_refl_size(addr, size)
+    }
+
     /// Observes known title compute dispatches to capture the RT reflection
     /// specular hit-distance texture and fallback camera view constants for
     /// DLSS Ray Reconstruction. Zero-cost fast return when tracking is off.
-    fn observe_rr_dispatch(&self, p: &HostPipeline) {
+    /// Post-spatial hit-distance snapshot hook ported from Beer
+    /// (`369235953275e4ca2d8cfc7c4b67c37031d09c15`, `crates/beer-gpu/src/draw.rs`, GPL-3.0-or-later).
+    fn observe_rr_dispatch(&self, list: &HostList, p: &HostPipeline) {
         if !crate::gbuffer::should_track() {
             return;
         }
@@ -5576,6 +5603,34 @@ impl State {
             let words = self.probe_view_words(true, 1, 152, 0, 120);
             if !words.is_empty() {
                 crate::gbuffer::note_view(&words);
+            }
+        }
+        if crate::dlssd::active() && crate::rrhit::wanted() {
+            let src_mode = crate::rrhit::hit_source();
+            let target_hash = match src_mode {
+                crate::rrhit::HitSource::PostSpatial => crate::rrhit::RESOLVE,
+                crate::rrhit::HitSource::PreSpatial => crate::rrhit::SPATIAL,
+            };
+            if p.stages.iter().any(|s| s.shader.hash == target_hash) {
+                let frame = crate::frame::current();
+                let lookup = match src_mode {
+                    crate::rrhit::HitSource::PostSpatial => {
+                        let (slot, dwords) = crate::rrhit::VIEW;
+                        let (cb_slot, cb_dwords) = crate::rrhit::REFL_CBV;
+                        self.resolve_table_resource(true, slot, dwords)
+                            .map(|src| (src, self.resolve_cbv_refl_size(cb_slot, cb_dwords)))
+                    }
+                    crate::rrhit::HitSource::PreSpatial => {
+                        let (slot, dwords) = crate::rrhit::PRESPATIAL_VIEW;
+                        self.resolve_table_resource(true, slot, dwords).map(|src| (src, None))
+                    }
+                };
+                if let Some((source, cbv_refl_size)) = lookup {
+                    crate::rrhit::snapshot(list, source, cbv_refl_size, frame);
+                } else {
+                    crate::rrhit::note_lookup_none(frame);
+                    crate::rrhit::invalidate_for_frame(frame);
+                }
             }
         }
     }
@@ -7381,10 +7436,11 @@ impl State {
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that
         // (`crate::indirect::bounded` says no), else as the title made it.
-        // The parts are as many as the render size's groups take, with no
-        // bound of ours (`crate::indirect::parts`); the clamp cuts only a
-        // dimension past what the host runs, or x past what the parts hold,
-        // and runs a record of all ones empty (counted, `crate::indirect`).
+        // The parts are as many as its record asks: those the render size's
+        // groups take are recorded here (`crate::indirect::ahead`), the rest
+        // counted on the GPU (its tail). The clamp cuts only a dimension past
+        // what the host runs that cannot be made in parts, and runs a record
+        // of all ones empty (counted, `crate::indirect`).
         let based = if kind == DISPATCH && max == 1 && count.is_none() {
             group_base(p)
         } else {
@@ -7396,8 +7452,10 @@ impl State {
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32))
-            .map(|(base, signature)| (base, signature, crate::indirect::parts()));
-        let (bounded, at) = {
+            .map(|(base, signature)| {
+                (base, signature, crate::indirect::ahead(), crate::indirect::tail_signature(&p.root, base))
+            });
+        let (bounded, at, tail) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
                 s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
@@ -7415,12 +7473,12 @@ impl State {
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
-            let bounded = if let Some((_, _, n)) = parts {
-                crate::indirect::bound_split(list, (&args.buffer, offset), n)
+            let bounded = if let Some((_, _, n, more)) = &parts {
+                crate::indirect::bound_split(list, (&args.buffer, offset), *n, more.is_some())
             } else {
-                Some((args.buffer.clone(), offset))
+                Some(crate::indirect::Split { ahead: (args.buffer.clone(), offset), tail: None })
             };
-            let Some((bounded, at)) = bounded else {
+            let Some(crate::indirect::Split { ahead: (bounded, at), tail }) = bounded else {
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
                 return false;
             };
@@ -7442,7 +7500,7 @@ impl State {
             }
             // Where the record is in what the execution reads: in the
             // scratch buffer, or in the host copy itself.
-            (bounded, at)
+            (bounded, at, tail)
         };
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
@@ -7455,7 +7513,7 @@ impl State {
             return false;
         }
         if kind == DISPATCH {
-            self.observe_rr_dispatch(p);
+            self.observe_rr_dispatch(list, p);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -7487,11 +7545,18 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
-            if let Some(((param, dword), signature, n)) = &parts {
+            if let Some(((param, dword), signature, n, more)) = &parts {
                 for part in 0..*n {
                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                    crate::telemetry::note_execute_indirect();
+                }
+                // The parts past those, as many as the clamp counted (after the records above).
+                if let (Some(signature), Some((records, first))) = (more, &tail) {
+                    let count = at + u64::from(*n) * crate::indirect::PART_BYTES;
+                    let most = crate::indirect::MOST_PARTS - *n;
+                    list.list.ExecuteIndirect(signature, most, records, *first, &bounded, count);
                     crate::telemetry::note_execute_indirect();
                 }
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);

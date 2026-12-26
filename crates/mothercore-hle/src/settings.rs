@@ -372,9 +372,11 @@ fn env_with(
             .ok()
             .filter(|r| (1..=1000).contains(r))
             .map(f64::from),
-        // One of the option's own values, by its text, or its number; off
-        // (`off` or `0`) also leaves the title's upscaler unhooked
-        // (`mothercore_gpu::dlss::wanted`).
+        // One of the option's own values, by its text, or its number. Only
+        // the variable `MOTHERCORE_UPSCALER=off` (`0`) leaves the title's
+        // upscaler unhooked (`mothercore_gpu::dlss::wanted`): this setting is
+        // read while the title runs, so its `off` still has the hooks and
+        // mask patches installed and just tells the title to use its own.
         Target::Upscaler | Target::FrameGenerator => match text.trim() {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),

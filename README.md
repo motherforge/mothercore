@@ -163,3 +163,5 @@ Confirm the hash matches exactly. On first launch, let the Cyber-Glass Launcher 
 ## License
 
 Licensed under **GPL-3.0-only**. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.
+
+Mothercore includes work from other GPL-3.0-or-later projects, among them [CoinTosser](https://git.gtahub.st/coin_tossing/CoinTosser) (pipeline, submission and DirectStorage performance), [Beer](https://git.gtahub.st/Beer-XOF/Beer) (DLSS Ray Reconstruction), [PengVIn](https://git.gtahub.st/Panzanella/PengVIn) (render scale of the title's own upscaler) and [JIANGCHE](https://git.gtahub.st/error_890/JIANGCHE) (GPL-3.0, commit `4e0514678fa4803de2931100ca6ba6734fe3c1b1`: crash guards for the title's job and element pools, the night window barrier for AMD cards, and texture sharpness with upscaling). NOTICE lists every source.

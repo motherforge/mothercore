@@ -356,7 +356,6 @@ mod tests {
         let layer = Layer {
             exe: dir.join("mothercore.exe"),
             bin: dir.clone(),
-            replace: None,
             home: home.clone(),
         };
         let root = Root { dir: dir.clone(), layer: Some(layer), packaged: false, version: "test".into() };

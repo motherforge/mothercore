@@ -35,11 +35,9 @@
 //! - A dispatch's dimension over what the host runs: D3D12 runs at most
 //!   65,535 groups in one (word 3 counts the records cut). A dispatch of a
 //!   program that takes its first group's number is made in parts along x
-//!   ([`bound_split`]), as many as the render size's groups take
-//!   ([`parts`], with no bound of ours but the size of the title's
-//!   planes), so x is cut only past what the parts hold; y and z cannot be
-//!   made in parts and are cut at the limit, as is the x of a dispatch
-//!   made whole.
+//!   ([`bound_split`]), as many as the record asks ([`parts_for`]), so its x
+//!   is never cut; y and z cannot be made in parts and are cut at the
+//!   limit, as is the x of a dispatch made whole.
 //!
 //! Word 5 counts the records whose arguments the clamp changed in any way,
 //! word 6 the records it read, words 1 and 2 the mesh groups asked (the
@@ -47,19 +45,20 @@
 //! What the notes hold at the end of a list's run is read by `crate::host`
 //! (`HostList::budget`), which hands words 3 and 4 to [`noted`].
 //!
-//! shortcut: a record asking more than the parts hold (past [`parts`] times
-//! 65,535 groups in x) is cut. Sizing the parts to a record the GPU wrote
-//! needs the count of its parts on the GPU (an indirect execution of a
-//! count of parts, each setting its group base as an argument of the
-//! signature); the parts here are made from what the CPU knows, the render
-//! size.
+//! The CPU does not know what a record the GPU wrote asks. It records as many
+//! parts as the render size takes ([`ahead`]), each an execution of its own,
+//! and one more execution for the rest (the tail): the clamp writes the rest's
+//! parts and their count, and each sets its group base as an argument of the
+//! signature ([`tail_signature`]). The count is 0 for every record the
+//! parts ahead hold. Only where the host refuses that signature (or the
+//! tail's memory) is x cut at what the parts ahead hold, counted as above.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::s;
+use windows::core::{Interface, s};
 
 use crate::host::{HostList, host};
 
@@ -75,10 +74,14 @@ cbuffer Record : register(b0) {
     uint args_offset;
     // Bit 0: a count buffer bounds the records. Bit 2: one dispatch,
     // written as records of at most 65,535 groups in x each, as many as
-    // the bits from 8 up say. Bit 3: the check below.
+    // the bits from 8 up say. Bit 3: the check below. Bit 4: the parts
+    // past those go to the tail, their count after those.
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
+    // The records of the execution before this dispatch's first: a count
+    // buffer counts them too.
+    uint first_record;
 };
 StructuredBuffer<uint> src_args : register(t0);
 StructuredBuffer<uint> count_buf : register(t1);
@@ -86,6 +89,8 @@ RWStructuredBuffer<uint> dst_args : register(u0);
 // The list's notes (word 0 is not used; the rest are in the module's
 // documentation), touched by atomics only.
 RWStructuredBuffer<uint> notes : register(u1);
+// The tail's records: the group base, then the three counts.
+RWStructuredBuffer<uint> tail_args : register(u2);
 // The most groups D3D12 runs in one dimension of a dispatch.
 static const uint LIMIT = 65535u;
 // A word nothing wrote.
@@ -135,9 +140,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         eff_count = 0;
     }
     bool split = (has_count & 4u) != 0;
+    bool tail = (has_count & 16u) != 0;
     uint parts = has_count >> 8;
     if ((has_count & 1u) != 0) {
-        eff_count = min(eff_count, count_buf[count_offset / 4u]);
+        uint counted = count_buf[count_offset / 4u];
+        eff_count = counted > first_record ? min(eff_count, counted - first_record) : 0u;
     }
     // Threads past the records take part in the group's sums (as 0)
     // and store nothing.
@@ -179,9 +186,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             // title's counts are 32 bits).
             uint3 g = min(given, uint3(LIMIT, LIMIT, LIMIT));
             if (split) {
-                // In parts, x is as much as the parts hold (the parts are
-                // a count the CPU gives: never so many as overflow here).
-                uint most = parts > 65537u ? 0xFFFFFFFFu : parts * LIMIT;
+                // In parts, x is whole with a tail, else as much as the
+                // parts hold (65,537 hold any x).
+                uint most = (tail || parts > 65537u) ? 0xFFFFFFFFu : parts * LIMIT;
                 g.x = min(given.x, most);
             }
             cut = g.x != given.x || g.y != given.y || g.z != given.z;
@@ -271,6 +278,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 dst_args[dst_at + part * 3u] = x;
                 dst_args[dst_at + part * 3u + 1u] = groups.y;
                 dst_args[dst_at + part * 3u + 2u] = groups.z;
+            }
+            if (tail) {
+                uint held = parts * LIMIT;
+                uint more = groups.x > held ? (groups.x - held - 1u) / LIMIT + 1u : 0u;
+                dst_args[dst_at + parts * 3u] = more;
+                for (uint k = 0; k < more; k++) {
+                    uint base = held + k * LIMIT;
+                    tail_args[k * 4u] = base;
+                    tail_args[k * 4u + 1u] = min(groups.x - base, LIMIT);
+                    tail_args[k * 4u + 2u] = groups.y;
+                    tail_args[k * 4u + 3u] = groups.z;
+                }
             }
             return;
         }
@@ -374,16 +393,17 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
     }
 }
 
-/// Constants b0 (six words), SRVs t0..t1, and UAVs u0..u1.
+/// Constants b0 (seven words), SRVs t0..t1, and UAVs u0..u2.
 fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
     crate::host::root_signature_from_params(
         device,
         &[
-            crate::host::root_param_constants(0, 6),
+            crate::host::root_param_constants(0, 7),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 2),
         ],
     )
 }
@@ -420,18 +440,33 @@ fn validate_layout(
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
+/// The parts a dispatch of `x` groups takes: D3D12's limit of [`PART`] groups
+/// in a dimension is all that sets them, never the render size.
+const fn parts_for(x: u32) -> u32 {
+    x.div_ceil(PART)
+}
+
+/// The parts that hold any `x` a record can ask (65,537).
+pub(crate) const MOST_PARTS: u32 = parts_for(u32::MAX);
+
+/// The bytes of a record of the tail: the group base, then the three counts.
+const TAIL_RECORD_BYTES: u32 = 16;
+
+/// The bytes of the most records a tail can have: the parts past the fewest
+/// the CPU records ahead.
+pub(crate) const TAIL_BYTES: u64 = (MOST_PARTS - FEWEST_PARTS) as u64 * TAIL_RECORD_BYTES as u64;
+
 /// The groups the largest record of [`OVER`] asks for each 16x16 tile of the
 /// render size: the title's final gather of indirect light.
 const TILE_GROUPS: u32 = 8;
 
-/// The fewest parts of a dispatch: what every size up to 2560x1440 takes
+/// The fewest parts recorded ahead: what every size up to 2560x1440 takes
 /// (115,200 groups there).
 const FEWEST_PARTS: u32 = 2;
 
-/// The parts where the render size is not known yet: what 7680x4320 takes
-/// (1,036,800 groups), the largest size the settings give. A size that is
-/// known has no bound but its own: 16384x16384, the largest plane D3D12
-/// makes, takes 129.
+/// The parts recorded ahead where the render size is not known yet: what
+/// 7680x4320 takes (1,036,800 groups), the largest size the settings give.
+/// 16384x16384, the largest plane D3D12 makes, takes 129.
 const UNKNOWN_SIZE_PARTS: u32 = 16;
 
 /// The 16x16 tiles of the render size the layer last gave the title
@@ -472,56 +507,141 @@ fn tiles() -> u32 {
     }
 }
 
-/// The parts [`bound_split`] makes of a dispatch at the title's render size.
-pub(crate) fn parts() -> u32 {
-    parts_for(tiles())
+/// The parts the CPU records ahead of a dispatch's tail, by the title's render
+/// size: how the parts are recorded, not how many a record may have
+/// ([`parts_for`]).
+pub(crate) fn ahead() -> u32 {
+    ahead_at(tiles())
 }
 
-/// [`parts`] for a render size of `tiles` tiles: the parts that hold the
+/// [`ahead`] at a render size of `tiles` tiles: the parts that hold the
 /// groups of [`TILE_GROUPS`] for each, and at least [`FEWEST_PARTS`];
 /// [`UNKNOWN_SIZE_PARTS`] where the size is not known (0).
-fn parts_for(tiles: u32) -> u32 {
+fn ahead_at(tiles: u32) -> u32 {
     if tiles == 0 {
         return UNKNOWN_SIZE_PARTS;
     }
-    tiles.saturating_mul(TILE_GROUPS).div_ceil(PART).max(FEWEST_PARTS)
+    parts_for(tiles.saturating_mul(TILE_GROUPS)).max(FEWEST_PARTS)
+}
+
+/// The signature of a dispatch's tail: a record sets the group base (the
+/// dword `base.1` of root parameter `base.0` of `root`), then dispatches.
+/// Made once for each; `None` where the host refuses it, said once.
+pub(crate) fn tail_signature(root: &ID3D12RootSignature, base: (u32, u32)) -> Option<ID3D12CommandSignature> {
+    // (The root signature is held, so that its address stays its own.)
+    type Made = Vec<(ID3D12RootSignature, (u32, u32), Option<ID3D12CommandSignature>)>;
+    static MADE: std::sync::Mutex<Made> = std::sync::Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, signature)) = made.iter().find(|(r, b, _)| r.as_raw() == root.as_raw() && *b == base) {
+        return signature.clone();
+    }
+    let signature = match make_tail_signature(&host()?.device, root, base) {
+        Ok(signature) => {
+            #[cfg(feature = "diagnostics")]
+            crate::passes::signature(&signature, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32);
+            Some(signature)
+        }
+        Err(e) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    error = %e,
+                    "indirect dispatch: the host refused the signature that sets a part's first group; x past the parts \
+                     recorded ahead is cut, and counted"
+                );
+            });
+            None
+        }
+    };
+    made.push((root.clone(), base, signature.clone()));
+    signature
+}
+
+fn make_tail_signature(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    (param, dword): (u32, u32),
+) -> windows::core::Result<ID3D12CommandSignature> {
+    let arguments = [
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                    RootParameterIndex: param,
+                    DestOffsetIn32BitValues: dword,
+                    Num32BitValuesToSet: 1,
+                },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() },
+    ];
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: TAIL_RECORD_BYTES,
+        NumArgumentDescs: arguments.len() as u32,
+        pArgumentDescs: arguments.as_ptr(),
+        NodeMask: 0,
+    };
+    let mut signature: Option<ID3D12CommandSignature> = None;
+    // SAFETY: the description and its arguments live through the call.
+    unsafe { device.CreateCommandSignature(&desc, root, &mut signature)? };
+    signature.ok_or_else(windows::core::Error::empty)
+}
+
+/// Where [`bound_split`] put a dispatch's parts.
+pub(crate) struct Split {
+    /// The parts recorded ahead, [`PART_BYTES`] apart from the offset on. With a
+    /// tail, the count of its records is the word after them.
+    pub(crate) ahead: (ID3D12Resource, u64),
+    /// The tail's records.
+    pub(crate) tail: Option<(ID3D12Resource, u64)>,
 }
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
 /// (`mothercore_shader::emit::USER_GROUP_BASE`), one of [`OVER`], into a
-/// device-local scratch buffer ([`record_clamp_at`]): `parts` ([`parts`])
+/// device-local scratch buffer ([`record_clamp_at`]): `parts` ([`ahead`])
 /// records follow each
 /// other in the scratch buffer, of which the first has the first [`PART`]
-/// groups in x and the next the ones after (empty if there are none). The
+/// groups in x and the next the ones after (empty if there are none). With
+/// `tail` (the caller has the [`tail_signature`]) the groups past those have
+/// records of their own, and a count. The
 /// console runs 115,200 groups in one dispatch (the title's final
 /// gather of indirect light: 8 for each 16x16 tile of 2560x1440); clamped
 /// to what the host runs, the tiles at the bottom of the screen kept what
 /// they showed before. 3840x2160 asks 259,200, more than two parts hold:
 /// with two at every size, the record was cut to its first 65,535 and three
-/// quarters of the screen kept old light. Only x past what the `parts` hold
-/// is cut (counted, [`noted`]); y and z are cut at [`PART`], and a record
-/// of all ones runs empty.
-/// The scratch buffer, and where in it the records are. `None`, with
+/// quarters of the screen kept old light. x is whole with a tail, and
+/// without one cut past what the `parts` hold (counted, [`noted`]); y and z
+/// are cut at [`PART`], and a record of all ones runs empty.
+/// Where the records are. `None`, with
 /// nothing recorded, for a number of parts the clamp's constants cannot
 /// hold (more than the 2^24 its bits from [`PARTS_SHIFT`] up take, which a
 /// render size never asks).
-pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64), parts: u32) -> Option<(ID3D12Resource, u64)> {
+pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64), parts: u32, tail: bool) -> Option<Split> {
     let spec = (2, 12, 1);
     if parts >= 1u32 << (32 - PARTS_SHIFT) {
         return None;
     }
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
-    let bytes = u64::from(parts) * PART_BYTES;
+    let tail = if tail && parts < MOST_PARTS { list.indirect_tail() } else { None };
+    let bytes = u64::from(parts) * PART_BYTES + if tail.is_some() { 4 } else { 0 };
     let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, in_parts(parts)).then_some((dst, at))
+    if let Some((records, _, true)) = &tail {
+        crate::barriers::clamp_before(list, records);
+    }
+    let tail = tail.map(|(records, at, _)| (records, at));
+    let to = tail.as_ref().map(|(records, at)| (records, *at));
+    clamp_into_at(list, c, (&dst, at), to, budget, src, None, spec, in_parts(parts))
+        .then_some(Split { ahead: (dst, at), tail })
 }
 
 /// Bits of the clamp's `has_count`: one dispatch in parts, whose number is
 /// in the bits from [`PARTS_SHIFT`] up ([`in_parts`]).
 const IN_PARTS: u32 = 4;
 const PARTS_SHIFT: u32 = 8;
+/// Bit of the clamp's `has_count`: the parts past those go to the tail.
+const TAIL: u32 = 16;
 
 /// The clamp's `how` for one dispatch in `parts` parts.
 fn in_parts(parts: u32) -> u32 {
@@ -537,7 +657,7 @@ const CHECK: u32 = 8;
 pub(crate) static CUT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The clamp's notes of a list's last run: `cut` records had a dimension
-/// cut to [`PART`] (or x to what the parts hold), `empty` records were all
+/// cut to [`PART`] (or x to what the parts hold, without a tail), `empty` records were all
 /// ones (a slot the title had not filled) and ran empty. Counted ([`CUT`]),
 /// and the first of each said. Called with the notes' words 3 and 4 where
 /// the host takes the list's notes (`HostList::budget`).
@@ -549,7 +669,7 @@ pub(crate) fn noted(cut: u32, empty: u32) {
             tracing::warn!(
                 records = cut,
                 limit = PART,
-                "indirect dispatch: a dimension past the host's limit of groups (x past what its parts hold) is cut; \
+                "indirect dispatch: a dimension past the host's limit of groups, which could not be made in parts, is cut; \
                  counted"
             );
         });
@@ -732,7 +852,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
         return false;
     }
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
-    let constants = [2u32, 12, 1, args_offset, CHECK, tag];
+    let constants = [2u32, 12, 1, args_offset, CHECK, tag, 0];
     // SAFETY: an open list; our root signature and pipeline; the record's
     // buffer and the list's notes, live. Nothing is written but the
     // notes' words 7 to 9, by atomics.
@@ -741,11 +861,12 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRootUnorderedAccessView(4, budget);
-        l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
         l.SetComputeRootShaderResourceView(1, src_gpu);
         l.SetComputeRootShaderResourceView(2, src_gpu);
         // Not written in the check mode.
         l.SetComputeRootUnorderedAccessView(3, budget);
+        l.SetComputeRootUnorderedAccessView(5, budget);
         l.Dispatch(1, 1, 1);
     }
     true
@@ -769,22 +890,41 @@ fn clamp_into_at(
     list: &HostList,
     c: &Clamp,
     (dst, at): (&ID3D12Resource, u64),
+    tail: Option<(&ID3D12Resource, u64)>,
     budget: u64,
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
     how: u32,
 ) -> bool {
-    let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
+    let recorded = record_clamp_at(c, &list.list, (dst, at), tail, budget, src, count, spec, how);
     if recorded {
-        crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
+        crate::barriers::clamp_after(list, dst);
+        if let Some((records, _)) = tail.filter(|(records, _)| records.as_raw() != dst.as_raw()) {
+            crate::barriers::clamp_after(list, records);
+        }
     }
     recorded
 }
 
+/// The most records one dispatch of the clamp runs: one thread a record, 64 to
+/// a group, in D3D12's most groups of a dispatch (4,194,240).
+const BATCH: u32 = PART * 64;
+
+/// The dispatches of the clamp that run `records` records: the first record of
+/// each, and how many it runs.
+fn batches(records: u32) -> impl Iterator<Item = (u32, u32)> {
+    (0..records.div_ceil(BATCH)).map(move |batch| {
+        let first = batch * BATCH;
+        (first, (records - first).min(BATCH))
+    })
+}
+
 /// Records the clamp, the records written from `dst_at` bytes into `dst`,
-/// with no barrier and no transition ([`record_passes`]). `how`:
-/// [`in_parts`], one dispatch in parts ([`bound_split`]); 0, not. False,
+/// with no barrier and no transition ([`record_passes`]), in as many
+/// dispatches as the records take ([`batches`]). `how`:
+/// [`in_parts`], one dispatch in parts ([`bound_split`], the parts past
+/// those into `tail`); 0, not. False,
 /// with nothing recorded, if the layout or the addresses do not fit the
 /// clamp.
 #[allow(clippy::too_many_arguments)]
@@ -792,6 +932,7 @@ fn record_clamp_at(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
     (dst, dst_at): (&ID3D12Resource, u64),
+    tail: Option<(&ID3D12Resource, u64)>,
     budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
@@ -805,21 +946,15 @@ fn record_clamp_at(
     ) else {
         return false;
     };
-    // One thread a record, 64 to a group, and D3D12 runs at most [`PART`] groups of a
-    // dispatch: more records are not clamped, said and refused (the caller runs the
-    // execution as it can, or not at all) and never cut silently.
-    if records.div_ceil(64) > PART {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(records, "argument clamp: more records than one dispatch of the clamp runs; refused");
-        });
-        return false;
-    }
     // SAFETY: live D3D12 buffer resources.
     let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
-    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+    // (Without a tail nothing is written there.)
+    // SAFETY: as above.
+    let tail_gpu = tail.map_or(budget, |(records, at)| unsafe { records.GetGPUVirtualAddress() } + at);
+    if ![src_base, dst_gpu, tail_gpu, budget].iter().all(|at| at.is_multiple_of(4)) {
         return false;
     }
+    let how = how | if tail.is_some() { TAIL } else { 0 };
     let (src_gpu, args_offset) = match src_offset
         .checked_add(bytes)
         .filter(|&end| end <= u64::from(u32::MAX))
@@ -851,18 +986,23 @@ fn record_clamp_at(
         }
         None => (src_gpu, 0u32, 0u32),
     };
-    let constants = [kind, stride, records, args_offset, has_count | how, count_offset];
-    record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records)]);
+    let passes = batches(records).map(|(first, records)| {
+        // (The layout's bytes fit 32 bits, from `args_offset` on too.)
+        let before = first * stride;
+        let constants = [kind, stride, records, args_offset + before, has_count | how, count_offset, first];
+        (src_gpu, count_gpu, [dst_gpu + u64::from(before), tail_gpu], constants, records)
+    });
+    record_passes(c, l, budget, passes);
     true
 }
 
-/// One pass of the clamp: the source, count (or table) and destination
-/// GPU addresses, its constants, and its records.
-type Pass = (u64, u64, u64, [u32; 6], u32);
+/// One pass of the clamp: the source, count (or table) and destination (the
+/// records', the tail's) GPU addresses, its constants, and its records.
+type Pass = (u64, u64, [u64; 2], [u32; 7], u32);
 
 /// Records `passes` into `l`, the passes alone (the caller orders them,
 /// [`clamp_into_at`]).
-fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: &[Pass]) {
+fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: impl Iterator<Item = Pass>) {
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
@@ -872,20 +1012,18 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
     // scratch destination stays `COMMON`, as the host copies do.
     unsafe {
         let mut bound = false;
-        for &(src_gpu, count_gpu, dst_gpu, constants, records) in passes {
-            if records == 0 {
-                continue;
-            }
+        for (src_gpu, count_gpu, [dst_gpu, tail_gpu], constants, records) in passes {
             if !bound {
                 l.SetComputeRootSignature(&c.root);
                 l.SetPipelineState(&c.pso);
                 l.SetComputeRootUnorderedAccessView(4, budget);
                 bound = true;
             }
-            l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            l.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
             l.SetComputeRootShaderResourceView(1, src_gpu);
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+            l.SetComputeRootUnorderedAccessView(5, tail_gpu);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
     }
@@ -894,15 +1032,60 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
 #[cfg(test)]
 mod parts_tests {
     use super::{
-        BOUNDED, Bound, OVER, PART, TILE_GROUPS, UNKNOWN_SIZE_PARTS, bounded_at, parts, parts_for, presented, renders_at,
-        sizes_reset, tiles_of,
+        BATCH, BOUNDED, Bound, FEWEST_PARTS, MOST_PARTS, OVER, PART, TAIL_BYTES, TILE_GROUPS, UNKNOWN_SIZE_PARTS, ahead,
+        ahead_at, batches, bounded_at, parts_for, presented, renders_at, sizes_reset, tiles_of,
     };
+
+    /// The parts of a dispatch follow what its record asks and D3D12's limit
+    /// alone: any 32-bit x is held, whatever the render size.
+    #[test]
+    fn the_parts_of_a_record_have_no_limit_but_the_hosts() {
+        for (x, parts) in [
+            (0, 0),
+            (1, 1),
+            (65_535, 1),
+            (65_536, 2),
+            (259_200, 4),
+            // Past what 16384x16384 takes, the most a render size gave.
+            (129 * PART + 1, 130),
+            (1 << 24, 257),
+            (1 << 31, 32_769),
+            (u32::MAX - 1, 65_537),
+        ] {
+            assert_eq!(parts_for(x), parts, "{x}");
+            assert!(u64::from(parts) * u64::from(PART) >= u64::from(x), "{x}");
+        }
+        assert_eq!(MOST_PARTS, 65_537);
+        assert_eq!(u64::from(MOST_PARTS) * u64::from(PART), u64::from(u32::MAX));
+        // The tail's memory holds the rest whatever was recorded ahead.
+        assert_eq!(TAIL_BYTES, u64::from(MOST_PARTS - FEWEST_PARTS) * 16);
+    }
+
+    /// More records than one dispatch of the clamp runs go in more dispatches:
+    /// each record once, in order, none refused.
+    #[test]
+    fn records_past_one_dispatch_of_the_clamp_are_batched() {
+        assert_eq!(BATCH, 4_194_240);
+        assert_eq!(batches(0).count(), 0);
+        assert_eq!(batches(1).collect::<Vec<_>>(), [(0, 1)]);
+        assert_eq!(batches(4_194_240).collect::<Vec<_>>(), [(0, 4_194_240)]);
+        assert_eq!(batches(4_194_241).collect::<Vec<_>>(), [(0, 4_194_240), (4_194_240, 1)]);
+        for records in [4_194_241, 10_000_000, u32::MAX] {
+            let mut next = 0u32;
+            for (first, n) in batches(records) {
+                assert_eq!(first, next, "{records}");
+                assert!(n > 0 && n.div_ceil(64) <= PART, "{records}");
+                next += n;
+            }
+            assert_eq!(next, records);
+        }
+    }
 
     /// Rendered natively at each output size the settings give, at the
     /// largest they take typed in, and at DLSS's ultra quality of 3840x2160,
     /// the parts hold every group the final gather of indirect light asks.
     #[test]
-    fn the_parts_hold_the_final_gather_at_every_size() {
+    fn the_parts_ahead_hold_the_final_gather_at_every_size() {
         for (width, height, groups, parts) in [
             (1280, 720, 28_800, 2),
             (1920, 1080, 65_280, 2),
@@ -921,7 +1104,7 @@ mod parts_tests {
         ] {
             let tiles = tiles_of(width, height);
             assert_eq!(tiles * TILE_GROUPS, groups, "{width}x{height}");
-            assert_eq!(parts_for(tiles), parts, "{width}x{height}");
+            assert_eq!(ahead_at(tiles), parts, "{width}x{height}");
             assert!(parts * PART >= groups, "{width}x{height}");
         }
     }
@@ -929,20 +1112,20 @@ mod parts_tests {
     /// The render size the layer gives the title counts; where it gives
     /// none (the title's own upscaler), the largest plane presented.
     #[test]
-    fn the_parts_follow_the_render_size_over_a_frame_reset() {
-        assert_eq!(parts(), UNKNOWN_SIZE_PARTS, "no size known yet");
+    fn the_parts_ahead_follow_the_render_size_over_a_frame_reset() {
+        assert_eq!(ahead(), UNKNOWN_SIZE_PARTS, "no size known yet");
         presented(3840, 2160);
-        assert_eq!(parts(), 4);
+        assert_eq!(ahead(), 4);
         renders_at(1920, 1088);
-        assert_eq!(parts(), 2, "DLSS performance of 3840x2160");
+        assert_eq!(ahead(), 2, "DLSS performance of 3840x2160");
         presented(1280, 720);
         sizes_reset();
-        assert_eq!(parts(), 4, "the title's own upscaler, up to the output's size");
+        assert_eq!(ahead(), 4, "the title's own upscaler, up to the output's size");
         renders_at(2960, 1664);
-        assert_eq!(parts(), 3);
+        assert_eq!(ahead(), 3);
         sizes_reset();
         renders_at(3840, 2160);
-        assert_eq!(parts(), 4, "native");
+        assert_eq!(ahead(), 4, "native");
     }
 
     /// One group a tile passes what the host runs in a dimension only at a
@@ -1016,9 +1199,24 @@ fn reference(kind: u32, parts: Option<u32>, record: &[u32]) -> Made {
     Made { words, counts, cut, empty }
 }
 
+/// What the clamp makes of a dispatch record in `parts` parts and a tail: the
+/// record as if in as many parts as hold any, of which the first `parts` are
+/// ahead, and the rest that have groups are the tail's records.
+#[cfg(test)]
+fn reference_with_tail(parts: u32, record: &[u32]) -> (Made, Vec<[u32; 4]>) {
+    let mut made = reference(2, Some(MOST_PARTS), record);
+    let rest = made.words.split_off(parts as usize * 3);
+    let tail = (parts..)
+        .zip(rest.chunks_exact(3))
+        .filter(|(_, c)| c[0] != 0)
+        .map(|(part, c)| [part * PART, c[0], c[1], c[2]])
+        .collect();
+    (made, tail)
+}
+
 #[cfg(test)]
 mod record_tests {
-    use super::{PART, SOURCE, reference};
+    use super::{PART, SOURCE, reference, reference_with_tail};
 
     const ONES: u32 = u32::MAX;
 
@@ -1131,6 +1329,29 @@ mod record_tests {
         assert!(!made.cut);
     }
 
+    /// With a tail, x past what the parts ahead hold runs in full, each group
+    /// once; within them the tail is empty.
+    #[test]
+    fn no_x_is_cut_with_a_tail() {
+        for x in [0, 1, 40_000, 131_070, 131_071, 259_200, 8_388_608, 1 << 31, ONES - 1] {
+            let (made, tail) = reference_with_tail(2, &[x, 3, 2]);
+            assert!(!made.cut && !made.empty, "{x}");
+            assert_eq!(tail.is_empty(), x <= 2 * PART, "{x}");
+            let mut next = u64::from(made.words[0]) + u64::from(made.words[3]);
+            for [base, groups, y, z] in tail {
+                assert_eq!(u64::from(base), next, "{x}");
+                assert!((1..=PART).contains(&groups) && [y, z] == [3, 2], "{x}");
+                next += u64::from(groups);
+            }
+            assert_eq!(next, u64::from(x));
+        }
+        // An unfilled record is still empty, and y and z still have the host's limit.
+        let (made, tail) = reference_with_tail(2, &[ONES, 1, 1]);
+        assert!(made.empty && tail.is_empty());
+        let (made, _) = reference_with_tail(2, &[10, 65_536, 1]);
+        assert!(made.cut);
+    }
+
     /// What the notes say of cuts and empty records is counted, apart.
     #[test]
     fn cuts_and_empty_records_are_counted() {
@@ -1179,7 +1400,10 @@ mod clamp_shader_tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
 
-    use super::{SOURCE, in_parts, make_for, record_clamp_at, reference};
+    use super::{
+        BATCH, PART, SOURCE, TAIL_BYTES, in_parts, make_for, make_tail_signature, record_clamp_at, reference,
+        reference_with_tail,
+    };
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
@@ -1273,9 +1497,9 @@ mod clamp_shader_tests {
                 _ => 3,
             }
         };
-        // (name, kind, parts, records): the cases, each with buffers of its own, clamped in
-        // one list and checked against `reference` and the notes it implies.
-        let mut cases: Vec<(String, u32, Option<u32>, Vec<Vec<u32>>)> = Vec::new();
+        // (name, kind, parts and whether a tail follows, records): the cases, each with buffers of
+        // its own, clamped in one list and checked against `reference` and the notes it implies.
+        let mut cases: Vec<(String, u32, Option<(u32, bool)>, Vec<Vec<u32>>)> = Vec::new();
         // 1. 70 draws across 2 groups: one of all ones (empty), one over the old caps (2^24
         // vertices in 2^27 instances: runs), one with a word of ones among work (runs).
         let draws: Vec<Vec<u32>> = (0..70u32)
@@ -1313,11 +1537,15 @@ mod clamp_shader_tests {
             (1_200_000, 3, 2, 19),
             (8_388_608, 1, 1, 129),
             (ONES, 1, 1, 4),
+            (ONES - 1, 1, 1, 2),
             (ONES, ONES, ONES, 4),
             (10, 65_536, 7, 2),
             (0, 0, 0, 2),
         ] {
-            cases.push((format!("{x}x{y}x{z} in {parts} parts"), 2, Some(parts), vec![vec![x, y, z]]));
+            for tail in [false, true] {
+                let name = format!("{x}x{y}x{z} in {parts} parts, tail {tail}");
+                cases.push((name, 2, Some((parts, tail)), vec![vec![x, y, z]]));
+            }
         }
         // 5. Dispatches made whole.
         cases.push((
@@ -1345,6 +1573,7 @@ mod clamp_shader_tests {
             .iter()
             .map(|(_, kind, _, records)| {
                 let (src, dst, notes) = (make_shared(4096), make_shared(4096), make_shared(256));
+                let tail = make_shared(TAIL_BYTES);
                 let w = words_of(*kind);
                 // SAFETY: the records fit the 4096-byte mapped buffer.
                 unsafe {
@@ -1354,7 +1583,7 @@ mod clamp_shader_tests {
                         }
                     }
                 }
-                (src, dst, notes)
+                (src, dst, notes, tail)
             })
             .collect();
 
@@ -1373,18 +1602,19 @@ mod clamp_shader_tests {
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
                 .expect("CreateCommandList");
 
-            for ((name, kind, parts, records), (src, dst, notes)) in cases.iter().zip(&bufs) {
+            for ((name, kind, parts, records), (src, dst, notes, tail)) in cases.iter().zip(&bufs) {
                 let stride = words_of(*kind) as u32 * 4;
                 assert!(
                     record_clamp_at(
                         &clamp,
                         &list,
                         (&dst.0, 0),
+                        matches!(parts, Some((_, true))).then_some((&tail.0, 0)),
                         notes.0.GetGPUVirtualAddress(),
                         (&src.0, 0),
                         None,
                         (*kind, stride, records.len() as u32),
-                        (*parts).map_or(0, in_parts),
+                        parts.map_or(0, |(parts, _)| in_parts(parts)),
                     ),
                     "{name}"
                 );
@@ -1399,13 +1629,23 @@ mod clamp_shader_tests {
             WaitForSingleObject(event, INFINITE);
             let _ = CloseHandle(event);
 
-            for ((name, kind, parts, records), (_, dst, notes)) in cases.iter().zip(&bufs) {
+            for ((name, kind, parts, records), (_, dst, notes, tail)) in cases.iter().zip(&bufs) {
                 let w = words_of(*kind);
                 // The notes' words: 1 and 2 the mesh groups asked (largest, sum), 3 the records
                 // cut, 4 the records of all ones, 5 the records changed, 6 the records read.
                 let mut sums = [0u32; 7];
                 for (i, record) in records.iter().enumerate() {
-                    let made = reference(*kind, *parts, record);
+                    let (made, rest) = match parts {
+                        Some((parts, true)) => reference_with_tail(*parts, record),
+                        _ => (reference(*kind, parts.map(|(parts, _)| parts), record), Vec::new()),
+                    };
+                    for (k, want) in rest.iter().enumerate() {
+                        let got: [u32; 4] = std::array::from_fn(|word| *tail.1.add(k * 4 + word));
+                        assert_eq!(got, *want, "{name}: tail record {k}");
+                    }
+                    if let Some((parts, true)) = parts {
+                        assert_eq!(*dst.1.add(*parts as usize * 3), rest.len() as u32, "{name}: the tail's count");
+                    }
                     let at = i * w;
                     for (k, want) in made.words.iter().enumerate() {
                         assert_eq!(*dst.1.add(at + k), *want, "{name}: record {i} word {k}");
@@ -1426,14 +1666,239 @@ mod clamp_shader_tests {
                         sums[2] += made.counts[0].min(1 << 24);
                     }
                 }
-                if let Some(parts) = parts {
-                    assert_eq!(*dst.1.add(*parts as usize * 3), 0, "{name}: nothing past the last part");
+                if let Some((parts, tail)) = parts {
+                    let past = *parts as usize * 3 + usize::from(*tail);
+                    assert_eq!(*dst.1.add(past), 0, "{name}: nothing past the last part");
                 }
                 assert_eq!(*notes.1.add(0), 0, "{name}: word 0 is not used");
                 for (k, want) in sums.iter().enumerate().skip(1) {
                     assert_eq!(*notes.1.add(k), *want, "{name}: notes word {k}");
                 }
             }
+        }
+    }
+
+    /// A device, a direct list to record into, and what runs it and waits.
+    struct Run {
+        device: ID3D12Device,
+        queue: ID3D12CommandQueue,
+        _alloc: ID3D12CommandAllocator,
+        list: ID3D12GraphicsCommandList,
+    }
+
+    impl Run {
+        fn new() -> Run {
+            let mut device: Option<ID3D12Device> = None;
+            // SAFETY: plain creation on the default adapter.
+            unsafe {
+                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("D3D12CreateDevice");
+                let device = device.expect("D3D12 device");
+                let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
+                let queue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() })
+                    .expect("CreateCommandQueue");
+                let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).expect("CreateCommandAllocator");
+                let list = device.CreateCommandList(0, kind, &alloc, None).expect("CreateCommandList");
+                Run { device, queue, _alloc: alloc, list }
+            }
+        }
+
+        /// A zeroed buffer the card writes and the CPU reads.
+        fn buffer(&self, bytes: u64) -> (ID3D12Resource, *mut u32) {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            let mut at = std::ptr::null_mut();
+            // SAFETY: plain creation and mapping of a CPU-accessible buffer of `bytes` bytes.
+            unsafe {
+                self.device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+                    .expect("CreateCommittedResource");
+                let made = made.expect("buffer");
+                made.Map(0, None, Some(&mut at)).expect("Map");
+                std::ptr::write_bytes(at.cast::<u8>(), 0, bytes as usize);
+                (made, at.cast())
+            }
+        }
+
+        /// The clamp's writes to `buffer` before the fetch of an execution.
+        fn fetch_after(&self, buffer: &ID3D12Resource) {
+            // SAFETY: an open list; the barrier borrows the live buffer.
+            unsafe {
+                self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: std::mem::transmute_copy(buffer),
+                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            StateAfter: D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                        }),
+                    },
+                }]);
+            }
+        }
+
+        fn finish(&self) {
+            // SAFETY: plain submission and wait on a fence.
+            unsafe {
+                self.list.Close().expect("Close");
+                self.queue.ExecuteCommandLists(&[Some(self.list.cast().unwrap())]);
+                let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+                let event = CreateEventW(None, false, false, None).expect("CreateEventW");
+                self.queue.Signal(&fence, 1).expect("Signal");
+                fence.SetEventOnCompletion(1, event).expect("SetEventOnCompletion");
+                WaitForSingleObject(event, INFINITE);
+                let _ = CloseHandle(event);
+                self.device.GetDeviceRemovedReason().expect("the device is still there");
+            }
+        }
+    }
+
+    /// A dispatch in two parts and a tail runs each group once with its own
+    /// number, whatever its x: the clamp, the signature that sets the group
+    /// base and the count, executed.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn a_tail_runs_every_group_past_the_parts_ahead_on_hardware() {
+        const GROUPS: &str = "cbuffer Base : register(b0) { uint pad; uint base; };
+            RWStructuredBuffer<uint> seen : register(u0);
+            [numthreads(1, 1, 1)] void main(uint3 g : SV_GroupID) {
+                uint was;
+                InterlockedAdd(seen[0], 1u, was);
+                InterlockedAdd(seen[1], base + g.x, was);
+                InterlockedMax(seen[2], base + g.x, was);
+            }";
+        const AHEAD: u32 = 2;
+        for x in [40_000u32, 131_070, 131_071, 300_000, 10_000_003] {
+            let run = Run::new();
+            let clamp = make_for(&run.device).expect("clamp");
+            let root = crate::host::root_signature_from_params(
+                &run.device,
+                &[
+                    crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+                    crate::host::root_param_constants(0, 2),
+                ],
+            )
+            .expect("root signature");
+            let signature = make_tail_signature(&run.device, &root, (1, 1)).expect("tail signature");
+            let mut code: Option<ID3DBlob> = None;
+            let (src, words) = run.buffer(4096);
+            let (dst, _) = run.buffer(4096);
+            let (tail, _) = run.buffer(TAIL_BYTES);
+            let (notes, _) = run.buffer(256);
+            let (seen, got) = run.buffer(256);
+            // SAFETY: a list of ours, live buffers of ours, the record in the mapped source.
+            unsafe {
+                D3DCompile(
+                    GROUPS.as_ptr().cast(),
+                    GROUPS.len(),
+                    PCSTR::null(),
+                    None,
+                    None,
+                    s!("main"),
+                    s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    None,
+                )
+                .expect("compile");
+                let code = code.expect("code");
+                let pso: ID3D12PipelineState = run
+                    .device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: code.GetBufferPointer(),
+                            BytecodeLength: code.GetBufferSize(),
+                        },
+                        ..Default::default()
+                    })
+                    .expect("pipeline");
+                for (k, word) in [x, 1, 1].into_iter().enumerate() {
+                    *words.add(k) = word;
+                }
+                let notes = notes.GetGPUVirtualAddress();
+                let to = Some((&tail, 0));
+                assert!(record_clamp_at(
+                    &clamp, &run.list, (&dst, 0), to, notes, (&src, 0), None, (2, 12, 1), in_parts(AHEAD)
+                ));
+                run.fetch_after(&dst);
+                run.fetch_after(&tail);
+                run.list.SetComputeRootSignature(&root);
+                run.list.SetPipelineState(&pso);
+                run.list.SetComputeRootUnorderedAccessView(0, seen.GetGPUVirtualAddress());
+                let argument =
+                    D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
+                let mut plain: Option<ID3D12CommandSignature> = None;
+                let desc = D3D12_COMMAND_SIGNATURE_DESC {
+                    ByteStride: 12,
+                    NumArgumentDescs: 1,
+                    pArgumentDescs: &argument,
+                    NodeMask: 0,
+                };
+                run.device.CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut plain).expect("signature");
+                let plain = plain.expect("signature");
+                for part in 0..AHEAD {
+                    run.list.SetComputeRoot32BitConstant(1, part * PART, 1);
+                    run.list.ExecuteIndirect(&plain, 1, &dst, u64::from(part) * 12, None, 0);
+                }
+                run.list.ExecuteIndirect(&signature, super::MOST_PARTS - AHEAD, &tail, 0, &dst, u64::from(AHEAD) * 12);
+                run.finish();
+                let sum = (0..x).fold(0u32, u32::wrapping_add);
+                assert_eq!([*got, *got.add(1), *got.add(2)], [x, sum, x - 1], "{x}");
+            }
+        }
+    }
+
+    /// One record more than a dispatch of the clamp runs, and a count buffer
+    /// that counts all but the last: every counted record is clamped, in both
+    /// dispatches, and the one past the count is not touched.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn records_past_one_dispatch_of_the_clamp_are_clamped_on_hardware() {
+        const RECORDS: u32 = BATCH + 70;
+        let run = Run::new();
+        let clamp = make_for(&run.device).expect("clamp");
+        let bytes = u64::from(RECORDS) * 16;
+        let ((src, given), (dst, got)) = (run.buffer(bytes), run.buffer(bytes));
+        let ((notes, noted), (count, counted)) = (run.buffer(256), run.buffer(256));
+        // SAFETY: a list of ours; the mapped buffers hold `RECORDS` records of four words.
+        unsafe {
+            *counted = RECORDS - 1;
+            for i in 0..RECORDS as usize {
+                for k in 0..4 {
+                    *given.add(i * 4 + k) = i as u32 + 1 + k as u32;
+                }
+            }
+            let notes = notes.GetGPUVirtualAddress();
+            let spec = (0, 16, RECORDS);
+            assert!(record_clamp_at(&clamp, &run.list, (&dst, 0), None, notes, (&src, 0), Some((&count, 0)), spec, 0));
+            run.finish();
+            for i in 0..RECORDS as usize {
+                for k in 0..4 {
+                    let want = if i as u32 == RECORDS - 1 { 0 } else { i as u32 + 1 + k as u32 };
+                    assert_eq!(*got.add(i * 4 + k), want, "record {i} word {k}");
+                }
+            }
+            assert_eq!(*noted.add(6), RECORDS - 1, "the records read");
         }
     }
 }

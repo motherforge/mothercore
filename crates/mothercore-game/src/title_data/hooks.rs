@@ -411,6 +411,30 @@ pub struct UpscalerMode {
     /// then makes its reactive and transparency masks, fills them and
     /// passes them to the dispatch. Found by PengVIn (`FSR_MASKS`).
     pub masks: &'static [Load],
+    /// The title's own upscaler's sizes ([`OwnUpscaler`]).
+    pub own: OwnUpscaler,
+}
+
+/// The title's own temporal upscaler (mode 6): where its object says what
+/// size the title renders at. All offsets found by PengVIn (commit d3d6687,
+/// `apps/pengvin/src/pengvin_menu/ultrawide.rs` and
+/// `crates/pengvin-game/src/resolution.rs`, GPL-3.0-or-later).
+#[derive(Debug, Clone, Copy)]
+pub struct OwnUpscaler {
+    /// Offsets in the image of its table's entry for the render size and of
+    /// the function there: `(this, *width, *height, output width, output
+    /// height)`, the output times the scale at `scale`.
+    pub render_size_slot: usize,
+    pub render_size: usize,
+    /// The same for the largest render size, which the targets are made for
+    /// (the output times the scale at `largest_scale`). The title compares
+    /// the two sizes in pixels and leaves out its entity mask where they
+    /// differ.
+    pub largest_size_slot: usize,
+    pub largest_size: usize,
+    /// Offsets in the object of the two scales (f32), 2/3 as it is made.
+    pub scale: usize,
+    pub largest_scale: usize,
 }
 
 /// The textures the card writes and the title's CPU reads by address
@@ -1848,6 +1872,14 @@ const HOOKS: &[Hooks] = &[Hooks {
                 new: &[0x80, 0xBF, 0x98, 0x00, 0x00, 0x00, 0x00],
             },
         ],
+        own: OwnUpscaler {
+            render_size_slot: 0x630_0C40,
+            render_size: 0x7E_9440,
+            largest_size_slot: 0x630_0C48,
+            largest_size: 0x7E_9380,
+            scale: 0x90,
+            largest_scale: 0x94,
+        },
     }),
     // sub rsp, 28h; mov dl, 1.
     bvh_alloc: Some(Function { rva: 0x56A_BF90, entry: &[0x48, 0x83, 0xEC, 0x28, 0xB2, 0x01], rip_relative: &[] }),

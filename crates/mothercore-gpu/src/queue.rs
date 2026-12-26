@@ -321,11 +321,14 @@ fn submit_cut(this: This, lists: &[This]) {
         )
     });
     if first > 0 && crate::host::late() {
-        // Sent to the card and not waited for: their host sides are taken
-        // from the title's lists (which it may reset before they have run)
-        // and come back, with their tables' slots, when they are settled.
-        let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        let to = crate::queues::for_kind(queue(this).kind);
+        if !crate::host::sendprep::execute(host, &lists[..first], to) {
+            // Sent to the card and not waited for: their host sides are taken
+            // from the title's lists (which it may reset before they have run)
+            // and come back, with their tables' slots, when they are settled.
+            let (taken, order) = crate::list::detach(&lists[..first]);
+            host.execute_late(taken, order, to, [0; 2]);
+        }
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -373,6 +376,19 @@ fn submit_cut(this: This, lists: &[This]) {
     release_held(Releaser::Queue);
 }
 
+/// Refusal reasons for `MOTHERCORE_SUBMIT_MERGE`
+/// (`Ahead::can_absorb`; the cap is counted by `crate::submitahead`).
+///
+/// Ported from CoinTosser (`3d31dabeb2aaff032fe1d8b49998526d51326f27`,
+/// `crates/larp-gpu/src/queue.rs`, GPL-3.0).
+pub(crate) const MERGE_HELD: usize = 0;
+pub(crate) const MERGE_OTHER_QUEUE: usize = 1;
+pub(crate) const MERGE_CUT: usize = 2;
+pub(crate) const MERGE_CAP: usize = 3;
+pub(crate) const MERGE_REFUSALS: usize = 4;
+pub(crate) const MERGE_REFUSAL_NAMES: [&str; MERGE_REFUSALS] =
+    ["held", "other host queue", "cut part", "list cap"];
+
 /// `MOTHERCORE_SUBMIT_AHEAD` (`crate::submitahead`): detached title submission sent on the layer thread.
 pub(crate) struct Ahead {
     queue: usize,
@@ -402,6 +418,37 @@ impl Ahead {
 
     pub(crate) fn lists(&self) -> usize {
         self.lists
+    }
+
+    /// `MOTHERCORE_SUBMIT_MERGE` (`crate::submitahead`): whether `next`, queued
+    /// right behind this submission (with at most queue `Signal`s between), can
+    /// go to the card in the same host submission, or why not.
+    pub(crate) fn can_absorb(&self, next: &Ahead) -> Result<(), usize> {
+        if !lock(&WAITING).is_empty() {
+            return Err(MERGE_HELD);
+        }
+        if self.to != next.to {
+            return Err(MERGE_OTHER_QUEUE);
+        }
+        if !self.tail.is_empty()
+            || !next.tail.is_empty()
+            || self.head.len() != 1
+            || next.head.len() != 1
+        {
+            return Err(MERGE_CUT);
+        }
+        Ok(())
+    }
+
+    /// Appends `next` ([`Ahead::can_absorb`]) to this submission's lists, in
+    /// order after its own.
+    pub(crate) fn absorb(&mut self, mut next: Ahead) {
+        let Some((lists, order)) = self.head.first_mut() else { return };
+        let Some((more, more_order)) = next.head.pop() else { return };
+        let base = lists.len();
+        lists.extend(more);
+        order.extend(more_order.into_iter().map(|i| i + base));
+        self.lists += next.lists;
     }
 
     pub(crate) fn run(self) {
@@ -1021,7 +1068,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     crate::framewaits::signalled(fence as usize, value);
     if !this.is_null() && crate::submitahead::busy() {
         let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
-        crate::submitahead::push_call(move || {
+        crate::submitahead::push_signal(move || {
             let _ = signal_now(queue as This, fence.as_this(), value);
         });
         return S_OK;

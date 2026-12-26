@@ -49,6 +49,12 @@ use std::time::Instant;
 /// Maximum queued calls before the title thread waits for room (counted).
 const MOST_QUEUED: usize = 64;
 
+/// Whether an opt-in switch value enables a feature (`1`, `on`, `true`).
+fn opted_value(v: &str) -> bool {
+    let v = v.trim();
+    v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+}
+
 /// Whether `MOTHERCORE_SUBMIT_AHEAD` is disabled (`0`, `off`, `false`).
 fn opted_off(v: &str) -> bool {
     let v = v.trim();
@@ -80,7 +86,31 @@ enum Work {
     Lists(crate::queue::Ahead),
     /// A queue `Signal` or `Wait`.
     Call(Box<dyn FnOnce() + Send>),
+    /// A queue `Signal` ([`push_signal`]): `MOTHERCORE_SUBMIT_MERGE` may run it
+    /// after a title submission queued behind it (it only lands later).
+    Signal(Box<dyn FnOnce() + Send>),
 }
+
+/// `MOTHERCORE_SUBMIT_MERGE=1` (ported from CoinTosser
+/// `3d31dabeb2aaff032fe1d8b49998526d51326f27`,
+/// `crates/larp-gpu/src/submitahead.rs`, GPL-3.0): the worker sends waiting
+/// title submissions one after another as one host submission. Only consecutive
+/// ones for the same host queue with nothing held anywhere and no part cut at
+/// a memory-value wait; queue `Signal`s between them run after the group.
+/// Groups at most [`MERGE_MOST_LISTS`] lists.
+fn merge_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MOTHERCORE_SUBMIT_MERGE").is_ok_and(|v| opted_value(&v));
+        if on {
+            tracing::info!("submit merge (MOTHERCORE_SUBMIT_MERGE=1): waiting title submissions go to the card as one");
+        }
+        on
+    })
+}
+
+/// The most lists one merged host submission gathers.
+const MERGE_MOST_LISTS: usize = 96;
 
 /// Pending calls in FIFO order, plus monotonic pushed/done counters.
 struct Line {
@@ -137,7 +167,14 @@ const RUNS: usize = 10;
 const DRAINS: usize = 11;
 /// Runs begun more than [`LATE_US`] after enqueue.
 const LATE: usize = DRAINS + 8;
-const N: usize = LATE + 1;
+/// `MOTHERCORE_SUBMIT_MERGE`: title submissions sent inside another's group,
+/// signals run after a group, groups of two or more, and why a group ended
+/// with a title submission waiting.
+const MERGED: usize = LATE + 1;
+const SUNK: usize = MERGED + 1;
+const GROUPS: usize = SUNK + 1;
+const NOT_MERGED: usize = GROUPS + 1;
+const N: usize = NOT_MERGED + crate::queue::MERGE_REFUSALS;
 
 /// Threshold (8 ms, half a 60 FPS frame) past which a queued run is counted late ([`LATE`]).
 const LATE_US: u64 = 8_000;
@@ -197,6 +234,12 @@ pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
     push(Work::Call(Box::new(call)));
 }
 
+/// Enqueues a queue `Signal` behind pending calls ([`Work::Signal`]).
+pub(crate) fn push_signal(call: impl FnOnce() + Send + 'static) {
+    add(OTHER, 1);
+    push(Work::Signal(Box::new(call)));
+}
+
 /// Waits until every call enqueued before this point has run.
 /// No-op on the worker thread itself or when the switch is off.
 pub(crate) fn drain(why: Drain) {
@@ -224,8 +267,53 @@ fn wait_all(why: Drain) {
 fn run(work: Work) {
     match work {
         Work::Lists(ahead) => ahead.run(),
-        Work::Call(call) => call(),
+        Work::Call(call) | Work::Signal(call) => call(),
     }
+}
+
+/// `MOTHERCORE_SUBMIT_MERGE`: with `work` just taken from the line (under its
+/// lock), takes the title submissions waiting right behind it that can go
+/// with it, and the queue `Signal`s between them, to run after it. Returns
+/// how many items were taken.
+fn gather(work: &mut Work, line: &mut Line, sunk: &mut Vec<Box<dyn FnOnce() + Send>>) -> u64 {
+    let Work::Lists(group) = work else { return 0 };
+    if !merge_on() {
+        return 0;
+    }
+    let mut taken = 0;
+    let mut merged = 0;
+    loop {
+        if group.lists() >= MERGE_MOST_LISTS {
+            if matches!(line.queue.front(), Some((Work::Lists(_), _))) {
+                add(NOT_MERGED + crate::queue::MERGE_CAP, 1);
+            }
+            break;
+        }
+        match line.queue.front() {
+            Some((Work::Signal(_), _)) => {
+                let Some((Work::Signal(call), _)) = line.queue.pop_front() else { break };
+                sunk.push(call);
+                taken += 1;
+            }
+            Some((Work::Lists(next), _)) => {
+                if let Err(why) = group.can_absorb(next) {
+                    add(NOT_MERGED + why, 1);
+                    break;
+                }
+                let Some((Work::Lists(next), _)) = line.queue.pop_front() else { break };
+                group.absorb(next);
+                taken += 1;
+                merged += 1;
+            }
+            _ => break,
+        }
+    }
+    if merged > 0 {
+        add(MERGED, merged);
+        add(GROUPS, 1);
+    }
+    add(SUNK, sunk.len() as u64);
+    taken
 }
 
 /// Worker loop for `mothercore-submit-ahead`: executes queued calls in strict FIFO order.
@@ -239,13 +327,15 @@ fn worker() {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
     loop {
-        let (work, at) = {
+        let mut sunk = Vec::new();
+        let (work, at, taken) = {
             let mut line = lock();
             while line.queue.is_empty() {
                 line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
             }
-            let Some((work, at)) = line.queue.pop_front() else { continue };
-            (work, at)
+            let Some((mut work, at)) = line.queue.pop_front() else { continue };
+            let taken = gather(&mut work, &mut line, &mut sunk);
+            (work, at, taken)
         };
         let delay = at.elapsed().as_micros() as u64;
         add(RUNS, 1);
@@ -255,7 +345,14 @@ fn worker() {
             add(LATE, 1);
         }
         let began = Instant::now();
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(work);
+            for call in sunk {
+                call();
+            }
+        }))
+        .is_err()
+        {
             // Mirror the title-thread FFI boundary where unwinding is impossible.
             tracing::error!("submit ahead (MOTHERCORE_SUBMIT_AHEAD): a queued title call panicked on mothercore-submit-ahead; aborting");
             std::process::abort();
@@ -263,7 +360,7 @@ fn worker() {
         add(RUN_US, began.elapsed().as_micros() as u64);
         {
             let mut line = lock();
-            line.done += 1;
+            line.done += 1 + taken;
             DONE.store(line.done, SeqCst);
         }
         RAN.notify_all();
@@ -308,6 +405,19 @@ pub(crate) fn line(frames: f64) {
         s[LATE],
         s[QUEUED_MOST],
     );
+    if merge_on() {
+        let not: Vec<String> = (0..crate::queue::MERGE_REFUSALS)
+            .map(|i| format!("{} {:.1}", crate::queue::MERGE_REFUSAL_NAMES[i], per(s[NOT_MERGED + i])))
+            .collect();
+        tracing::info!(
+            "submit merge (MOTHERCORE_SUBMIT_MERGE), a frame: {:.1} title submissions sent inside {:.1} groups, {:.1} \
+             signals run after a group; a group ended with a submission waiting: {}",
+            per(s[MERGED]),
+            per(s[GROUPS]),
+            per(s[SUNK]),
+            not.join(", "),
+        );
+    }
 }
 
 #[cfg(test)]

@@ -192,16 +192,6 @@ fi
 export MOTHERCORE_CACHE_DIR="${MOTHERCORE_CACHE_DIR:-$(mothercore_to_wine_path "$MOTHERCORE_LINUX_CACHE")}"
 export MOTHERCORE_DATA_DIR="${MOTHERCORE_DATA_DIR:-$(mothercore_to_wine_path "$MOTHERCORE_LINUX_DATA/data")}"
 
-SHADER_REPLACE_DIR="$REPO_ROOT/target/shader-replace"
-if [[ ! -d "$SHADER_REPLACE_DIR" && -d "$REPO_ROOT/bin/shader-replace" ]]; then
-  # Release package layout.
-  SHADER_REPLACE_DIR="$REPO_ROOT/bin/shader-replace"
-fi
-if [[ -d "$SHADER_REPLACE_DIR" && -z "${MOTHERCORE_SHADER_REPLACE:-}" ]]; then
-  export MOTHERCORE_SHADER_REPLACE
-  MOTHERCORE_SHADER_REPLACE="$(mothercore_to_wine_path "$SHADER_REPLACE_DIR")"
-fi
-
 # What settings.ini sets (by hand or in the F10 menu) wins over these defaults.
 mothercore_default_unless_saved MOTHERCORE_FRAME_RATE frame_rate 60
 # Leave MOTHERCORE_PRELOAD_THREADS unset unless the user chose one so mothercore's

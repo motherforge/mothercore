@@ -30,10 +30,52 @@ pub const PRESET_DEFAULT: u32 = 0;
 pub const PRESET_D: u32 = 4;
 pub const PRESET_E: u32 = 5;
 pub const PRESET_F: u32 = 6;
-/// Default Ray Reconstruction preset requested when `MOTHERCORE_DLSS_RR_PRESET` is unset.
-/// `PRESET_F` (6) explicitly selects NVIDIA's Transformer RR model (`MOTHERCORE_DLSS_RR_PRESET=0`
-/// still delegates to NGX's built-in default).
-pub const DEFAULT_PRESET: u32 = PRESET_F;
+/// Not an NGX value: the preset follows the quality mode ([`render_preset`]).
+pub const PRESET_AUTO: u32 = u32::MAX;
+/// What is asked when `MOTHERCORE_DLSS_RR_PRESET` is unset.
+pub const DEFAULT_PRESET: u32 = PRESET_AUTO;
+/// Minimum NVIDIA driver version (`580.00` = `58000`) required for RR2 `PRESET_F`.
+/// Ported from Beer (`369235953275e4ca2d8cfc7c4b67c37031d09c15`,
+/// `crates/beer-gpu/src/dlss.rs`, GPL-3.0-or-later).
+pub const PRESET_F_MIN_DRIVER: u32 = 580_00;
+
+/// Driver-gates RR2 `PRESET_F` (6) on NVIDIA driver `>= 580.00` (`58000`),
+/// falling back to `PRESET_E` (5) on known older drivers.
+/// Ported from Beer (`369235953275e4ca2d8cfc7c4b67c37031d09c15`,
+/// `crates/beer-gpu/src/dlss.rs`, GPL-3.0-or-later).
+pub fn render_preset_for_driver(preset: u32, driver_version: Option<u32>) -> (u32, bool) {
+    match preset {
+        PRESET_DEFAULT => match driver_version {
+            Some(v) if v >= PRESET_F_MIN_DRIVER => (PRESET_F, false),
+            Some(v) if v > 0 => (PRESET_E, true),
+            _ => (PRESET_DEFAULT, false),
+        },
+        PRESET_F if driver_version.is_some_and(|v| v > 0 && v < PRESET_F_MIN_DRIVER) => {
+            (PRESET_E, true)
+        }
+        other => (other, false),
+    }
+}
+
+/// Whether an NGX perf-quality value is Performance (0) or Ultra Performance (3).
+const fn performance_mode(quality: i32) -> bool {
+    matches!(quality, 0 | 3)
+}
+
+/// The preset a feature of `quality` is made with, and whether the driver
+/// forced it down. [`PRESET_AUTO`] is E from Balanced up, where F trembles more
+/// in the dark, and F for the two performance modes; a preset asked for by
+/// name holds in every mode.
+/// Mode split ported from Tequila (`47b5220`, `crates/larp-gpu/src/dlss.rs`,
+/// GPL-3.0-or-later).
+fn render_preset(asked: u32, quality: i32, driver_version: Option<u32>) -> (u32, bool) {
+    let preset = match asked {
+        PRESET_AUTO if performance_mode(quality) => PRESET_F,
+        PRESET_AUTO => PRESET_E,
+        asked => asked,
+    };
+    render_preset_for_driver(preset, driver_version)
+}
 
 /// `NVSDK_NGX_DLSS_Denoise_Mode` (`DLSS.Denoise.Mode`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,7 +277,7 @@ pub fn preset() -> u32 {
 }
 
 /// Parses `MOTHERCORE_DLSS_RR_PRESET`: `A`..`O` map to 1..=15, numeric `0`..=`15`
-/// are taken as-is (`0` = NGX default), empty/unset yields [`DEFAULT_PRESET`].
+/// are taken as-is (`0` = the newest the driver has), empty/unset yields [`DEFAULT_PRESET`].
 fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
     let v = value.unwrap_or("").trim();
     if v.is_empty() {
@@ -254,6 +296,7 @@ fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
 /// Human-readable label for a Ray Reconstruction preset value.
 pub fn preset_name(preset: u32) -> String {
     match preset {
+        PRESET_AUTO => "auto (E, F in the performance modes)".to_owned(),
         0 => "default".to_owned(),
         1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
         n => n.to_string(),
@@ -268,6 +311,30 @@ pub fn perf_quality(ratio: f32) -> i32 {
         r if r >= 0.57 => 1, // Balanced (0.58)
         r if r >= 0.49 => 0, // MaxPerf (0.5)
         _ => 3,              // UltraPerformance (0.333)
+    }
+}
+
+/// Strict 1:1 `DLAA` (`5`) selection for `(render, output)`: only exact 1:1 dispatches
+/// select `DLAA`, while any smaller subrect uses `min(rx, ry)` and caps at `MaxQuality` (`2`).
+/// Ported from Beer (`369235953275e4ca2d8cfc7c4b67c37031d09c15`,
+/// `crates/beer-gpu/src/dlss.rs`, GPL-3.0-or-later).
+pub fn strict_perf_quality(render: [u32; 2], output: [u32; 2]) -> i32 {
+    if output[0] > 0 && output[1] > 0 && render == output {
+        return 5; // DLAA
+    }
+    let rx = render[0] as f32 / output[0].max(1) as f32;
+    let ry = render[1] as f32 / output[1].max(1) as f32;
+    let q = perf_quality(rx.min(ry));
+    if q == 5 { 2 } else { q }
+}
+
+/// Whether a cached RR feature created with `made_quality` may evaluate a dispatch needing
+/// `wanted_quality`: `DLAA` (`5`) features are strictly 1:1 and never reused for smaller subrects.
+pub fn quality_compatible(made_quality: i32, wanted_quality: i32) -> bool {
+    if made_quality == 5 || wanted_quality == 5 {
+        made_quality == wanted_quality
+    } else {
+        true
     }
 }
 
@@ -409,10 +476,10 @@ impl CreateDesc {
         }
     }
 
-    /// Resolves the `PerfQualityValue` sent to NGX.
+    /// Resolves the `PerfQualityValue` sent to NGX (strict 1:1 DLAA).
     pub fn resolved_perf_quality(&self) -> i32 {
         self.perf_quality
-            .unwrap_or_else(|| perf_quality(self.render[0] as f32 / self.output[0].max(1) as f32))
+            .unwrap_or_else(|| strict_perf_quality(self.render, self.output))
     }
 }
 
@@ -478,8 +545,11 @@ pub struct Feature {
     render: [u32; 2],
     output: [u32; 2],
     flags: i32,
+    quality: i32,
     roughness_mode: RoughnessMode,
     preset: u32,
+    /// Whether another quality mode could want another preset than `preset`.
+    preset_by_mode: bool,
 }
 
 impl Feature {
@@ -511,6 +581,23 @@ impl Feature {
 
         let map = Map { params, layout: ngx.layout };
         let quality = desc.resolved_perf_quality();
+        let driver_version = crate::host::host().and_then(|h| h.nvidia_driver_version());
+        let (effective_preset, downgraded) = render_preset(desc.preset, quality, driver_version);
+        // (0 and 2: a mode of each kind.)
+        let preset_by_mode =
+            render_preset(desc.preset, 0, driver_version).0 != render_preset(desc.preset, 2, driver_version).0;
+        if downgraded {
+            static WARNED_DRV: AtomicBool = AtomicBool::new(false);
+            if !WARNED_DRV.swap(true, Ordering::Relaxed) {
+                let drv = driver_version.unwrap_or(0);
+                tracing::warn!(
+                    driver_version = format_args!("{}.{:02}", drv / 100, drv % 100),
+                    requested = preset_name(desc.preset),
+                    effective = preset_name(effective_preset),
+                    "DLSS Ray Reconstruction: NVIDIA driver < 580.00; falling back from Preset F to Preset E"
+                );
+            }
+        }
 
         map.set_u32(c"CreationNodeMask", 1);
         map.set_u32(c"VisibilityNodeMask", 1);
@@ -534,7 +621,7 @@ impl Feature {
             c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
             c"RayReconstruction.Hint.Render.Preset.UltraQuality",
         ] {
-            map.set_u32(hint, desc.preset);
+            map.set_u32(hint, effective_preset);
         }
 
         let mut handle = std::ptr::null_mut();
@@ -550,7 +637,7 @@ impl Feature {
                 desc.render[1],
                 desc.output[0],
                 desc.output[1],
-                preset_name(desc.preset),
+                preset_name(effective_preset),
                 desc.flags
             ));
         }
@@ -559,7 +646,7 @@ impl Feature {
             render = format_args!("{}x{}", desc.render[0], desc.render[1]),
             output = format_args!("{}x{}", desc.output[0], desc.output[1]),
             perf_quality = quality,
-            preset = preset_name(desc.preset),
+            preset = preset_name(effective_preset),
             roughness_mode = ?desc.roughness_mode,
             flags = format_args!("{:#x}", desc.flags),
             "DLSS Ray Reconstruction: feature created"
@@ -571,8 +658,10 @@ impl Feature {
             render: desc.render,
             output: desc.output,
             flags: desc.flags,
+            quality,
             roughness_mode: desc.roughness_mode,
-            preset: desc.preset,
+            preset: effective_preset,
+            preset_by_mode,
         })
     }
 
@@ -678,6 +767,7 @@ impl Feature {
 
     /// Whether this feature can evaluate a frame of `render` -> `output` with
     /// the given exposure and roughness mode without recreating the feature.
+    /// Enforces strict 1:1 `DLAA` compatibility (never reuses a DLAA feature for smaller subrects).
     pub fn fits(
         &self,
         render: [u32; 2],
@@ -685,11 +775,14 @@ impl Feature {
         auto_exposure: bool,
         roughness_mode: RoughnessMode,
     ) -> bool {
+        let wanted_quality = strict_perf_quality(render, output);
         self.output == output
             && render[0] <= self.render[0]
             && render[1] <= self.render[1]
             && (self.auto_exposure() || !auto_exposure)
             && self.roughness_mode == roughness_mode
+            && quality_compatible(self.quality, wanted_quality)
+            && (!self.preset_by_mode || performance_mode(self.quality) == performance_mode(wanted_quality))
     }
 
     /// Maximum render resolution `[width, height]` this feature was created for.
@@ -745,6 +838,15 @@ impl Drop for Feature {
             return;
         }
         let Some(ngx) = ngx() else { return };
+        // Guard NGX release with `GetDeviceRemovedReason()` (ported from Beer
+        // `369235953275e4ca2d8cfc7c4b67c37031d09c15`, `crates/beer-gpu/src/dlss.rs`, GPL-3.0-or-later).
+        let device_healthy = crate::host::host()
+            .is_none_or(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_ok());
+        if !device_healthy {
+            self.handle = 0;
+            self.params = 0;
+            return;
+        }
         let _guard = lock();
         // SAFETY: handles created by `ngx.create` / `ngx.allocate`; caller kept
         // `Arc<Feature>` alive until every referencing command list completed.
@@ -805,9 +907,8 @@ mod tests {
 
     #[test]
     fn parse_preset_handles_letters_numbers_and_rejects_invalid() {
-        assert_eq!(DEFAULT_PRESET, PRESET_F);
         for empty in [None, Some(""), Some("  "), Some("\t")] {
-            assert_eq!(parse_preset(empty), Ok(PRESET_F), "{empty:?}");
+            assert_eq!(parse_preset(empty), Ok(PRESET_AUTO), "{empty:?}");
         }
         assert_eq!(parse_preset(Some("0")), Ok(PRESET_DEFAULT));
         assert_eq!(parse_preset(Some("D")), Ok(PRESET_D));
@@ -824,6 +925,25 @@ mod tests {
 
         for bad in ["Z", "DE", "16", "-1", "1.5"] {
             assert_eq!(parse_preset(Some(bad)), Err(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn auto_preset_follows_the_mode_and_an_asked_one_does_not() {
+        let new = Some(PRESET_F_MIN_DRIVER);
+        let old = Some(PRESET_F_MIN_DRIVER - 1);
+        for (ratio, expected) in
+            [(1.0, PRESET_E), (0.667, PRESET_E), (0.58, PRESET_E), (0.5, PRESET_F), (0.333, PRESET_F)]
+        {
+            let quality = perf_quality(ratio);
+            for driver in [new, None] {
+                assert_eq!(render_preset(PRESET_AUTO, quality, driver), (expected, false), "{ratio}");
+            }
+            assert_eq!(render_preset(PRESET_AUTO, quality, old), (PRESET_E, expected == PRESET_F), "{ratio}");
+            for asked in [PRESET_D, PRESET_E, PRESET_F] {
+                assert_eq!(render_preset(asked, quality, new), (asked, false), "{ratio}");
+            }
+            assert_eq!(render_preset(PRESET_F, quality, old), (PRESET_E, true), "{ratio}");
         }
     }
 
@@ -845,20 +965,26 @@ mod tests {
         assert_eq!(desc.depth_type, DepthType::Hardware);
         assert_eq!(desc.resolved_perf_quality(), 2); // 1280/1920 = 0.667 -> Quality
 
-        let dummy = Feature {
+        let mut dummy = Feature {
             handle: 0,
             params: 0,
             render: desc.render,
             output: desc.output,
             flags: desc.flags,
+            quality: desc.resolved_perf_quality(),
             roughness_mode: desc.roughness_mode,
-            preset: desc.preset,
+            preset: PRESET_E,
+            preset_by_mode: false,
         };
         assert!(dummy.fits([1280, 720], [1920, 1080], true, RoughnessMode::PackedInNormalsW));
         assert!(dummy.fits([960, 540], [1920, 1080], false, RoughnessMode::PackedInNormalsW));
         assert!(!dummy.fits([1440, 810], [1920, 1080], true, RoughnessMode::PackedInNormalsW));
         assert!(!dummy.fits([1280, 720], [2560, 1440], true, RoughnessMode::PackedInNormalsW));
         assert!(!dummy.fits([1280, 720], [1920, 1080], true, RoughnessMode::Unpacked));
+        // With a preset by mode, Performance (0.5) needs a feature of its own.
+        dummy.preset_by_mode = true;
+        assert!(!dummy.fits([960, 540], [1920, 1080], false, RoughnessMode::PackedInNormalsW));
+        assert!(dummy.fits([1114, 626], [1920, 1080], false, RoughnessMode::PackedInNormalsW));
     }
 
     #[test]

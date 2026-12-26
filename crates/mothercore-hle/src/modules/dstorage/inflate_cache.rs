@@ -1,8 +1,7 @@
 //! Short-lived working set for ordinary zlib requests. Changing the camera can
 //! repeatedly request the same compressed blocks, even when the file data is
 //! already in the OS cache. BCPack uses the separate persistent store.
-use super::{HRESULT, MEMORY_SOURCE, Request, ZLIB};
-use std::borrow::Cow;
+use super::{HRESULT, MEMORY_SOURCE, Request, SourceBytes, ZLIB};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::windows::fs::FileExt;
@@ -104,8 +103,22 @@ fn budget() -> usize {
     })
 }
 
+static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
+
+/// Lets every decoded block go and returns the bytes they took. A block still
+/// being copied to the title lives until that copy ends.
+///
+/// Ported from Beer (369235953275e4ca2d8cfc7c4b67c37031d09c15, GPL-3.0-or-later):
+/// crates/beer-hle/src/modules/dstorage/inflate_cache.rs
+pub(super) fn purge() -> usize {
+    CACHE.get().map_or(0, |shards| purge_shards(shards))
+}
+
+fn purge_shards(shards: &[Mutex<Shard>]) -> usize {
+    shards.iter().map(|shard| std::mem::take(&mut *shard.lock().unwrap_or_else(|e| e.into_inner())).used).sum()
+}
+
 fn shard(key: &Key) -> &'static Mutex<Shard> {
-    static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
     let shards = CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
     let seed = match key.source {
         Source::File {
@@ -144,12 +157,15 @@ fn count(hit: bool, size: usize, memory: bool) {
     }
 }
 
-pub(super) enum Entry {
+// Scratch-backed `SourceBytes` replay ported from CoinTosser
+// (3d31dabeb2aaff032fe1d8b49998526d51326f27, GPL-3.0):
+// crates/larp-hle/src/modules/dstorage/inflate_cache.rs
+pub(super) enum Entry<'a> {
     Decoded(Arc<Vec<u8>>),
-    Replay(Cow<'static, [u8]>),
+    Replay(SourceBytes<'a>),
 }
 
-impl Entry {
+impl Entry<'_> {
     pub(super) fn fill(self, request: &Request, out: &mut [u8]) -> Result<usize, HRESULT> {
         match self {
             Self::Decoded(bytes) => {
@@ -164,11 +180,11 @@ impl Entry {
 /// File reads are stable for the life of the open, read-only, FILE_SHARE_READ
 /// handle. A new open always receives a fresh generation, even at the same
 /// path and object address. Memory sources can be overwritten between reads.
-pub(super) fn serve(request: &Request) -> Option<Result<Entry, HRESULT>> {
+pub(super) fn serve(request: &Request) -> Option<Result<Entry<'_>, HRESULT>> {
     serve_with_limit(request, budget())
 }
 
-fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry, HRESULT>> {
+fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>, HRESULT>> {
     if request.options != ZLIB && request.options != (ZLIB | MEMORY_SOURCE) {
         return None;
     }
@@ -644,6 +660,18 @@ pub(super) mod tests {
         assert_eq!(hold.as_slice(), &[0; 8]);
         assert_eq!(cache.used, 16);
     }
+    #[test]
+    fn a_purge_empties_every_shard_and_says_what_it_freed() {
+        let shards = [Mutex::new(Shard::default()), Mutex::new(Shard::default())];
+        let copied = Arc::new(vec![7; 16]);
+        shards[0].lock().unwrap().insert(key(1), copied.clone(), 64);
+        shards[1].lock().unwrap().insert(key(2), Arc::new(vec![8; 24]), 64);
+        assert_eq!(purge_shards(&shards), 40);
+        assert_eq!(purge_shards(&shards), 0);
+        assert!(shards[0].lock().unwrap().get(&key(1)).is_none());
+        assert_eq!(*copied, [7; 16]);
+    }
+
     #[test]
     fn concurrent_misses_cannot_double_charge_or_override_a_value() {
         let mut cache = Shard::default();

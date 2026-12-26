@@ -23,13 +23,12 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use mothercore_formats::bcpack::{self, Tables};
 use mothercore_gpu::mips::Destination;
@@ -37,9 +36,11 @@ use mothercore_gpu::mips::Destination;
 mod destinations;
 mod inflate;
 mod inflate_cache;
+mod scratch;
 mod stats;
 mod store;
 
+use scratch::Scratch;
 use stats::{Phase, Served, Stamp};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
@@ -136,8 +137,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     if path.is_null() {
         return E_INVALIDARG;
     }
-    // Goes through `files`, so paths on our virtual drives work too.
-    let handle = super::files::CreateFileW(
+    // Goes through `files`, so paths on our virtual drives work too; flags are
+    // passed through untouched (DirectStorage handles random worker reads).
+    let handle = super::files::open_w_as_given(
         path,
         GENERIC_READ,
         FILE_SHARE_READ,
@@ -475,6 +477,9 @@ type QueueRef = *const Instance<Queue>;
 /// Every queue's requests, run by a pool of workers.
 struct Scheduler {
     lanes: Mutex<Lanes>,
+    // Ported from Beer (369235953275e4ca2d8cfc7c4b67c37031d09c15, GPL-3.0):
+    // crates/beer-hle/src/modules/dstorage.rs
+    active_destinations: Arc<AtomicUsize>,
     /// Requests to start, or staging space freed.
     work: Condvar,
     /// A request finished (for full queues and `close`).
@@ -613,10 +618,12 @@ fn scheduler() -> Option<&'static Scheduler> {
     static STARTED: std::sync::Once = std::sync::Once::new();
     let scheduler = SCHEDULER
         .get_or_init(|| {
+            let destinations = destinations::Destinations::default();
             Some(Scheduler {
+                active_destinations: destinations.active.clone(),
                 lanes: Mutex::new(Lanes {
                     lanes: HashMap::new(),
-                    destinations: Default::default(),
+                    destinations,
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
@@ -664,6 +671,17 @@ fn available(scheduler: &'static Scheduler) -> Option<&'static Scheduler> {
 }
 
 impl Scheduler {
+    // Ported from Beer (369235953275e4ca2d8cfc7c4b67c37031d09c15, GPL-3.0):
+    // crates/beer-hle/src/modules/dstorage.rs
+    fn destination_in_flight(&self, at: usize, len: usize) -> bool {
+        // Enqueue publishes under the lock before the address can be used.
+        // A zero after the last removal also acquires the completed writes.
+        if self.active_destinations.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.lock().destinations.meets(at, len)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -690,13 +708,20 @@ fn depth_now() -> (usize, usize) {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    // Ported from CoinTosser (3d31dabeb2aaff032fe1d8b49998526d51326f27, GPL-3.0):
+    // crates/larp-hle/src/modules/dstorage.rs
+    // Primary DirectStorage workers run at normal priority so streaming I/O
+    // is not starved behind other normal-priority threads.
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+        };
+        // SAFETY: the pseudo-handle refers to this worker.
+        if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) } == 0 {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(%error, "dstorage: setting worker priority failed");
+        }
     }
     let mut lanes = scheduler.lock();
     loop {
@@ -1079,7 +1104,7 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
     let Some(scheduler) = scheduler() else {
         return false;
     };
-    scheduler.lock().destinations.meets(at, len)
+    scheduler.destination_in_flight(at, len)
 }
 
 // Request options.
@@ -1407,15 +1432,34 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .as_ref()
 }
 
+// Ported from CoinTosser (3d31dabeb2aaff032fe1d8b49998526d51326f27, GPL-3.0):
+// crates/larp-hle/src/modules/dstorage.rs
+enum SourceBytes<'a> {
+    Memory(&'a [u8]),
+    Buffered(Scratch),
+}
+
+impl std::ops::Deref for SourceBytes<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Memory(bytes) => bytes,
+            Self::Buffered(buf) => buf,
+        }
+    }
+}
+
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes<'_>, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = Scratch::intermediate(request.intermediate_size as usize)
+            .map_err(|_| fail(request, E_OUTOFMEMORY, "allocating zlib intermediate"))?;
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        return Ok(SourceBytes::Buffered(packed));
     }
     Ok(source)
 }
@@ -1516,10 +1560,12 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 /// The range is checked against the file's length first: a request past the
 /// end fails with [`END_OF_FILE`] instead of allocating the size it asked for
 /// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing.
-fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
+// Scratch buffer reuse ported from CoinTosser (3d31dabeb2aaff032fe1d8b49998526d51326f27, GPL-3.0):
+// crates/larp-hle/src/modules/dstorage.rs
+fn read_file_bytes(request: &Request) -> Result<Scratch, HRESULT> {
     let size = request.source_size as usize;
     if size == 0 {
-        return Ok(Vec::new());
+        return Scratch::read(0).map_err(|_| E_OUTOFMEMORY);
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
@@ -1531,22 +1577,22 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
     {
         return Err(END_OF_FILE);
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = Scratch::read(size).map_err(|_| E_OUTOFMEMORY)?;
     read_into(request, &mut bytes)?;
     Ok(bytes)
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(request: &Request) -> Result<SourceBytes<'_>, HRESULT> {
     let _zone = mothercore_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(SourceBytes::Memory(bytes));
     }
-    Ok(Cow::Owned(read_file_bytes(request)?))
+    Ok(SourceBytes::Buffered(read_file_bytes(request)?))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1592,6 +1638,66 @@ fn file_read_limit() -> Option<&'static FileReadLimit> {
     }).as_ref()
 }
 
+// Retry of refused archive reads ported from Beer
+// (369235953275e4ca2d8cfc7c4b67c37031d09c15, GPL-3.0-or-later):
+// crates/beer-hle/src/modules/dstorage.rs
+/// The Windows errors of a read refused for now, for lack of memory or system
+/// resources: not enough memory (8), out of memory (14), system resources
+/// (1450), nonpaged and paged pool (1451, 1452), working set quota (1453) and
+/// the commit limit (1455).
+const BUSY_READ_ERRORS: [i32; 7] = [8, 14, 1450, 1451, 1452, 1453, 1455];
+/// The waits before each new try, in milliseconds: 1,487 in all. The first
+/// refusal frees the decoded cache and tries again at once; these follow.
+const BUSY_READ_WAITS_MS: [u64; 8] = [2, 5, 10, 20, 50, 100, 300, 1000];
+
+#[cold]
+fn release_decoded_under_pressure() {
+    let freed = inflate_cache::purge();
+    tracing::warn!(freed, "dstorage: an archive read was refused for lack of memory; released the decoded zlib cache");
+}
+
+/// Reads `out` whole from `offset`. The first read refused for now
+/// ([`BUSY_READ_ERRORS`]) frees what the caller can (`release`, once) and goes
+/// on at once; later ones wait ([`BUSY_READ_WAITS_MS`], through `sleep`).
+/// Bytes that arrive start the waits again. When they have run out, or on any
+/// other error, the read fails with the error Windows gave.
+fn read_exact_retrying(
+    out: &mut [u8],
+    offset: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    release: impl FnOnce(),
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Result<(), HRESULT> {
+    let mut release = Some(release);
+    let (mut done, mut step) = (0, 0);
+    while done < out.len() {
+        let at = offset.checked_add(done as u64).ok_or(END_OF_FILE)?;
+        match read(&mut out[done..], at) {
+            Ok(0) => return Err(END_OF_FILE),
+            Ok(n) => {
+                done += n;
+                step = 0;
+            }
+            Err(error) => {
+                if !error.raw_os_error().is_some_and(|code| BUSY_READ_ERRORS.contains(&code)) {
+                    return Err(from_win32(&error));
+                }
+                if let Some(release) = release.take() {
+                    release();
+                    continue;
+                }
+                let Some(&wait) = BUSY_READ_WAITS_MS.get(step) else {
+                    tracing::warn!(%error, offset, done, "dstorage: a read refused for lack of memory still failed after the waits");
+                    return Err(from_win32(&error));
+                };
+                step += 1;
+                sleep(std::time::Duration::from_millis(wait));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
@@ -1604,17 +1710,13 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let reader = state.reader();
     let file = reader.as_ref().unwrap_or(&state.file);
-    let mut done = 0;
-    let read = loop {
-        if done == out.len() {
-            break Ok(());
-        }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            Err(error) => break Err(from_win32(&error)),
-        }
-    };
+    let read = read_exact_retrying(
+        out,
+        request.offset,
+        |buf, at| file.seek_read(buf, at),
+        release_decoded_under_pressure,
+        std::thread::sleep,
+    );
     if let Some(reader) = reader {
         state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
@@ -1950,6 +2052,7 @@ mod queue_tests {
                 work: Condvar::new(),
                 finished: Condvar::new(),
                 workers_started: AtomicUsize::new(started),
+                active_destinations: Arc::default(),
             }))
         };
         let none: &'static Scheduler = with_workers(0);
@@ -2563,6 +2666,66 @@ mod queue_tests {
     /// A file read whose range runs past the file's end fails with
     /// `END_OF_FILE` before the request's size is allocated.
     #[test]
+    fn a_refused_read_frees_once_then_waits_and_goes_on_where_it_stopped() {
+        let mut steps = [Ok(1), Err(8), Err(1455), Err(14), Ok(1), Err(1453), Ok(2)].into_iter();
+        let (mut out, mut at_seen, mut slept, mut releases) = ([0; 4], Vec::new(), Vec::new(), 0);
+        let result = read_exact_retrying(
+            &mut out,
+            40,
+            |buf, at| {
+                at_seen.push(at);
+                match steps.next().unwrap() {
+                    Ok(n) => {
+                        buf[..n].fill(7);
+                        Ok(n)
+                    }
+                    Err(code) => Err(std::io::Error::from_raw_os_error(code)),
+                }
+            },
+            || releases += 1,
+            |d| slept.push(d.as_millis() as u64),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(out, [7; 4]);
+        assert_eq!(at_seen, [40, 41, 41, 41, 41, 42, 42]);
+        assert_eq!(releases, 1);
+        assert_eq!(slept, [2, 5, 2]);
+    }
+
+    #[test]
+    fn a_read_refused_throughout_fails_with_its_error_after_the_waits() {
+        for code in BUSY_READ_ERRORS {
+            let (mut slept, mut reads) = (0, 0);
+            let result = read_exact_retrying(
+                &mut [0; 2],
+                0,
+                |_, _| {
+                    reads += 1;
+                    Err(std::io::Error::from_raw_os_error(code))
+                },
+                || {},
+                |d| slept += d.as_millis() as u64,
+            );
+            assert_eq!(result, Err(from_win32(&std::io::Error::from_raw_os_error(code))));
+            assert_eq!((slept, reads), (1487, BUSY_READ_WAITS_MS.len() + 2));
+        }
+    }
+
+    #[test]
+    fn other_read_errors_and_the_end_of_the_file_fail_at_once() {
+        let denied = read_exact_retrying(
+            &mut [0; 2],
+            0,
+            |_, _| Err(std::io::Error::from_raw_os_error(5)),
+            || unreachable!(),
+            |_| unreachable!(),
+        );
+        assert_eq!(denied, Err(0x8007_0005_u32 as HRESULT));
+        let ended = read_exact_retrying(&mut [0; 2], 0, |_, _| Ok(0), || unreachable!(), |_| unreachable!());
+        assert_eq!(ended, Err(END_OF_FILE));
+    }
+
+    #[test]
     fn a_past_eof_file_read_fails_without_allocating_source_size() {
         let path = std::env::temp_dir().join(format!("mothercore-dstorage-eof-{}.bin", std::process::id()));
         std::fs::write(&path, b"hello").unwrap();
@@ -2580,11 +2743,11 @@ mod queue_tests {
             tag: 0,
             name: std::ptr::null(),
         };
-        assert_eq!(read_file_bytes(&request), Err(END_OF_FILE));
-        assert_eq!(read_source(&request).unwrap_err(), END_OF_FILE);
+        assert_eq!(read_file_bytes(&request).err(), Some(END_OF_FILE));
+        assert_eq!(read_source(&request).err(), Some(END_OF_FILE));
         // A range that fits is still read, and its bytes still come back.
         let in_range = Request { offset: 1, source_size: 4, ..request };
-        assert_eq!(read_file_bytes(&in_range).unwrap(), b"ello");
+        assert_eq!(&*read_file_bytes(&in_range).unwrap(), b"ello");
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
     }

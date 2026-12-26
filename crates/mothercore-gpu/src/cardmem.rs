@@ -125,6 +125,14 @@ impl Figures {
         self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
     }
 
+    /// Whether current usage exceeds the adapter's reported local budget.
+    ///
+    /// Ported from CoinTosser (`3d31dabeb2aaff032fe1d8b49998526d51326f27`, GPL-3.0),
+    /// `crates/larp-gpu/src/cardmem.rs`.
+    pub(crate) fn over_budget(&self) -> bool {
+        self.budget != 0 && self.used > self.budget
+    }
+
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
@@ -458,6 +466,26 @@ fn copies_are_packed_on_amd_cards_and_on_any_card_under_ten_gb() {
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
+
+/// Whether the card's reported local budget is below [`SHARE_UNDER`].
+///
+/// Ported from CoinTosser (`3d31dabeb2aaff032fe1d8b49998526d51326f27`, GPL-3.0),
+/// `crates/larp-gpu/src/cardmem.rs`.
+pub(crate) fn tight_budget() -> bool {
+    static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match TIGHT.get() {
+        Some(&tight) => tight,
+        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
+    }
+}
+
+/// Usage threshold below `f.target()` where optional scratch pools shrink.
+///
+/// Ported from CoinTosser (`3d31dabeb2aaff032fe1d8b49998526d51326f27`, GPL-3.0),
+/// `crates/larp-gpu/src/cardmem.rs`.
+pub(crate) fn compaction_threshold(f: Figures) -> u64 {
+    f.target().saturating_sub(256 << 20)
+}
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);

@@ -2226,6 +2226,93 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     h
 }
 
+/// The title's own upscaler's render size and largest render size as they were.
+static OWN_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
+static OWN_LARGEST_SIZE: AtomicUsize = AtomicUsize::new(0);
+/// Offsets of the two scales in its object ([`own_upscaler_sizes`]).
+static OWN_SCALES: std::sync::OnceLock<[usize; 2]> = std::sync::OnceLock::new();
+
+/// The function as it was, then the settings' render size over its results
+/// where one was chosen for the title's own upscaler
+/// (`mothercore_gpu::dlss` `own_render_size`), with the object's scales to
+/// match for whatever else reads them.
+fn own_size(original: &AtomicUsize, own: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) {
+    type Original = extern "system" fn(usize, *mut i32, *mut i32, i32, i32);
+    let chosen = mothercore_hle::dlss::own_render_size(out_width, out_height);
+    if let (Some((_, scale)), Some(at)) = (chosen, OWN_SCALES.get()) {
+        for at in at {
+            // SAFETY: the upscaler's object, whose two f32 scales these are; its
+            // constructor writes them and the size functions read them.
+            unsafe { ((own + at) as *mut f32).write_volatile(scale) };
+        }
+    }
+    // SAFETY: what was stored before the table's entry was changed: the
+    // function that stood there.
+    let original: Original = unsafe { std::mem::transmute(original.load(Ordering::Acquire)) };
+    original(own, width, height, out_width, out_height);
+    if let Some(((w, h), scale)) = chosen
+        && !width.is_null()
+        && !height.is_null()
+    {
+        // SAFETY: the two results the title's function has just written.
+        unsafe {
+            width.write(w);
+            height.write(h);
+        }
+        // Each size once: in the world the title asks for more than one output
+        // size a frame. The sizes said last, the newest over the oldest.
+        static SAID: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let size = (w as u64) << 32 | h as u64;
+        if SAID.iter().all(|said| said.load(Ordering::Relaxed) != size) {
+            SAID[NEXT.fetch_add(1, Ordering::Relaxed) % SAID.len()].store(size, Ordering::Relaxed);
+            tracing::info!("upscaler: the title's own renders {w}x{h} for {out_width}x{out_height} (scale {scale:.3})");
+        }
+    }
+}
+
+extern "system" fn own_render_size(own: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) {
+    own_size(&OWN_RENDER_SIZE, own, width, height, out_width, out_height);
+}
+
+/// The same answer as the render size's, to the pixel: the title makes its
+/// targets for this one, and leaves out its entity mask where the two differ.
+extern "system" fn own_largest_size(own: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) {
+    own_size(&OWN_LARGEST_SIZE, own, width, height, out_width, out_height);
+}
+
+/// Has the title's own upscaler take its render size from the settings: its
+/// table's two size entries in the image at `base` are aimed at ours. Both or
+/// neither; without them it renders at two thirds of the output whatever is
+/// chosen. Call before the title runs.
+///
+/// After PengVIn's `install_size_hooks` (commit d3d6687,
+/// `apps/pengvin/src/pengvin_menu/ultrawide.rs`, GPL-3.0-or-later, see NOTICE).
+fn own_upscaler_sizes(base: usize, own: &mothercore_game::hooks::OwnUpscaler) {
+    let entries = [
+        (own.render_size_slot, own.render_size, own_render_size as *const () as usize, &OWN_RENDER_SIZE),
+        (own.largest_size_slot, own.largest_size, own_largest_size as *const () as usize, &OWN_LARGEST_SIZE),
+    ];
+    let _ = OWN_SCALES.set([own.scale, own.largest_scale]);
+    for (i, &(slot, function, hook, original)) in entries.iter().enumerate() {
+        original.store(base + function, Ordering::Release);
+        // SAFETY: the table is for this exact image (its hash), mapped and
+        // relocated at `base`; the entry is compared with the function it must
+        // name before it is changed, and no title code runs yet.
+        let done = unsafe { mothercore_loader::patch(base + slot, &(base + function).to_le_bytes(), &hook.to_le_bytes()) };
+        if let Err(e) = done {
+            for &(slot, function, hook, _) in &entries[..i] {
+                // SAFETY: as above; the entry written just now, put back.
+                let _ = unsafe { mothercore_loader::patch(base + slot, &hook.to_le_bytes(), &(base + function).to_le_bytes()) };
+            }
+            tracing::warn!("upscaler: the title's own keeps two thirds of the output: its table at title+{slot:#x}: {e}");
+            return;
+        }
+    }
+    mothercore_hle::dlss::own_sizes_hooked();
+    tracing::debug!("hook: the title's own upscaler's render sizes at title+{:#x}", own.render_size_slot);
+}
+
 /// Detours only `frame_upscaler_pick_mode` in the image at `base` so that
 /// Series S falls back from FidelityFX (7) to the title's own TAA2 (6)
 /// when no PC upscaler is active (`MOTHERCORE_UPSCALER=off` or none ready).
@@ -2233,6 +2320,7 @@ pub fn upscaler_mode_pick_only(base: usize, mode: &mothercore_game::hooks::Upsca
     if PICK_MODE.load(Ordering::Acquire) != 0 {
         return true;
     }
+    own_upscaler_sizes(base, &mode.own);
     UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
     let f = &mode.pick;
     let entry = upscaler_mode_picked as *const () as usize;
@@ -2285,6 +2373,7 @@ pub fn upscaler_mode(base: usize, mode: &mothercore_game::hooks::UpscalerMode) -
                 "hook: frame_upscaler_pick_mode at title+{:#x} (MOTHERCORE_UPSCALER): the FidelityFX path, answered by DLSS or FSR",
                 f.rva
             );
+            own_upscaler_sizes(base, &mode.own);
             // The frame reset last: a change of the settings while the
             // title runs needs it, the start does not.
             let f = &mode.reset_sizes;

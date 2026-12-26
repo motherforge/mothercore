@@ -28,6 +28,8 @@ pub(crate) struct GraphicsState {
     blend: D3D12_BLEND_DESC,
     sample_mask: u32,
     rasterizer: D3D12_RASTERIZER_DESC,
+    title_bias: i32,
+    d16: bool,
     depth: D3D12_DEPTH_STENCIL_DESC,
     depth_bounds: bool,
     /// Input elements, their names pointing into `names`.
@@ -79,6 +81,8 @@ impl Default for GraphicsState {
                 DepthClipEnable: true.into(),
                 ..Default::default()
             },
+            title_bias: 0,
+            d16: false,
             depth: D3D12_DEPTH_STENCIL_DESC {
                 DepthEnable: true.into(),
                 DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
@@ -102,6 +106,49 @@ impl Default for GraphicsState {
             },
             described: OnceLock::new(),
         }
+    }
+}
+
+/// The title's 16-bit depth with stencil is hosted as D24_UNORM_S8_UINT.
+const D16_S8: u32 = 118;
+
+/// A title bias step is 256 host steps when 16-bit depth is hosted as 24-bit depth.
+fn d16_bias(bias: i32) -> i32 {
+    bias.saturating_mul(256)
+}
+
+fn d16_bias_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("MOTHERCORE_D16_BIAS").ok().as_deref().map(str::trim),
+            Some("0" | "off")
+        )
+    })
+}
+
+impl GraphicsState {
+    /// Either the rasterizer or the depth format may appear first in the stream.
+    /// Ported from Beer's `D16_S8` depth-bias scaling as carried by
+    /// larp-more-better v0.8.1 (`crates/larp-gpu/src/pipeline/host.rs`).
+    fn scale_bias(&mut self) {
+        self.rasterizer.DepthBias =
+            if self.d16 && d16_bias_on() { d16_bias(self.title_bias) } else { self.title_bias };
+    }
+
+    /// Whether this pipeline draws depth-tested color world geometry that is
+    /// safe to compile asynchronously on background workers while skipping
+    /// draws for 1–2 frames. Depth-only passes (`NumRenderTargets == 0`, e.g.
+    /// static shadow-cache cascades and shadow maps) stay synchronous so the
+    /// shadow cache never commits with dropped casters; fullscreen lighting,
+    /// post-processing, and UI also stay synchronous.
+    ///
+    /// Ported from CoinTosser (`3d31dabeb2aaff032fe1d8b49998526d51326f27`, GPL-3.0),
+    /// `crates/larp-gpu/src/pipeline/host.rs`.
+    pub(crate) fn is_depth_tested_geometry(&self) -> bool {
+        self.depth.DepthEnable.as_bool()
+            && self.depth_format != DXGI_FORMAT_UNKNOWN
+            && self.targets.NumRenderTargets > 0
     }
 }
 
@@ -186,7 +233,11 @@ impl GraphicsState {
             match kind {
                 8 => self.blend = data.cast::<D3D12_BLEND_DESC>().read_unaligned(),
                 9 => self.sample_mask = data.cast::<u32>().read_unaligned(),
-                10 => self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned(),
+                10 => {
+                    self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned();
+                    self.title_bias = self.rasterizer.DepthBias;
+                    self.scale_bias();
+                }
                 11 => {
                     self.depth = data.cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
                     self.depth_bounds = false;
@@ -249,6 +300,8 @@ impl GraphicsState {
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
+                    self.d16 = f == D16_S8;
+                    self.scale_bias();
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => return false,
@@ -1049,20 +1102,23 @@ impl HostPipeline {
                 return None;
             }
         };
-        // The root's serialized bytes followed by `places` only name the
-        // cached blobs from here on.
+        // Hold each stage's DXIL bytes for the duration of pipeline creation
+        // (reloaded from disk cache on demand if `pipeline::shed_dxil()` has
+        // shed the in-RAM copy after warmup).
+        let stage_dxil: Vec<Option<Arc<[u8]>>> = stages.iter().map(|&(s, _, quad)| s.dxil_bytes(quad)).collect();
+        if stages.iter().zip(&stage_dxil).any(|(&(s, _, quad), bytes)| translation(s, quad).is_some() && bytes.is_none()) {
+            return refuse("shader DXIL unavailable after shedding", shaders);
+        }
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
+            stage_dxil.get(i).and_then(Option::as_deref).map_or(
                 D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
+                |bytes| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
                 },
             )
         };
-        // The same code as bytes for the pipeline's name on disk, borrowed
-        // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
+        let dxil = |i: usize| stage_dxil.get(i).and_then(Option::as_deref).unwrap_or(&[]);
         if compute.is_some() {
             let wants_omm = crate::rt_hw::omm_pipelines()
                 && (bound[0].plan.structures || bound[0].heap_structures);
@@ -1074,7 +1130,7 @@ impl HostPipeline {
                     Flags: flags,
                     ..Default::default()
                 };
-                let name = super::blobs::name_cached("compute", &root_bytes, &places, &[dxil(0)], tag);
+                let name = super::blobs::name_root_places("compute", &root_bytes, &places, &[dxil(0)], tag);
                 // Before the host compiles it: a crash in the driver's compiler
                 // leaves this line without the "made" line after it.
                 tracing::trace!(?shaders, "host pipeline: creating");
@@ -1163,7 +1219,7 @@ impl HostPipeline {
         let state = quad_state.as_deref().unwrap_or_else(|| g.described());
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name_cached("mesh triangles", &root_bytes, &places, &[dxil(0), dxil(1)], state);
+            let name = super::blobs::name_root_places("mesh triangles", &root_bytes, &places, &[dxil(0), dxil(1)], state);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -1205,9 +1261,9 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match mothercore_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let vs = stage_dxil.first().and_then(Option::as_deref)?;
+            let ps = stage_dxil.get(1).and_then(Option::as_deref);
+            match mothercore_shader::emit::rect_list_gs(vs, ps) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
@@ -1254,7 +1310,7 @@ impl HostPipeline {
                 &[dxil(0), dxil(1), &gs[..]],
                 state,
             ),
-            None => super::blobs::name_cached("graphics", &root_bytes, &places, &[dxil(0), dxil(1)], state),
+            None => super::blobs::name_root_places("graphics", &root_bytes, &places, &[dxil(0), dxil(1)], state),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
@@ -1597,13 +1653,6 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of a stage's shader code, borrowed from its translation (none
-/// for an absent stage): what [`HostPipeline::new`]'s `code` points the
-/// description at.
-fn code_slice(t: Option<&Translated>) -> &[u8] {
-    t.map_or(&[], |t| &t.host.dxil[..])
-}
-
 #[inline]
 fn hash_u32(h: &mut blake3::Hasher, value: u32) {
     h.update(&value.to_le_bytes());
@@ -1852,7 +1901,6 @@ mod cache_tests {
                 super::super::blobs::name(kind, &root, &copies_gs, state),
             );
         }
-        assert!(code_slice(None).is_empty());
     }
 
     #[test]

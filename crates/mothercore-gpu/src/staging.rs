@@ -33,6 +33,12 @@ use crate::host::host;
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
+/// Maximum number of idle spare arenas retained per [`Staging`] after each sweep.
+///
+/// Tightest-tail arena packing (`next_arena`) and bounded idle spare expiry
+/// ported from CoinTosser (`3d31dabeb2aaff032fe1d8b49998526d51326f27`, GPL-3.0),
+/// `crates/larp-gpu/src/staging.rs`.
+const MAX_IDLE_ARENAS: usize = 4;
 const IDLE_MS: u64 = 5_000;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
@@ -48,12 +54,23 @@ pub(crate) struct Piece {
 }
 
 /// One arena of upload memory.
-struct Arena {
-    buffer: ID3D12Resource,
+struct Arena<B = ID3D12Resource> {
+    buffer: B,
     data: *mut u8,
     /// Bytes cut since it was last (re)started.
     used: u64,
     usage: Usage,
+}
+
+impl<B> Arena<B> {
+    fn append(&mut self, piece: u64) -> u64 {
+        let at = self.used;
+        debug_assert!(at + piece <= ARENA);
+        self.used += piece;
+        self.usage.waiting += 1;
+        self.usage.idle_since = None;
+        at
+    }
 }
 
 #[derive(Default)]
@@ -77,9 +94,9 @@ impl Usage {
 }
 
 /// A user's arenas.
-pub(crate) struct Staging {
+pub(crate) struct Staging<B = ID3D12Resource> {
     // Keep indices stable while queued pieces still refer to them.
-    arenas: Vec<Option<Arena>>,
+    arenas: Vec<Option<Arena<B>>>,
     /// The arena pieces are cut from now.
     current: Option<usize>,
     /// The name its arenas are given on the host.
@@ -91,7 +108,101 @@ pub(crate) struct Staging {
 // SAFETY: the arenas' mappings are written only by the holder of the
 // `Staging` (each user keeps it behind its own lock); D3D12 objects are
 // free-threaded.
-unsafe impl Send for Staging {}
+unsafe impl<B: Send> Send for Staging<B> {}
+
+impl<B> Staging<B> {
+    /// When the current arena fills, prefer the tightest unused tail over
+    /// restarting a free arena. A waiting or in-flight prefix is never
+    /// rewound, even for an exact fit.
+    ///
+    /// Ported from CoinTosser (`3d31dabeb2aaff032fe1d8b49998526d51326f27`, GPL-3.0),
+    /// `crates/larp-gpu/src/staging.rs`.
+    fn next_arena(&mut self, piece: u64, finished: u64, tails: bool) -> Option<usize> {
+        let mut free = None;
+        let mut best = None;
+        for (i, slot) in self.arenas.iter().enumerate() {
+            let Some(a) = slot else { continue };
+            if a.usage.reusable(finished) {
+                free.get_or_insert(i);
+                if !tails {
+                    break;
+                }
+            } else if tails && a.used + piece <= ARENA && best.is_none_or(|(_, used)| a.used >= used) {
+                best = Some((i, a.used));
+            }
+        }
+        if let Some((i, _)) = best {
+            return Some(i);
+        }
+        let i = free?;
+        self.arenas[i].as_mut().unwrap().used = 0;
+        Some(i)
+    }
+
+    fn has_room(&self, piece: u64) -> bool {
+        self.current.is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
+    }
+
+    fn prepare_cut(&mut self, len: u64) -> Result<u64, Want> {
+        let (name, made) = (self.name, self.made);
+        let want = |own| Want { len, own, name, made };
+        if len > ARENA_PIECE_MOST {
+            return Err(want(true));
+        }
+        let piece = len.max(1).next_multiple_of(16);
+        if !self.has_room(piece) {
+            static TAILS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let tails = *TAILS
+                .get_or_init(|| std::env::var_os("MOTHERCORE_UPLOAD_TAILS").is_some_and(|v| v == "1"));
+            let Some(i) = self.next_arena(piece, crate::host::finished(), tails) else {
+                return Err(want(false));
+            };
+            self.current = Some(i);
+        }
+        Ok(piece)
+    }
+
+    /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
+    /// submission `number`: the arena is used again once that one has
+    /// finished. Nothing for a buffer of its own.
+    pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
+        if let Some(i) = arena {
+            let usage = &mut self.arenas[i].as_mut().unwrap().usage;
+            usage.waiting = usage.waiting.saturating_sub(1);
+            usage.sent_in = usage.sent_in.max(number);
+        }
+    }
+
+    /// Takes spare arenas beyond [`MAX_IDLE_ARENAS`] or unused for [`IDLE_MS`].
+    /// Keeps the current arena ready for the next cut. The caller drops the
+    /// returned buffers outside its lock.
+    pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
+        let mut idle = 0usize;
+        let mut released = Vec::new();
+        for (i, slot) in self.arenas.iter_mut().enumerate() {
+            if Some(i) == self.current {
+                continue;
+            }
+            let Some(arena) = slot.as_mut() else {
+                continue;
+            };
+            if arena.usage.reusable(finished) {
+                if arena.usage.expired(finished, now) || idle >= MAX_IDLE_ARENAS {
+                    released.push(slot.take().unwrap().buffer);
+                } else {
+                    idle += 1;
+                }
+            }
+        }
+        while self.arenas.last().is_some_and(Option::is_none) {
+            self.arenas.pop();
+        }
+        if self.arenas.is_empty() && self.arenas.capacity() > MAX_IDLE_ARENAS {
+            self.arenas.shrink_to_fit();
+        }
+        released
+    }
+}
 
 impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
@@ -105,24 +216,7 @@ impl Staging {
     /// memory not yet made, what is wanted, which the caller makes with its
     /// lock let go and cuts from with [`Staging::cut_with`].
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
-        let (name, made) = (self.name, self.made);
-        let want = |own| Want { len, own, name, made };
-        if len > ARENA_PIECE_MOST {
-            return Err(want(true));
-        }
-        let piece = len.max(1).next_multiple_of(16);
-        if !self.has_room(piece) {
-            let finished = crate::host::finished();
-            let free = self
-                .arenas
-                .iter()
-                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
-            let Some(i) = free else {
-                return Err(want(false));
-            };
-            self.arenas[i].as_mut().unwrap().used = 0;
-            self.current = Some(i);
-        }
+        let piece = self.prepare_cut(len)?;
         Ok(self.cut_current(piece))
     }
 
@@ -172,45 +266,14 @@ impl Staging {
         }
     }
 
-    fn has_room(&self, piece: u64) -> bool {
-        self.current.is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
-    }
-
     /// A piece of `piece` bytes (on 16) from the current arena, which has
     /// room for it.
     fn cut_current(&mut self, piece: u64) -> Piece {
         let i = self.current.expect("an arena with room is current");
         let a = self.arenas[i].as_mut().unwrap();
-        let at = a.used;
-        a.used += piece;
-        a.usage.waiting += 1;
-        a.usage.idle_since = None;
+        let at = a.append(piece);
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
-    }
-
-    /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
-    /// submission `number`: the arena is used again once that one has
-    /// finished. Nothing for a buffer of its own.
-    pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
-        if let Some(i) = arena {
-            let usage = &mut self.arenas[i].as_mut().unwrap().usage;
-            usage.waiting = usage.waiting.saturating_sub(1);
-            usage.sent_in = usage.sent_in.max(number);
-        }
-    }
-
-    /// Takes spare arenas no upload has used for a while. Keep the current
-    /// arena ready for the next cut. The caller drops the returned buffers
-    /// outside its lock.
-    pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
-        let mut released = Vec::new();
-        for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
-                released.push(slot.take().unwrap().buffer);
-            }
-        }
-        released
     }
 }
 

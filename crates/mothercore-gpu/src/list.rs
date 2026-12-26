@@ -179,6 +179,17 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     crate::copystat::recorded(started);
 }
 
+/// Whether submission of this title list orders the whole batch behind
+/// earlier work on the other host queue.
+///
+/// Ported from CoinTosser (`3d31dabeb2aaff032fe1d8b49998526d51326f27`,
+/// `crates/larp-gpu/src/list.rs`, GPL-3.0).
+pub(crate) fn has_setup_sync(this: This) -> bool {
+    // SAFETY: the submitter passes a closed title list or null.
+    !this.is_null()
+        && unsafe { &*this.cast::<List>() }.syncs.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
 /// The submission of `lists` has run: each gives its descriptor tables'
 /// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
 /// keeps them: its state goes with its last part.
@@ -211,13 +222,27 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
         .collect()
 }
 
-/// The host list behind a title list, if there is a host GPU.
-pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+/// The host list behind a title list, if there is a host GPU, without
+/// flushing pending coalesced enhanced barriers (used by barrier commands so
+/// back-to-back barriers coalesce into one `Barrier` call).
+///
+/// Ported from CoinTosser (`3d31dabeb2aaff032fe1d8b49998526d51326f27`, GPL-3.0),
+/// `crates/larp-gpu/src/list.rs` / `host.rs`.
+fn host_list_raw<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
     // SAFETY: the title passes one of our lists.
     unsafe { (*this.cast::<List>()).host.as_ref() }
+}
+
+/// The host list behind a title list, if there is a host GPU. Flushes any
+/// coalesced enhanced barriers before returning so non-barrier commands always
+/// observe them in order.
+pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    let list = host_list_raw(this)?;
+    list.flush_pending_barriers();
+    Some(list)
 }
 
 /// All the host lists a closed title list was recorded into, in order: its
@@ -253,6 +278,9 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
+    // The title's barriers held for merging go before what `f` records: a ray
+    // tracing build reads what the work ahead of them wrote.
+    host.flush_pending_barriers();
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(host, &mut state))
 }
@@ -1238,7 +1266,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    crate::barriers::wait_for_copy(list, crate::barriers::Wait::CopyBefore, &from.buffer, Some(&to.buffer));
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
     unsafe {
@@ -1262,7 +1290,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    crate::barriers::wait_for_copy(list, crate::barriers::Wait::CopyAfter, &from.buffer, Some(&to.buffer));
     true
 }
 
@@ -1516,7 +1544,7 @@ fn owned_footprint_source(
     #[cfg(feature = "diagnostics")]
     crate::regions::on_card(0, data as usize, bytes as usize);
     let at = shadow.offset(data);
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    crate::barriers::wait_for_copy(list, crate::barriers::Wait::CopyBefore, &shadow.buffer, None);
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
         return Some((shadow.buffer.clone(), at));
     }
@@ -2116,7 +2144,7 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    if let Some(list) = host_list(this) {
+    if let Some(list) = host_list_raw(this) {
         #[cfg(feature = "diagnostics")]
         crate::barriers::sync_seen(list, false, flags, control, "a global barrier ALL>ALL access COMMON>COMMON");
         crate::barriers::sync_wait(list);
@@ -2758,7 +2786,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
     }
     if count > 0
-        && let Some(list) = host_list(this)
+        && let Some(list) = host_list_raw(this)
     {
         let _orders = crate::barriers::title_groups(list, count, groups);
         #[cfg(feature = "diagnostics")]
@@ -3188,6 +3216,20 @@ mod pix_table_tests {
             color: MarkerColor::None,
             timestamp: 0,
         }
+    }
+
+    /// Barriers of the title's held for merging are on the list before the layer's own
+    /// work in the middle of it (a ray tracing build) records anything.
+    #[test]
+    fn held_barriers_go_before_work_recorded_in_the_middle() {
+        let (host, log) = mock_host_list();
+        let mut list = test_list(host);
+        let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+        list.host.as_ref().unwrap().queue_barriers(&[crate::barriers::FULL], &[]);
+        assert!(log.ops.lock().unwrap().is_empty());
+        let seen = with_recording(this, |_, _| log.ops.lock().unwrap().clone());
+        assert_eq!(seen, Some(vec![MockListPixOp::Barrier(1)]));
+        log.assert_no_failures();
     }
 
     #[test]

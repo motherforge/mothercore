@@ -126,7 +126,15 @@ pub(crate) fn enabled() -> bool {
 /// one-shot dumping (`MOTHERCORE_GBUFFER_DUMP`) or live DLSS Ray Reconstruction.
 #[inline]
 pub(crate) fn should_track() -> bool {
-    enabled() || crate::dlssd::active() || crate::dlssd::requested()
+    enabled() || rr_tracked()
+}
+
+/// Whether DLSS Ray Reconstruction's G-buffer targets are recorded: a request
+/// alone is not enough, DLSS must be the upscaler answering the title (another
+/// upscaler, or the title's own, records nothing for it).
+#[inline]
+fn rr_tracked() -> bool {
+    (crate::dlssd::active() || crate::dlssd::requested()) && crate::dlss::upscaler() == crate::dlss::DLSS
 }
 
 /// Title resource pointers for the 3 primary title G-buffer MRTs
@@ -245,6 +253,17 @@ static FRAME: Mutex<FrameState> = Mutex::new(FrameState {
 static DISPATCH_COUNT: AtomicU64 = AtomicU64::new(0);
 static DUMPED: AtomicBool = AtomicBool::new(false);
 
+/// Forgets the passes and cached targets recorded so far: called at the title's
+/// frame reset (`crate::dlss::resetting`), where the upscaler it answers with
+/// can change, so what another upscaler recorded is never taken for this one.
+pub(crate) fn reset_targets() {
+    let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
+    frame.passes.clear();
+    frame.next_order = 0;
+    frame.last_targets = None;
+    frame.cache_miss_streak = 0;
+}
+
 fn describe_title_target(ptr: usize) -> TargetInfo {
     if let Some(tex) = crate::resource::host_resource(ptr as This) {
         // SAFETY: live host resource owned by the title resource table.
@@ -280,7 +299,7 @@ pub(crate) fn note_targets(targets: &[usize], depth: usize) {
     if targets.len() < 2 {
         return;
     }
-    let rr_needed = crate::dlssd::active() || crate::dlssd::requested();
+    let rr_needed = rr_tracked();
     let dump_needed = enabled() && !DUMPED.load(Ordering::Relaxed);
     if !dump_needed && !rr_needed {
         return;
@@ -1642,46 +1661,77 @@ const LAYOUT_SHADER_RESOURCE: u32 = 6;
 /// Subresource 0 range for single-mip 2D textures.
 const FIRST_SUBRESOURCE: [u32; 6] = [0; 6];
 
-/// Ring slots in the shader-visible descriptor heap (10 descriptors per
-/// dispatch: 5 SRVs `t0..t4` + 5 UAVs `u0..u4`).
+/// Ring slots in the shader-visible descriptor heap (11 descriptors per
+/// dispatch: 6 SRVs `t0..t5` + 5 UAVs `u0..u4`).
 const UNPACK_SLOTS: u32 = 32;
-const UNPACK_DESCRIPTORS_PER_SLOT: u32 = 10;
+const UNPACK_DESCRIPTORS_PER_SLOT: u32 = 11;
 const UNPACK_HEAP_SIZE: u32 = UNPACK_SLOTS * UNPACK_DESCRIPTORS_PER_SLOT;
 const UNPACK_GROUP_SIZE: u32 = 8;
 
-/// Root constants pushed at `b0` (16 × 32-bit values, 16-byte aligned).
+/// Adapter VRAM threshold (MiB) at or below which `UnpackOutputs` stays at 2 slots (`<= 16 GiB`).
+const UNPACK_TIGHT_VRAM_MIB: u64 = 17_408;
+/// Render dimension threshold at or above which `UnpackOutputs` stays at 2 slots (`4K`).
+const UNPACK_FOUR_K_DIM: u32 = 3840;
+
+/// Ring depth for `UnpackOutputs`: 2 slots on `<= 16 GiB` or 4K, 3 slots otherwise.
+/// Ported from Beer (`369235953275e4ca2d8cfc7c4b67c37031d09c15`,
+/// `crates/beer-gpu/src/rrdecode.rs`, GPL-3.0-or-later).
+fn unpack_ring_depth_for(dedicated_mib: u64, size: [u32; 2]) -> usize {
+    let is_4k = size[0].max(size[1]) >= UNPACK_FOUR_K_DIM;
+    let tight_vram = dedicated_mib > 0 && dedicated_mib <= UNPACK_TIGHT_VRAM_MIB;
+    if tight_vram || is_4k { 2 } else { 3 }
+}
+
+/// Root constants pushed at `b0` (20 × 32-bit values, 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct UnpackConstants {
     width: u32,
     height: u32,
     diffuse_is_srgb: u32,
-    /// Bit 0: `has_camera`, Bit 1: `has_reactive`, Bit 2: `has_hit_distance`.
+    /// Bit 0: `has_camera`, Bit 1: `has_reactive`, Bit 2: `has_hit_distance`,
+    /// Bit 3: `has_depth`, Bit 4: `depth_inverted`, Bits 5..6: `hit_filter_mode` (0 = bilateral3).
     flags: u32,
     right: [f32; 3],
     scale_x: f32,
     up: [f32; 3],
     scale_y: f32,
     back: [f32; 3],
-    _pad: f32,
+    near_plane: f32,
+    far_plane: f32,
+    hit_width: u32,
+    hit_height: u32,
+    _pad: u32,
 }
 
 const UNPACK_CONSTANTS_DWORDS: u32 = (size_of::<UnpackConstants>() / 4) as u32;
-const _: () = assert!(UNPACK_CONSTANTS_DWORDS == 16);
+const _: () = assert!(UNPACK_CONSTANTS_DWORDS == 20);
 
 #[inline]
-fn unpack_flags(has_camera: bool, has_reactive: bool, has_hit_distance: bool) -> u32 {
+fn unpack_flags(
+    has_camera: bool,
+    has_reactive: bool,
+    has_hit_distance: bool,
+    has_depth: bool,
+    depth_inverted: bool,
+) -> u32 {
     u32::from(has_camera)
         | (u32::from(has_reactive) << 1)
         | (u32::from(has_hit_distance) << 2)
+        | (u32::from(has_depth) << 3)
+        | (u32::from(depth_inverted) << 4)
 }
 
-/// Empirically verified title G-buffer unpack shader (`cs_5_1`):
+/// Empirically verified title G-buffer unpack shader (`cs_5_1`), with hardware-depth sky
+/// detection, 3x3 depth+normal-stopped bilateral hit-distance filter (`Bilateral3`), and
+/// `min(far_plane, 1000.0)` sky-miss clamp ported from Beer
+/// (`369235953275e4ca2d8cfc7c4b67c37031d09c15`, `crates/beer-gpu/src/rrdecode.rs`, GPL-3.0-or-later):
 /// - `t0` (`rtv0` / `t160`): sRGB diffuse albedo -> IEC `srgb_to_linear` (unless HW sRGB SRV)
 /// - `t1` (`rtv1` / `t140`): `.x` smoothness (`roughness = 1 - x` packed into `uNormals.w`), `.yzw` 24-bit 12:12 octahedral Z-up world normal
 /// - `t2` (`rtv2` / `te0`): double-sqrt perceptual specular F0 -> `y^2 * (2 - y^2)` -> NVIDIA `EnvBRDFApprox2`
-/// - `t3` (optional HDR `color`): HDR luma reactive mask -> `u4` (`R8_UNORM`) when title FFX reactive mask is null
-/// - `t4` (optional RT reflection hit distance): point-resampled to render-res `u3` (`R16_FLOAT`)
+/// - `t3` (optional HDR `color`): HDR luma reactive mask -> `u4` (`R8_UNORM`) when combined mask is absent
+/// - `t4` (optional RT reflection hit distance): 3x3 depth+normal-stopped bilateral filter -> `u3` (`R16_FLOAT`)
+/// - `t5` (optional scene depth): hardware-depth sky detection & linear depth stopping for bilateral filter
 const UNPACK_HLSL: &str = r#"
 cbuffer UnpackConfig : register(b0)
 {
@@ -1694,7 +1744,11 @@ cbuffer UnpackConfig : register(b0)
     float3 CamUp;
     float CamScaleY;
     float3 CamBack;
-    float _Pad;
+    float NearPlane;
+    float FarPlane;
+    uint HitWidth;
+    uint HitHeight;
+    uint _Pad;
 };
 
 Texture2D<float4> gDiffuse : register(t0);
@@ -1702,12 +1756,21 @@ Texture2D<float4> gNormalRough : register(t1);
 Texture2D<float4> gSpecular : register(t2);
 Texture2D<float4> tColor : register(t3);
 Texture2D<float4> tHitDist : register(t4);
+Texture2D<float> tDepth : register(t5);
 
 RWTexture2D<float4> uDiffuse : register(u0);
 RWTexture2D<float4> uSpec : register(u1);
 RWTexture2D<float4> uNormals : register(u2);
 RWTexture2D<float> uHitDist : register(u3);
 RWTexture2D<unorm float> uReactive : register(u4);
+
+float linear_depth(float d)
+{
+    float rz = (Flags & 16u) != 0u ? d : (1.0 - d);
+    if (!(rz > 1e-6) || !isfinite(rz))
+        return 0.0;
+    return (NearPlane * FarPlane) / (NearPlane + rz * (FarPlane - NearPlane));
+}
 
 float3 srgb_to_linear(float3 c)
 {
@@ -1768,31 +1831,29 @@ void main(uint3 dtid : SV_DispatchThreadID)
         uReactive[dtid.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
     }
 
-    // Optional specular hit-distance point-resample runs for both sky and geometry.
-    // The title writes -1.0 on reflection miss; map negative / NaN / Inf to fp16 max
-    // (65504.0 = far/sky miss per DLSS-RR convention) and clamp valid hits to fp16.
-    if ((Flags & 4u) != 0u)
-    {
-        uint hit_w, hit_h;
-        tHitDist.GetDimensions(hit_w, hit_h);
-        if (hit_w > 0u && hit_h > 0u)
-        {
-            uint2 hc = min((dtid.xy * uint2(hit_w, hit_h)) / uint2(Width, Height), uint2(hit_w - 1u, hit_h - 1u));
-            float t = tHitDist.Load(int3(hc, 0)).x;
-            uHitDist[dtid.xy] = (t < 0.0 || isnan(t) || isinf(t)) ? 65504.0 : min(t, 65504.0);
-        }
-    }
-
     float4 g0 = gDiffuse.Load(coord);
     float4 g1 = gNormalRough.Load(coord);
     float4 g2 = gSpecular.Load(coord);
 
-    // Unwritten / sky pixel guard.
-    if (!any(g1.rgb) && !any(g0.rgb) && !any(g2.rgb))
+    // Hardware-depth sky detection (`depth <= 0.0` in reversed-Z when depth is bound),
+    // falling back to all-zero G-buffer guard when depth is absent.
+    bool with_depth = (Flags & 8u) != 0u;
+    float sky_rz = with_depth
+        ? ((Flags & 16u) != 0u ? tDepth.Load(coord) : (1.0 - tDepth.Load(coord)))
+        : 1.0;
+    bool sky = with_depth
+        ? (sky_rz <= 0.0)
+        : (!any(g1.rgb) && !any(g0.rgb) && !any(g2.rgb));
+
+    if (sky)
     {
         uDiffuse[dtid.xy] = float4(0.5, 0.5, 0.5, 1.0);
         uSpec[dtid.xy] = float4(0.0, 0.0, 0.0, 1.0);
         uNormals[dtid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        if ((Flags & 4u) != 0u)
+        {
+            uHitDist[dtid.xy] = 65504.0;
+        }
         return;
     }
 
@@ -1800,6 +1861,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float3 y = saturate(g2.rgb);
     float3 y2 = y * y;
     float3 spec_f0 = y2 * (2.0 - y2);
+    if (!all(isfinite(g1)) || any(g1 < 0.0))
+    {
+        g1 = float4(0.0, 0.0, 8.0 / 255.0, 128.0 / 255.0);
+    }
     float3 nrm = decode_octahedral_12_12(g1.yzw);
     float rough = saturate(1.0 - g1.x);
 
@@ -1816,8 +1881,108 @@ void main(uint3 dtid : SV_DispatchThreadID)
     uDiffuse[dtid.xy] = float4(diffuse, 1.0);
     uSpec[dtid.xy] = float4(spec, 1.0);
     uNormals[dtid.xy] = float4(nrm, rough);
+
+    // 3x3 depth+normal-stopped bilateral specular hit-distance filter (`Bilateral3`),
+    // gated to `rough < 0.85`, clamping sky misses (`abs(raw) >= 9999.0`) to `min(FarPlane, 1000.0)`.
+    if ((Flags & 4u) != 0u)
+    {
+        float max_hit = (isfinite(FarPlane) && FarPlane > 1.0) ? min(FarPlane, 1000.0) : 1000.0;
+        float hit = 0.0;
+        uint hit_w = HitWidth;
+        uint hit_h = HitHeight;
+        if (hit_w == 0u || hit_h == 0u)
+        {
+            tHitDist.GetDimensions(hit_w, hit_h);
+        }
+        if (hit_w > 0u && hit_h > 0u && rough < 0.85)
+        {
+            int2 hit_max = int2(int(hit_w) - 1, int(hit_h) - 1);
+            int2 full_max = int2(int(Width) - 1, int(Height) - 1);
+            float2 uv = (float2(dtid.xy) + 0.5) / float2((float)Width, (float)Height);
+            int2 hc = clamp(int2(floor(uv * float2((float)hit_w, (float)hit_h))), int2(0, 0), hit_max);
+            float zc = with_depth ? linear_depth(tDepth.Load(coord)) : 0.0;
+            float eps = zc > 0.0 ? max(zc * 0.04, 0.08) : 1e9;
+
+            float d_sum = 0.0;
+            float w_sum = 0.0;
+            bool center_miss = false;
+            uint miss_count = 0u;
+            [unroll] for (int dy = -1; dy <= 1; ++dy)
+            {
+                [unroll] for (int dx = -1; dx <= 1; ++dx)
+                {
+                    int2 q = hc + int2(dx, dy);
+                    if (q.x < 0 || q.y < 0 || q.x > hit_max.x || q.y > hit_max.y)
+                        continue;
+                    float raw = tHitDist.Load(int3(q, 0)).x;
+                    float d = abs(raw);
+                    if (!isfinite(raw) || d <= 0.001)
+                        continue;
+                    if (dx != 0 || dy != 0)
+                    {
+                        int2 dq = clamp(
+                            int2(((2u * uint2(q) + 1u) * uint2(Width, Height) - 1u) / (2u * uint2(hit_w, hit_h))),
+                            int2(0, 0),
+                            full_max
+                        );
+                        if (with_depth && zc > 0.0)
+                        {
+                            float zq = linear_depth(tDepth.Load(int3(dq, 0)));
+                            if (zq <= 0.0 || abs(zq - zc) > eps)
+                                continue;
+                        }
+                        float4 tq = gNormalRough.Load(int3(dq, 0));
+                        if (!all(isfinite(tq)) || any(tq < 0.0))
+                            continue;
+                        if (!any(tq) && !any(gDiffuse.Load(int3(dq, 0)).rgb) && !any(gSpecular.Load(int3(dq, 0)).rgb))
+                            continue;
+                        if (dot(nrm, decode_octahedral_12_12(tq.yzw)) < 0.90)
+                            continue;
+                    }
+                    if (d >= 9999.0)
+                    {
+                        if (dx == 0 && dy == 0)
+                            center_miss = true;
+                        miss_count += 1u;
+                        continue;
+                    }
+                    float w = (dx == 0 && dy == 0) ? 4.0 : ((dx == 0 || dy == 0) ? 2.0 : 1.0);
+                    d_sum += w * clamp(d, 0.05, max_hit);
+                    w_sum += w;
+                }
+            }
+            if (center_miss)
+                hit = max_hit;
+            else if (w_sum > 0.0)
+                hit = clamp(d_sum / w_sum, 0.05, max_hit);
+            else if (miss_count > 0u)
+                hit = max_hit;
+        }
+        uHitDist[dtid.xy] = hit;
+    }
 }
 "#;
+
+/// Maps depth buffer formats to concrete SRV formats for hardware-depth reading.
+/// Ported from Beer (`369235953275e4ca2d8cfc7c4b67c37031d09c15`,
+/// `crates/beer-gpu/src/rrdecode.rs`, GPL-3.0-or-later).
+fn depth_view_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    Some(match format {
+        DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
+            DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+        }
+        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_R32_FLOAT => {
+            DXGI_FORMAT_R32_FLOAT
+        }
+        DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_D24_UNORM_S8_UINT => {
+            DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+        }
+        DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_R16_UNORM => {
+            DXGI_FORMAT_R16_UNORM
+        }
+        _ => return None,
+    })
+}
 
 /// Maps typeless resource formats to concrete SRV formats so
 /// `CreateShaderResourceView` succeeds on `R8G8B8A8_TYPELESS` (`rtv0`) and
@@ -1874,11 +2039,20 @@ fn tex_barrier(
     barrier
 }
 
-/// Cached output texture set allocated at `size`.
+/// Ring-buffered output texture sets allocated at `size` (2 slots on `<= 16 GiB`
+/// or 4K, 3 slots otherwise) to avoid WAR hazards across pipelined frames.
+/// Ported from Beer (`369235953275e4ca2d8cfc7c4b67c37031d09c15`,
+/// `crates/beer-gpu/src/rrdecode.rs`, GPL-3.0-or-later).
 struct UnpackOutputs {
     size: [u32; 2],
-    buffers: UnpackedBuffers,
+    cap: usize,
+    next: usize,
+    slots: Vec<UnpackedBuffers>,
 }
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for UnpackOutputs {}
+// SAFETY: as above.
+unsafe impl Sync for UnpackOutputs {}
 
 /// Persistent D3D12 resources for the G-buffer unpack compute pass.
 struct UnpackPass {
@@ -1926,7 +2100,7 @@ impl UnpackPass {
         let ranges = [
             D3D12_DESCRIPTOR_RANGE {
                 RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                NumDescriptors: 5,
+                NumDescriptors: 6,
                 BaseShaderRegister: 0,
                 RegisterSpace: 0,
                 OffsetInDescriptorsFromTableStart: 0,
@@ -1936,7 +2110,7 @@ impl UnpackPass {
                 NumDescriptors: 5,
                 BaseShaderRegister: 0,
                 RegisterSpace: 0,
-                OffsetInDescriptorsFromTableStart: 5,
+                OffsetInDescriptorsFromTableStart: 6,
             },
         ];
         let params = [
@@ -2052,35 +2226,12 @@ impl UnpackPass {
         Some(tex)
     }
 
-    fn outputs(
-        &self,
+    fn make_slot(
         device: &ID3D12Device,
         render: [u32; 2],
         need_reactive: bool,
         need_hit_distance: bool,
     ) -> Option<UnpackedBuffers> {
-        let mut slot = self.outputs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = slot.as_mut()
-            && existing.size == render
-        {
-            if need_reactive && existing.buffers.reactive_mask.is_none() {
-                existing.buffers.reactive_mask =
-                    Self::make_output_tex(device, render, DXGI_FORMAT_R8_UNORM);
-            }
-            if need_hit_distance && existing.buffers.specular_hit_distance.is_none() {
-                existing.buffers.specular_hit_distance =
-                    Self::make_output_tex(device, render, DXGI_FORMAT_R16_FLOAT);
-            }
-            let mut out = existing.buffers.clone();
-            if !need_reactive {
-                out.reactive_mask = None;
-            }
-            if !need_hit_distance {
-                out.specular_hit_distance = None;
-            }
-            return Some(out);
-        }
-
         let reactive_mask = if need_reactive {
             Self::make_output_tex(device, render, DXGI_FORMAT_R8_UNORM)
         } else {
@@ -2091,24 +2242,152 @@ impl UnpackPass {
         } else {
             None
         };
-        let buffers = UnpackedBuffers {
+        Some(UnpackedBuffers {
             diffuse_albedo: Self::make_output_tex(device, render, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
             specular_albedo: Self::make_output_tex(device, render, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
             normals: Self::make_output_tex(device, render, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
             specular_hit_distance,
             reactive_mask,
+        })
+    }
+
+    fn outputs(
+        &self,
+        device: &ID3D12Device,
+        render: [u32; 2],
+        need_reactive: bool,
+        need_hit_distance: bool,
+    ) -> Option<UnpackedBuffers> {
+        let mib = crate::host::host().map_or(0, |h| h.adapter_memory() >> 20);
+        let cap = unpack_ring_depth_for(mib, render);
+
+        let mut retired = None;
+        let need_alloc = {
+            let mut guard = self.outputs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ring) = guard.as_mut() {
+                if ring.size == render && ring.cap == cap && !ring.slots.is_empty() {
+                    if ring.slots.len() >= ring.cap {
+                        let idx = ring.next % ring.slots.len();
+                        ring.next = (idx + 1) % ring.slots.len();
+                        let entry = &mut ring.slots[idx];
+                        if need_reactive && entry.reactive_mask.is_none() {
+                            entry.reactive_mask =
+                                Self::make_output_tex(device, render, DXGI_FORMAT_R8_UNORM);
+                        }
+                        if need_hit_distance && entry.specular_hit_distance.is_none() {
+                            entry.specular_hit_distance =
+                                Self::make_output_tex(device, render, DXGI_FORMAT_R16_FLOAT);
+                        }
+                        let mut out = entry.clone();
+                        if !need_reactive {
+                            out.reactive_mask = None;
+                        }
+                        if !need_hit_distance {
+                            out.specular_hit_distance = None;
+                        }
+                        return Some(out);
+                    }
+                    true
+                } else {
+                    retired = guard.take();
+                    true
+                }
+            } else {
+                true
+            }
         };
-        tracing::info!(
-            size = format_args!("{}x{}", render[0], render[1]),
-            reactive = buffers.reactive_mask.is_some(),
-            hit_distance = buffers.specular_hit_distance.is_some(),
-            "gbuffer: allocated unpacked DLSS-RR G-buffer textures"
-        );
-        *slot = Some(UnpackOutputs {
-            size: render,
-            buffers: buffers.clone(),
-        });
-        Some(buffers)
+        if let Some(old) = retired {
+            crate::host::retire(old);
+        }
+        debug_assert!(need_alloc);
+
+        let fresh = Self::make_slot(device, render, need_reactive, need_hit_distance);
+        let mut retired_after = None;
+        let result = {
+            let mut guard = self.outputs.lock().unwrap_or_else(|e| e.into_inner());
+            match fresh {
+                Some(slot_bufs) => {
+                    if let Some(ring) = guard.as_mut()
+                        && ring.size == render
+                        && ring.cap == cap
+                        && !ring.slots.is_empty()
+                    {
+                        if ring.slots.len() < ring.cap {
+                            let prev_len = ring.slots.len();
+                            ring.slots.push(slot_bufs);
+                            ring.next %= prev_len;
+                            let mut out = ring.slots[prev_len].clone();
+                            if !need_reactive {
+                                out.reactive_mask = None;
+                            }
+                            if !need_hit_distance {
+                                out.specular_hit_distance = None;
+                            }
+                            Some(out)
+                        } else {
+                            let idx = ring.next % ring.slots.len();
+                            ring.next = (idx + 1) % ring.slots.len();
+                            let mut out = ring.slots[idx].clone();
+                            if !need_reactive {
+                                out.reactive_mask = None;
+                            }
+                            if !need_hit_distance {
+                                out.specular_hit_distance = None;
+                            }
+                            Some(out)
+                        }
+                    } else {
+                        tracing::info!(
+                            size = format_args!("{}x{}", render[0], render[1]),
+                            ring_cap = cap,
+                            reactive = slot_bufs.reactive_mask.is_some(),
+                            hit_distance = slot_bufs.specular_hit_distance.is_some(),
+                            "gbuffer: allocated unpacked DLSS-RR G-buffer texture ring"
+                        );
+                        let mut out = slot_bufs.clone();
+                        if !need_reactive {
+                            out.reactive_mask = None;
+                        }
+                        if !need_hit_distance {
+                            out.specular_hit_distance = None;
+                        }
+                        let mut slots = Vec::with_capacity(cap);
+                        slots.push(slot_bufs);
+                        retired_after = guard.replace(UnpackOutputs {
+                            size: render,
+                            cap,
+                            next: 0,
+                            slots,
+                        });
+                        Some(out)
+                    }
+                }
+                None => {
+                    // On lazy-growth failure when at least one slot exists, reuse it.
+                    if let Some(ring) = guard.as_mut()
+                        && ring.size == render
+                        && !ring.slots.is_empty()
+                    {
+                        let idx = ring.next % ring.slots.len();
+                        ring.next = (idx + 1) % ring.slots.len();
+                        let mut out = ring.slots[idx].clone();
+                        if !need_reactive {
+                            out.reactive_mask = None;
+                        }
+                        if !need_hit_distance {
+                            out.specular_hit_distance = None;
+                        }
+                        Some(out)
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        if let Some(old) = retired_after {
+            crate::host::retire(old);
+        }
+        result
     }
 }
 
@@ -2139,13 +2418,18 @@ fn warn_unpack_none_once(bit: u32, reason: &str) {
 ///
 /// Caller MUST invoke [`finish_unpack_barriers`] on the same `list` after
 /// DLSS-RR evaluation (or on fallback) to return all outputs to `LAYOUT_COMMON`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn unpack_frame(
     list: &HostList,
     state: &mut crate::draw::State,
     render: [u32; 2],
     targets: FrameTargets,
     camera: Option<CameraBasis>,
+    depth_src: Option<&ID3D12Resource>,
+    planes: [f32; 2],
+    depth_inverted: bool,
     reactive_color_src: Option<&ID3D12Resource>,
+    hit_snapshot: Option<crate::rrhit::Snapshot>,
     hit_src: Option<crate::resource::Held>,
 ) -> Option<UnpackedBuffers> {
     if render[0] == 0 || render[1] == 0 {
@@ -2178,41 +2462,64 @@ pub(crate) fn unpack_frame(
         return None;
     };
 
-    // Resolve optional specular hit-distance input (never aborts unpack on miss).
-    let hit_resolved = hit_src.and_then(|held| {
-        let tex = crate::dlss::input_resource(list, held.get())?;
-        // SAFETY: live host resource owned by `held`.
-        let d = unsafe { tex.GetDesc() };
-        if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-            || d.SampleDesc.Count != 1
-            || !is_hit_distance_format(d.Format)
-        {
-            static REJECTED: AtomicBool = AtomicBool::new(false);
-            if !REJECTED.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
+    // Resolve optional specular hit-distance input: prefer the post-spatial
+    // `rrhit::Snapshot` (already copied in `REST` with exact active dimensions),
+    // falling back to the legacy `hit_src` handle if no snapshot was captured.
+    let hit_resolved = if hit_snapshot.is_none() {
+        hit_src.and_then(|held| {
+            let tex = crate::dlss::input_resource(list, held.get())?;
+            // SAFETY: live host resource owned by `held`.
+            let d = unsafe { tex.GetDesc() };
+            if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                || d.SampleDesc.Count != 1
+                || !is_hit_distance_format(d.Format)
+            {
+                static REJECTED: AtomicBool = AtomicBool::new(false);
+                if !REJECTED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        width = d.Width,
+                        height = d.Height,
+                        dim = d.Dimension.0,
+                        samples = d.SampleDesc.Count,
+                        format = d.Format.0,
+                        format_name = dxgi_format_name(d.Format.0 as u32),
+                        "gbuffer: captured hit-distance texture rejected by validation (said once)"
+                    );
+                }
+                return None;
+            }
+            let copy = crate::resource::host_copy(held.get())?;
+            static ACCEPTED: AtomicBool = AtomicBool::new(false);
+            if !ACCEPTED.swap(true, Ordering::Relaxed) {
+                tracing::info!(
                     width = d.Width,
                     height = d.Height,
-                    dim = d.Dimension.0,
-                    samples = d.SampleDesc.Count,
                     format = d.Format.0,
                     format_name = dxgi_format_name(d.Format.0 as u32),
-                    "gbuffer: captured hit-distance texture rejected by validation (said once)"
+                    "gbuffer: accepted RT reflection specular hit-distance texture (first time)"
                 );
             }
+            Some((held, copy, tex, d.Format, [d.Width as u32, d.Height]))
+        })
+    } else {
+        None
+    };
+
+    // Validate optional scene depth SRV for hardware-depth sky detection & bilateral filter.
+    let depth_resolved = depth_src.and_then(|d| {
+        // SAFETY: live host resource passed from `dlss::dispatch`.
+        let desc = unsafe { d.GetDesc() };
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || desc.DepthOrArraySize != 1
+            || desc.SampleDesc.Count != 1
+            || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != D3D12_RESOURCE_FLAG_NONE
+            || desc.Width < u64::from(render[0])
+            || desc.Height < render[1]
+        {
             return None;
         }
-        let copy = crate::resource::host_copy(held.get())?;
-        static ACCEPTED: AtomicBool = AtomicBool::new(false);
-        if !ACCEPTED.swap(true, Ordering::Relaxed) {
-            tracing::info!(
-                width = d.Width,
-                height = d.Height,
-                format = d.Format.0,
-                format_name = dxgi_format_name(d.Format.0 as u32),
-                "gbuffer: accepted RT reflection specular hit-distance texture (first time)"
-            );
-        }
-        Some((held, copy, tex, d.Format))
+        let fmt = depth_view_format(desc.Format)?;
+        Some((d, fmt))
     });
 
     // Bracket any title-managed input whose known current layout does not hold
@@ -2249,7 +2556,7 @@ pub(crate) fn unpack_frame(
             input_back.push(back);
         }
     }
-    if let Some((_, ref hit_copy, _, _)) = hit_resolved
+    if let Some((_, ref hit_copy, _, _, _)) = hit_resolved
         && hit_copy.rest().is_none()
         && let Some(layout) = list.layout_of_now(hit_copy, 0)
         && layout != crate::barriers::LAYOUT_UNDEFINED
@@ -2291,17 +2598,18 @@ pub(crate) fn unpack_frame(
             .then_some((tex, d.Format))
     });
 
+    let has_hit_input = hit_snapshot.is_some() || hit_resolved.is_some();
     let Some(unpacked) = pass.outputs(
         &host.device,
         render,
         reactive_src.is_some(),
-        hit_resolved.is_some(),
+        has_hit_input,
     ) else {
         warn_unpack_none_once(1 << 5, "failed to allocate unpacked output textures");
         return None;
     };
     let reactive_active = reactive_src.is_some() && unpacked.reactive_mask.is_some();
-    let hit_active = hit_resolved.is_some() && unpacked.specular_hit_distance.is_some();
+    let hit_active = has_hit_input && unpacked.specular_hit_distance.is_some();
 
     let slot_index = pass.next.fetch_add(1, Ordering::Relaxed) % UNPACK_SLOTS;
     let base = slot_index * UNPACK_DESCRIPTORS_PER_SLOT;
@@ -2341,11 +2649,26 @@ pub(crate) fn unpack_frame(
             .unwrap_or(DXGI_FORMAT_R16G16B16A16_FLOAT),
     );
     let srv4 = srv_desc(
-        hit_resolved
+        hit_snapshot
             .as_ref()
-            .map(|(_, _, _, fmt)| *fmt)
-            .unwrap_or(DXGI_FORMAT_R32_FLOAT),
+            .map(|s| s.format)
+            .or_else(|| hit_resolved.as_ref().map(|(_, _, _, fmt, _)| *fmt))
+            .unwrap_or(DXGI_FORMAT_R16G16B16A16_FLOAT),
     );
+    let srv5 = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: depth_resolved
+            .map(|(_, fmt)| fmt)
+            .unwrap_or(DXGI_FORMAT_R32_FLOAT),
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+                ..Default::default()
+            },
+        },
+    };
     let uav_rgba16f = uav_desc(DXGI_FORMAT_R16G16B16A16_FLOAT);
     let uav_r16f = uav_desc(DXGI_FORMAT_R16_FLOAT);
     let uav_r8unorm = uav_desc(DXGI_FORMAT_R8_UNORM);
@@ -2400,11 +2723,24 @@ pub(crate) fn unpack_frame(
     }
 
     let cam = camera.and_then(valid_camera_basis);
-    let flags = unpack_flags(cam.is_some(), reactive_active, hit_active);
+    let flags = unpack_flags(
+        cam.is_some(),
+        reactive_active,
+        hit_active,
+        depth_resolved.is_some(),
+        depth_inverted,
+    );
     let (right, up, back, scale_x, scale_y) = match cam {
         Some(c) => (c.right, c.up, c.back, c.scale_x, c.scale_y),
         None => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 1.0, 1.0),
     };
+    let hit_size = hit_snapshot
+        .as_ref()
+        .map(|s| s.size)
+        .or_else(|| hit_resolved.as_ref().map(|(_, _, _, _, sz)| *sz))
+        .unwrap_or([0, 0]);
+    let near_plane = planes[0].min(planes[1]);
+    let far_plane = planes[0].max(planes[1]);
     let constants = UnpackConstants {
         width: render[0],
         height: render[1],
@@ -2415,7 +2751,11 @@ pub(crate) fn unpack_frame(
         up,
         scale_y,
         back,
-        _pad: 0.0,
+        near_plane,
+        far_plane,
+        hit_width: hit_size[0],
+        hit_height: hit_size[1],
+        _pad: 0,
     };
 
     crate::cardzones::own(list, "layer: G-buffer unpack for DLSS-RR");
@@ -2443,8 +2783,12 @@ pub(crate) fn unpack_frame(
                 crate::shows::wrote(cpu(3), None, "gbuffer unpack SRV t3 (null)");
             }
         }
-        match (hit_active, &hit_resolved) {
-            (true, Some((_, _, hit_tex, _))) => {
+        match (hit_active, &hit_snapshot, &hit_resolved) {
+            (true, Some(snap), _) => {
+                host.device.CreateShaderResourceView(&snap.texture, Some(&srv4), cpu(4));
+                crate::shows::wrote(cpu(4), Some(&snap.texture), "gbuffer unpack SRV t4 (specular hit snapshot)");
+            }
+            (true, None, Some((_, _, hit_tex, _, _))) => {
                 host.device.CreateShaderResourceView(*hit_tex, Some(&srv4), cpu(4));
                 crate::shows::wrote(cpu(4), Some(*hit_tex), "gbuffer unpack SRV t4 (specular hit distance)");
             }
@@ -2453,28 +2797,38 @@ pub(crate) fn unpack_frame(
                 crate::shows::wrote(cpu(4), None, "gbuffer unpack SRV t4 (null)");
             }
         }
+        match depth_resolved {
+            Some((depth_tex, _)) => {
+                host.device.CreateShaderResourceView(depth_tex, Some(&srv5), cpu(5));
+                crate::shows::wrote(cpu(5), Some(depth_tex), "gbuffer unpack SRV t5 (scene depth)");
+            }
+            None => {
+                host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv5), cpu(5));
+                crate::shows::wrote(cpu(5), None, "gbuffer unpack SRV t5 (null)");
+            }
+        }
 
         host.device.CreateUnorderedAccessView(
             &unpacked.diffuse_albedo,
             None::<&ID3D12Resource>,
             Some(&uav_rgba16f),
-            cpu(5),
+            cpu(6),
         );
-        crate::shows::wrote(cpu(5), Some(&unpacked.diffuse_albedo), "gbuffer unpack UAV u0 (diffuse)");
+        crate::shows::wrote(cpu(6), Some(&unpacked.diffuse_albedo), "gbuffer unpack UAV u0 (diffuse)");
         host.device.CreateUnorderedAccessView(
             &unpacked.specular_albedo,
             None::<&ID3D12Resource>,
             Some(&uav_rgba16f),
-            cpu(6),
+            cpu(7),
         );
-        crate::shows::wrote(cpu(6), Some(&unpacked.specular_albedo), "gbuffer unpack UAV u1 (specular)");
+        crate::shows::wrote(cpu(7), Some(&unpacked.specular_albedo), "gbuffer unpack UAV u1 (specular)");
         host.device.CreateUnorderedAccessView(
             &unpacked.normals,
             None::<&ID3D12Resource>,
             Some(&uav_rgba16f),
-            cpu(7),
+            cpu(8),
         );
-        crate::shows::wrote(cpu(7), Some(&unpacked.normals), "gbuffer unpack UAV u2 (normals+roughness)");
+        crate::shows::wrote(cpu(8), Some(&unpacked.normals), "gbuffer unpack UAV u2 (normals+roughness)");
         if let Some(hit) = &unpacked.specular_hit_distance
             && hit_active
         {
@@ -2482,17 +2836,17 @@ pub(crate) fn unpack_frame(
                 hit,
                 None::<&ID3D12Resource>,
                 Some(&uav_r16f),
-                cpu(8),
+                cpu(9),
             );
-            crate::shows::wrote(cpu(8), Some(hit), "gbuffer unpack UAV u3 (specular hit distance)");
+            crate::shows::wrote(cpu(9), Some(hit), "gbuffer unpack UAV u3 (specular hit distance)");
         } else {
             host.device.CreateUnorderedAccessView(
                 None::<&ID3D12Resource>,
                 None::<&ID3D12Resource>,
                 Some(&uav_r16f),
-                cpu(8),
+                cpu(9),
             );
-            crate::shows::wrote(cpu(8), None, "gbuffer unpack UAV u3 (null)");
+            crate::shows::wrote(cpu(9), None, "gbuffer unpack UAV u3 (null)");
         }
         if let Some(reactive) = &unpacked.reactive_mask
             && reactive_active
@@ -2501,17 +2855,17 @@ pub(crate) fn unpack_frame(
                 reactive,
                 None::<&ID3D12Resource>,
                 Some(&uav_r8unorm),
-                cpu(9),
+                cpu(10),
             );
-            crate::shows::wrote(cpu(9), Some(reactive), "gbuffer unpack UAV u4 (reactive mask)");
+            crate::shows::wrote(cpu(10), Some(reactive), "gbuffer unpack UAV u4 (reactive mask)");
         } else {
             host.device.CreateUnorderedAccessView(
                 None::<&ID3D12Resource>,
                 None::<&ID3D12Resource>,
                 Some(&uav_r8unorm),
-                cpu(9),
+                cpu(10),
             );
-            crate::shows::wrote(cpu(9), None, "gbuffer unpack UAV u4 (null)");
+            crate::shows::wrote(cpu(10), None, "gbuffer unpack UAV u4 (null)");
         }
 
         if !input_to.is_empty() {
@@ -2547,8 +2901,14 @@ pub(crate) fn unpack_frame(
     }
 
     list.hold(Box::new((diffuse_copy, normal_rough_copy, specular_copy)));
-    if let Some((held, hit_copy, _, _)) = hit_resolved {
+    if let Some(snap) = hit_snapshot {
+        list.keep(&snap.texture);
+    }
+    if let Some((held, hit_copy, _, _, _)) = hit_resolved {
         list.hold(Box::new((held, hit_copy)));
+    }
+    if let Some((depth_tex, _)) = depth_resolved {
+        list.keep(depth_tex);
     }
     list.keep(&unpacked.diffuse_albedo);
     list.keep(&unpacked.specular_albedo);
@@ -3037,13 +3397,15 @@ mod tests {
 
     #[test]
     fn unpack_flags_gates_camera_reactive_and_hit_distance() {
-        assert_eq!(unpack_flags(false, false, false), 0);
-        assert_eq!(unpack_flags(true, false, false), 1);
-        assert_eq!(unpack_flags(false, true, false), 2);
-        assert_eq!(unpack_flags(false, false, true), 4);
-        assert_eq!(unpack_flags(true, true, true), 7);
-        assert_ne!(unpack_flags(false, false, true) & 4u32, 0);
-        assert_eq!(unpack_flags(true, true, false) & 4u32, 0);
+        assert_eq!(unpack_flags(false, false, false, false, false), 0);
+        assert_eq!(unpack_flags(true, false, false, false, false), 1);
+        assert_eq!(unpack_flags(false, true, false, false, false), 2);
+        assert_eq!(unpack_flags(false, false, true, false, false), 4);
+        assert_eq!(unpack_flags(true, true, true, false, false), 7);
+        assert_ne!(unpack_flags(false, false, true, false, false) & 4u32, 0);
+        assert_eq!(unpack_flags(true, true, false, false, false) & 4u32, 0);
+        assert_eq!(unpack_flags(false, false, false, true, false), 8);
+        assert_eq!(unpack_flags(false, false, false, false, true), 16);
     }
 
     #[test]

@@ -203,6 +203,33 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+/// Read-only probe returning the persisted DXIL bytes for `container` from the
+/// on-disk shader cache, without triggering translation. Used by
+/// `pipeline::shed_dxil()` to verify a shader is safely reloadable before
+/// dropping its in-RAM DXIL copy.
+///
+/// Ported from CoinTosser (`3d31dabeb2aaff032fe1d8b49998526d51326f27`, GPL-3.0),
+/// `crates/larp-gpu/src/shader_cache.rs`.
+pub(crate) fn cached_dxil(container: &[u8], quad: bool) -> Option<Vec<u8>> {
+    let cache = CACHE.get()?;
+    let id = if quad { "shader-quad-mask.dxil" } else { "shader.dxil" };
+    let (translator, rules) = translator_key(container);
+    let wave32 = mothercore_shader::emit::host_uses_wave32();
+    let diagnostics = mothercore_shader::emit::differs_by_diagnostics(container);
+    let input = [&translator[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
+    fn no_translate(_: &[u8]) -> Result<HostShader, String> {
+        Err(String::new())
+    }
+    let probe = Translate {
+        id,
+        translate: no_translate,
+        ran: AtomicBool::new(false),
+    };
+    let key = mothercore_pipeline::CacheKey::new(&probe, &input);
+    let path = cache.path_for(&key);
+    std::fs::read(&path).ok().and_then(|b| decode(&b)).map(|s| s.dxil)
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,

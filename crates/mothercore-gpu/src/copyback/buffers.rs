@@ -440,6 +440,20 @@ pub(crate) fn forget(resource: usize) {
     release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
 }
 
+/// Non-consuming check of the work in [`written`] for send-as-prepared.
+/// Registration publishes the buffer and any first copy together under KEPT.
+/// A later registration is still picked up by [`written`], which alone drains
+/// the pending copies.
+///
+/// Ported from CoinTosser (`3d31dabeb2aaff032fe1d8b49998526d51326f27`,
+/// `crates/larp-gpu/src/copyback/buffers.rs`, GPL-3.0).
+pub(crate) fn will_copy(writes: &[usize]) -> bool {
+    let kepts = kept();
+    !kepts.first.is_empty()
+        || (!kepts.by_resource.is_empty()
+            && writes.iter().any(|resource| kepts.by_resource.contains_key(resource)))
+}
+
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
 /// submission with a host copy already made.

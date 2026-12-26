@@ -87,6 +87,10 @@ pub fn resolution_variable(choice: &str, monitor: &str) -> Option<String> {
 /// upscaler and with it the frame generation's inputs gone.
 pub const MODES: [&str; 6] = ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"];
 
+/// The render sizes the game's own TAA is offered at (`game taa <mode>`): the layer gives it no
+/// less than half the output. `game taa` alone is the console's two thirds.
+pub const TAA_MODES: [&str; 5] = ["native", "ultra quality", "quality", "balanced", "performance"];
+
 fn mode_of(upscaler: &str, prefix: &str) -> Option<&'static str> {
     let mode = upscaler.strip_prefix(prefix)?;
     MODES.into_iter().find(|m| *m == mode)
@@ -166,7 +170,10 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
         file.push(("upscaler_sharpening", s.get("sharpening").into()));
         frame_generation(&mut file, s.get("frame_generation"));
     } else {
+        // The game's own TAA, at a chosen render size or (default) the console's.
         file.push(("upscaler", "off".into()));
+        let mode = mode_of(&up, "game taa ").filter(|m| TAA_MODES.contains(m));
+        file.push(("upscaler_mode", mode.unwrap_or("default").into()));
         file.push(("frame_generation", "off".into()));
     }
     file.push(("exposure", exposure(s.get("exposure"))));
@@ -361,7 +368,14 @@ pub fn f10_changes(before: &str, settings: &str, menu: &str, controls: &str, dls
     if st("upscaler").is_some() || st("upscaler_mode").is_some() {
         let mode = now("upscaler_mode").filter(|m| MODES.contains(&m.as_str()));
         match (now("upscaler").as_deref(), mode) {
-            (Some("off"), _) => out.push(("upscaler", "game taa".into())),
+            (Some("off"), mode) => out.push((
+                "upscaler",
+                // Below half the layer gives half, performance.
+                mode.map_or_else(
+                    || "game taa".into(),
+                    |m| format!("game taa {}", if TAA_MODES.contains(&m.as_str()) { m.as_str() } else { "performance" }),
+                ),
+            )),
             (Some("default"), None) => out.push(("upscaler", "default".into())),
             (Some("default"), Some(mode)) => out.push(("upscaler", format!("default {mode}"))),
             // With its mode at default an upscaler renders at the layer's own size, performance.
@@ -812,6 +826,29 @@ const FILE_VARIABLES: &[(&str, &str)] = &[
     ("weather_fix", "MOTHERCORE_WEATHER_FIX"),
 ];
 
+/// The switches of `mothercore.exe` that relax a gate (`mothercore_gpu::profile`): `non-parity`, and
+/// ignored there without `MOTHERCORE_ALLOW_NON_PARITY=1`. The launcher never sets one itself.
+const NON_PARITY_SWITCHES: [&str; 4] = [
+    "MOTHERCORE_ASYNC_GEOMETRY",
+    "MOTHERCORE_SHADER_REPLACE",
+    "MOTHERCORE_LEAVE_OUT",
+    "MOTHERCORE_SKIP_CRASHED_PIPELINES",
+];
+
+/// The label shown under the extra variables `extra` while they name a `non-parity` switch.
+pub fn non_parity_note(extra: &str) -> Option<String> {
+    let value = |name: &str| {
+        let pairs = extra.split(';').filter_map(|p| p.split_once('='));
+        pairs.filter(|(k, _)| k.trim().eq_ignore_ascii_case(name)).last().map(|(_, v)| v.trim())
+    };
+    let named: Vec<&str> = NON_PARITY_SWITCHES
+        .into_iter()
+        .filter(|n| value(n).is_some_and(|v| !["", "0", "off", "none"].iter().any(|off| v.eq_ignore_ascii_case(off))))
+        .collect();
+    let ignored = if value("MOTHERCORE_ALLOW_NON_PARITY") == Some("1") { "" } else { " (ignored without MOTHERCORE_ALLOW_NON_PARITY=1)" };
+    (!named.is_empty()).then(|| format!("non-parity: {}{ignored}", named.join(", ")))
+}
+
 /// The environment `mothercore.exe` starts with, in order (a later name replaces an earlier one, the
 /// case of names ignored).
 pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str) -> Vec<(String, String)> {
@@ -826,9 +863,6 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     set(&mut e, "MOTHERCORE_PROFILE", profile);
     set(&mut e, "MOTHERCORE_DATA_DIR", layer.home.join("data").display().to_string());
     set(&mut e, "MOTHERCORE_CACHE_DIR", crate::paths::cache_dir(&layer.home, s.get("cache_dir")).display().to_string());
-    if let Some(r) = &layer.replace {
-        set(&mut e, "MOTHERCORE_SHADER_REPLACE", r.display().to_string());
-    }
     if s.on("skip_intro") {
         set(&mut e, "MOTHERCORE_SKIP_INTRO", "1".into());
     }
@@ -1328,8 +1362,11 @@ mod tests {
         // No DLSS here: a DLSS choice is not taken.
         let got = f10_changes(&before, settings, "", "", false);
         assert!(!got.iter().any(|(k, _)| *k == "upscaler" || *k == "frame_generation"), "{got:?}");
-        // The upscaler off: the game's TAA.
-        let got = f10_changes(&before, &same.replace("upscaler = fsr", "upscaler = off"), "", "", true);
+        // The upscaler off: the game's TAA, at the size chosen.
+        let off = same.replace("upscaler = fsr", "upscaler = off");
+        let got = f10_changes(&before, &off, "", "", true);
+        assert_eq!(got, vec![("upscaler", "game taa native".to_owned())]);
+        let got = f10_changes(&before, &off.replace("upscaler_mode = native", "upscaler_mode = default"), "", "", true);
         assert_eq!(got, vec![("upscaler", "game taa".to_owned())]);
         // The mouse, from controls.ini.
         let mut s = Settings::default();
@@ -1362,7 +1399,7 @@ mod tests {
             std::fs::create_dir_all(bin.join("dlss")).unwrap();
             std::fs::write(bin.join("dlss").join("nvngx_dlss.dll"), b"x").unwrap();
         }
-        Layer { exe: bin.join("mothercore.exe"), bin, replace: None, home: dir.to_path_buf() }
+        Layer { exe: bin.join("mothercore.exe"), bin, home: dir.to_path_buf() }
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -1386,7 +1423,7 @@ mod tests {
         std::fs::write(&settings_ini, "").unwrap();
         let launcher_ini = dir.join("launcher.ini");
         std::fs::write(&launcher_ini, "").unwrap();
-        let layer = Layer { exe: dir.join("mothercore.exe"), bin: dir.clone(), replace: None, home };
+        let layer = Layer { exe: dir.join("mothercore.exe"), bin: dir.clone(), home };
         let game_dir = game.to_str().unwrap();
         let set_modified = |p: &PathBuf, t: SystemTime| {
             let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
@@ -1698,6 +1735,7 @@ mod tests {
         assert_eq!(upscaler_for_console("fsr native", false), "fsr native");
         assert_eq!(upscaler_for_console("dlss balanced", true), "dlss balanced");
         assert_eq!(upscaler_for_console("game taa", true), "game taa");
+        assert_eq!(upscaler_for_console("game taa native", true), "game taa quality");
     }
 
     #[test]
@@ -1745,6 +1783,9 @@ mod tests {
         let (file, _) = menu_choices(&s, Some(&layer_in(&d2, false, false)));
         assert!(file.contains(&("upscaler", "off".into())));
         assert!(file.contains(&("frame_generation", "off".into())));
+        s.set("upscaler", "game taa native");
+        let (file, _) = menu_choices(&s, Some(&layer_in(&d2, false, false)));
+        assert!(file.contains(&("upscaler", "off".into())) && file.contains(&("upscaler_mode", "native".into())));
         assert!(file.contains(&("display_mode", "windowed".into())));
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&d2);
@@ -2028,6 +2069,27 @@ mod tests {
         assert_eq!(a[0], "run");
         assert_eq!(a[3..5], ["--console".to_owned(), "series-x".to_owned()]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_non_parity_switch_is_labelled_and_never_set_by_the_launcher() {
+        let d = scratch("non-parity");
+        let e = environment(&Settings::default(), &layer_in(&d, true, true), true, "20260101-000000");
+        for name in NON_PARITY_SWITCHES.into_iter().chain(["MOTHERCORE_ALLOW_NON_PARITY"]) {
+            assert!(!e.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+        for none in ["", "MOTHERCORE_X=1", "MOTHERCORE_ALLOW_NON_PARITY=1", "MOTHERCORE_ASYNC_GEOMETRY=0; MOTHERCORE_SHADER_REPLACE=off"] {
+            assert_eq!(non_parity_note(none), None, "{none}");
+        }
+        assert_eq!(
+            non_parity_note("mothercore_async_geometry = 1").as_deref(),
+            Some("non-parity: MOTHERCORE_ASYNC_GEOMETRY (ignored without MOTHERCORE_ALLOW_NON_PARITY=1)")
+        );
+        assert_eq!(
+            non_parity_note("MOTHERCORE_ASYNC_GEOMETRY=1; MOTHERCORE_SHADER_REPLACE=D:\\s; MOTHERCORE_ALLOW_NON_PARITY=1").as_deref(),
+            Some("non-parity: MOTHERCORE_ASYNC_GEOMETRY, MOTHERCORE_SHADER_REPLACE")
+        );
     }
 
     #[test]

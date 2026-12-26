@@ -1453,6 +1453,7 @@ impl App {
                     v.extend(sized("dittosr", "FidelityFX Direct"));
                 }
                 v.push(("game taa".into(), t("v_game_taa")));
+                v.extend(sized("game taa", "TAA").into_iter().filter(|(k, _)| play::TAA_MODES.iter().any(|m| k.ends_with(&format!("taa {m}")))));
                 v
             }
             "fsr_version" => vec![("newest".into(), t("v_newest")), ("3.1".into(), "FSR 3.1".into())],
@@ -2733,6 +2734,9 @@ impl App {
         card(ui, self.t("extra_title"), self.t("extra"), true, |ui| {
             field(ui, &mut extra);
         });
+        if let Some(note) = play::non_parity_note(&extra) {
+            banner(ui, &note, true);
+        }
         self.s.set("extra", extra.trim());
         let mut args = self.s.get("custom_args").to_owned();
         let mut changed = false;
@@ -3576,19 +3580,19 @@ impl App {
         });
         // One card for the upscaler, its controls under the texts: the family as chips, then that family's
         // quality in a dropdown (the mode word carries across a family switch), and below only the options
-        // that belong to the chosen family. "game taa" is the title's own anti-aliasing with no
-        // upscaler at all, so it has no quality dropdown and no upscaler options under it.
+        // that belong to the chosen family. "game taa" is the title's own temporal upscaler: a
+        // render size like the others', no upscaler options under it.
         let dlss = play::has_dlss(self.root.layer.as_ref());
         let chosen = self.s.get("upscaler").to_owned();
         let family = match chosen.split(' ').next() {
             Some(by @ ("dlss" | "fsr" | "dittosr" | "default")) => by,
             _ => "game taa",
         };
-        // "game taa" has no mode word (its tail is "taa", not a quality), so a family switch
-        // from it starts at native instead of writing an invalid "fsr taa"/"dlss taa". The default alone
-        // renders at the layer's own size, performance.
+        // "game taa" alone has no mode word, so a family switch from it starts at native instead of
+        // writing an invalid "fsr taa"/"dlss taa". The default alone renders at the layer's own size,
+        // performance.
         let mode = match family {
-            "game taa" => "native",
+            "game taa" => chosen.strip_prefix("game taa ").unwrap_or("native"),
             _ => chosen.split_once(' ').map_or("performance", |(_, m)| m),
         }
         .to_owned();
@@ -3621,7 +3625,6 @@ impl App {
                         };
                     }
                 }
-                // The game's own has one entry, so no quality.
                 if fam_values.len() > 1 {
                     let mut of_the_family = chosen.clone();
                     if picker(ui, "upscaler", &fam_values, &fam_labels, &mut of_the_family, 230.0) {
@@ -3655,12 +3658,12 @@ impl App {
         let up = self.s.get("upscaler");
         if !fsr && !dlss {
             banner(ui, self.t("no_upscaler"), true);
-        } else if !upscaled && up != "game taa" {
+        } else if !upscaled && family != "game taa" {
             banner(ui, self.t("no_fsr"), true);
         } else if up.ends_with(" native") && self.s.get("console") == "series-s" {
             // The Series S profile has no room for native size at boot: PLAY makes it quality.
             banner(ui, self.t("native_series_s"), true);
-        } else if !up.ends_with(" native") && up != "game taa" {
+        } else if !up.ends_with(" native") && family != "game taa" {
             banner(ui, self.t("upscaling_note"), false);
         }
         if up.starts_with("dlss ") {
@@ -4850,6 +4853,9 @@ mod tests {
         }
         offers("upscaler", "default");
         offers("upscaler", "game taa");
+        for mode in play::TAA_MODES {
+            offers("upscaler", &format!("game taa {mode}"));
+        }
         for by in ["default", "dlss", "fsr", "dittosr"] {
             for mode in play::MODES {
                 offers("upscaler", &format!("{by} {mode}"));

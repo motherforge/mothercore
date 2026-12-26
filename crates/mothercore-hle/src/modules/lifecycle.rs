@@ -125,10 +125,9 @@ static TITLE_PROCS: LazyLock<Mutex<HashMap<usize, isize>>> =
 /// Title used in place of the game's original top-level window caption.
 const WINDOW_TITLE_W: &[u16] = &[
     b'M' as u16, b'o' as u16, b't' as u16, b'h' as u16, b'e' as u16, b'r' as u16, b'c' as u16,
-    b'o' as u16, b'r' as u16, b'e' as u16, b' ' as u16, b'b' as u16, b'y' as u16, b' ' as u16,
-    b'M' as u16, b'o' as u16, b't' as u16, b'h' as u16, b'e' as u16, b'r' as u16, 0,
+    b'o' as u16, b'r' as u16, b'e' as u16, 0,
 ];
-const WINDOW_TITLE_A: &[u8] = b"Mothercore by Mother\0";
+const WINDOW_TITLE_A: &[u8] = b"Mothercore\0";
 
 /// Applies our embedded EXE icon (resource id 1) to a top-level game window.
 fn apply_window_icon(hwnd: HWND) {
@@ -190,7 +189,7 @@ pub extern "system" fn CreateWindowExW(
         )
     };
     if parent.is_null() {
-        apply_window_icon(hwnd);
+        let _ = apply_window_icon;
     }
     hook(hwnd);
     if mothercore_gpu::headless() && !hwnd.is_null() {
@@ -225,7 +224,7 @@ pub extern "system" fn CreateWindowExA(
         )
     };
     if parent.is_null() {
-        apply_window_icon(hwnd);
+        let _ = apply_window_icon;
     }
     hook(hwnd);
     if mothercore_gpu::headless() && !hwnd.is_null() {

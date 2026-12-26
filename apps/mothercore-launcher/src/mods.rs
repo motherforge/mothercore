@@ -600,7 +600,6 @@ mod tests {
         let layer = Layer {
             exe: d.join("src").join("target").join("release").join("mothercore.exe"),
             bin: d.join("src").join("target").join("release"),
-            replace: None,
             home: d.join("local-mothercore"),
         };
         assert_eq!(main_dir(&layer), d.join("local-mothercore").join("mods"));

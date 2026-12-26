@@ -154,6 +154,12 @@ pub fn run(
         profile.label(),
         mothercore_gpu::profile::session_tag()
     );
+    let non_parity = mothercore_gpu::profile::active_non_parity_switches();
+    if !non_parity.is_empty() {
+        let switches = non_parity.join(", ");
+        println!("non-parity     {switches}");
+        tracing::warn!(switches, "non-parity: this run's results are not comparable, a gate is relaxed by");
+    }
     mothercore_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
     let dlls = mothercore_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
@@ -368,6 +374,14 @@ pub fn run(
     crate::hooks::wcheap_final(&hash, image.base());
     // After the other hooks, whose checks read the title's own bytes.
     zero_loops(&image);
+    // A render scale named by the player, be it the default's own value: the
+    // title's own upscaler follows it only then (`mothercore_gpu::dlss` `own_scale`).
+    if std::env::var_os("MOTHERCORE_UPSCALER_SCALE").is_some_and(|v| !v.is_empty())
+        || mothercore_hle::settings::layer_value(&mothercore_hle::runtime::title().settings_file(), "upscaler_mode")
+            .is_some_and(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("default"))
+    {
+        mothercore_hle::dlss::scale_chosen();
+    }
     dlss(&hash, &image)?;
     apply_denoiser_patches(&hash, image.base());
     if mothercore_hle::modules::d3d12x::virtual_hud()
@@ -395,6 +409,10 @@ pub fn run(
     // The mouse on the world map (supported build only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { mothercore_hle::mapmouse::install(image.base()) };
+    // More render records, a spent element pool and the job batch contexts, before the title runs.
+    crate::poolfix::install(&hash, image.base());
+    crate::poolfull::install(&hash, image.base());
+    crate::jobpool::install(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -408,6 +426,9 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { mothercore_hle::vehicle::install(&hash, image.base()) };
+    // The guard on the title's 16-bit record sets (supported build only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { mothercore_hle::recguard::install(&hash, image.base(), image.info().size_of_image as usize) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

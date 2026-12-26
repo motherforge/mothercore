@@ -53,14 +53,54 @@ code came from:
   (crates/mothercore-gpu/src/dlss.rs), the tight-budget, automatic and
   budget-following ceilings of the kept mip levels (MOTHERCORE_KEPT_MIPS_AUTO_GB,
   MOTHERCORE_TEXTURE_POLICY, crates/mothercore-gpu/src/texture_policy.rs) and
-  x86-64-v3 release builds (tools/build-release.ps1). Brought over by hand and
-  renamed to this tree.
+  x86-64-v3 release builds (tools/build-release.ps1). From its commit 47b5220:
+  Ray Reconstruction's preset by quality mode (crates/mothercore-gpu/src/dlssd.rs).
+  Brought over by hand and renamed to this tree.
 - PengVIn (Radicle rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b, mirrored at
   https://github.com/felipucho/PengVIn), commit bd66bed, GPL-3.0-or-later: the
   FidelityFX path's mask tests that turn on the title's reactive and
   transparency masks (crates/mothercore-game/src/title_data/hooks.rs) and the
   rule that frame generation does not take every reset the title asks
-  (crates/mothercore-gpu/src/dlssfg.rs).
+  (crates/mothercore-gpu/src/dlssfg.rs). From its commit d3d6687 (0.3.2 hotfix,
+  https://git.gtahub.st/Panzanella/PengVIn): the render scale of the title's own
+  upscaler, that is where the title asks for its render size and its largest
+  render size, that the two must agree to the pixel, and the rounding of both
+  (crates/mothercore-game/src/title_data/hooks.rs, apps/mothercore/src/hooks.rs,
+  crates/mothercore-gpu/src/dlss.rs). Rewritten for this tree. From its commit
+  a9a718c0: distant lights held steady for DLSS
+  (crates/mothercore-gpu/src/mask_combine/steady.rs).
+- CoinTosser (https://git.gtahub.st/coin_tossing/CoinTosser), commit 3d31dabe,
+  GPL-3.0-or-later, itself built on VODKA: pipeline making and its caches,
+  barrier merging, command list and submission work, upload and descriptor
+  heaps, the buffer copies' cold skip, the depth of streamed volume textures
+  (resource.rs, mips.rs) and the DirectStorage scratch buffers and store
+  (crates/mothercore-gpu/src, crates/mothercore-hle/src/modules/dstorage*,
+  crates/mothercore-pipeline/src/cache.rs). Its scratch buffers are adapted from
+  eyyun's larp #1544.
+- Beer (https://git.gtahub.st/Beer-XOF/Beer), commit 36923595,
+  GPL-3.0-or-later: DLSS Ray Reconstruction's inputs, hit distances, masks and
+  hand-over (crates/mothercore-gpu/src: dlss.rs, dlssd.rs, gbuffer.rs, rrhit.rs,
+  mask_combine.rs, draw.rs), the counted DirectStorage destinations, the
+  retry of refused archive reads and the buffered file opens
+  (crates/mothercore-hle/src/modules: dstorage.rs, dstorage/destinations.rs,
+  dstorage/inflate_cache.rs, files.rs, files/opens.rs), the larger render
+  record pool (apps/mothercore/src/poolfix.rs) and the record-set overflow
+  guard (crates/mothercore-hle/src/recguard.rs).
+  Each function brought over from these two names its origin where it stands.
+- JIANGCHE (https://git.gtahub.st/error_890/JIANGCHE), commit
+  4e0514678fa4803de2931100ca6ba6734fe3c1b1, GPL-3.0 (its LICENSE; its Cargo.toml
+  says GPL-3.0-or-later), itself built on VODKA v0.9.2: more job batch contexts
+  (apps/mothercore/src/jobpool.rs) and the pool take that returns empty instead
+  of trapping (apps/mothercore/src/poolfull.rs), both from larp-more-better /
+  VictoryX-dev/Revive; the night window barrier for AMD cards
+  (crates/mothercore-gpu/src: barriers.rs, draw.rs), by BUZZARDGTA and Obuk0; and
+  the title's upscaler LOD bias (crates/mothercore-gpu/src/sampler.rs), by
+  ilovetoscam and PowerGame2002.
+- larp-more-better, v0.8.1 (commit eb5ba056), GPL-3.0-or-later: the depth bias
+  of 16-bit depth hosted as 24-bit, after Beer
+  (crates/mothercore-gpu/src/pipeline/host.rs), the repair of streamed textures
+  that miss levels, after VODKA #4020 (crates/mothercore-gpu/src/mips.rs), and
+  XInput rumble beside SDL (crates/mothercore-hle/src/modules/gameinput/sdl.rs).
 - The trees named in the NOTICE of the earlier Mothercore (branch
   perf/optimization of this repository), for the work brought over from it.
 

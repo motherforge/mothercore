@@ -202,6 +202,40 @@ pub fn session_tag() -> &'static str {
     }
 }
 
+/// The switches that relax a gate, each `non-parity`: they act only with
+/// `MOTHERCORE_ALLOW_NON_PARITY=1` set too.
+const NON_PARITY_SWITCHES: [&str; 4] = [
+    "MOTHERCORE_ASYNC_GEOMETRY",
+    "MOTHERCORE_SHADER_REPLACE",
+    "MOTHERCORE_LEAVE_OUT",
+    "MOTHERCORE_SKIP_CRASHED_PIPELINES",
+];
+
+/// Whether an opt-in variable is `1` (the spaces around it left out). `MOTHERCORE_ALLOW_NON_PARITY`
+/// and the switches it allows are opt-in only.
+pub(crate) fn opt_in_one(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// The [`NON_PARITY_SWITCHES`] that act, given the variables `var` reads: none without the opt-in.
+fn non_parity_switches(var: impl Fn(&str) -> Option<String>) -> Vec<&'static str> {
+    if !opt_in_one(var("MOTHERCORE_ALLOW_NON_PARITY").as_deref()) {
+        return Vec::new();
+    }
+    let acts = |name: &str| match (name, var(name)) {
+        (_, None) => false,
+        ("MOTHERCORE_SHADER_REPLACE", Some(v)) => !v.trim().is_empty() && !crate::shader_replace::off_value(&v),
+        ("MOTHERCORE_LEAVE_OUT", Some(v)) => !v.trim().is_empty(),
+        (_, Some(v)) => opt_in_one(Some(&v)),
+    };
+    NON_PARITY_SWITCHES.into_iter().filter(|name| acts(name)).collect()
+}
+
+/// The `non-parity` switches of this process that act, for the start's console text and log.
+pub fn active_non_parity_switches() -> Vec<&'static str> {
+    non_parity_switches(|name| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()))
+}
+
 /// Parses `MOTHERCORE_ALLOW_GATE_VIOLATIONS`: only explicit true values enable it.
 pub fn env_allow_gate_violations(value: Option<&str>) -> bool {
     matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "true" | "on" | "yes"))
@@ -223,6 +257,30 @@ mod tests {
         assert!(!PS5_PRO_TUNING.quality_ultra);
         assert!(!SERIES_X_TUNING.quality_ultra && !SERIES_S_TUNING.quality_ultra && !PERFORMANCE_TUNING.quality_ultra);
         assert!(PERFORMANCE_TUNING.fps_first);
+    }
+
+    /// Neither G1 switch (nor the two older ones) acts without the `non-parity` opt-in, and the
+    /// opt-in alone turns nothing on.
+    #[test]
+    fn non_parity_switches_need_the_opt_in() {
+        let set = [
+            ("MOTHERCORE_ASYNC_GEOMETRY", "1"),
+            ("MOTHERCORE_SHADER_REPLACE", "D:\\shaders"),
+            ("MOTHERCORE_LEAVE_OUT", "cad3ecfdcdcf2a7d"),
+            ("MOTHERCORE_SKIP_CRASHED_PIPELINES", "1"),
+        ];
+        let with = |allow: Option<&str>, set: &[(&str, &str)]| {
+            non_parity_switches(|name| match name {
+                "MOTHERCORE_ALLOW_NON_PARITY" => allow.map(str::to_owned),
+                _ => set.iter().find(|(n, _)| *n == name).map(|(_, v)| (*v).to_owned()),
+            })
+        };
+        for allow in [None, Some(""), Some("0"), Some("on"), Some("true")] {
+            assert!(with(allow, &set).is_empty(), "{allow:?}");
+        }
+        assert!(with(Some("1"), &[]).is_empty());
+        assert!(with(Some("1"), &[("MOTHERCORE_ASYNC_GEOMETRY", "0"), ("MOTHERCORE_SHADER_REPLACE", "off")]).is_empty());
+        assert_eq!(with(Some(" 1 "), &set), set.map(|(n, _)| n));
     }
 
     #[test]

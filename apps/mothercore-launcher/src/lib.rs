@@ -38,8 +38,7 @@ pub fn run_launcher(args: &[String]) -> eframe::Result<()> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1100.0, first_height(screen_height())])
             .with_min_inner_size([840.0, 580.0])
-            .with_title("Mothercore")
-            .with_icon(std::sync::Arc::new(ui::window_icon())),
+            .with_title("Mothercore"),
         centered: true,
         ..Default::default()
     };

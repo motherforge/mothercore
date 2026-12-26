@@ -25,6 +25,7 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -236,6 +237,9 @@ struct Snapshot {
 /// Between the thread and the source.
 struct Shared {
     pads: Mutex<[Option<Snapshot>; PADS]>,
+    /// No SDL pad is open: XInput and native HID provide the pads (and their
+    /// rumble) instead.
+    xinput_active: AtomicBool,
     /// The motor speeds the title asked for last per slot (low, high) that
     /// the thread has not sent yet.
     rumble: Mutex<[Option<(u16, u16)>; PADS]>,
@@ -245,13 +249,22 @@ struct Shared {
 pub(super) struct Sdl {
     shared: Arc<Shared>,
     packets: Packets,
+    xinput: host::Host,
 }
 
 impl Source for Sdl {
     fn pad(&mut self, slot: usize) -> Option<PadState> {
+        if slot == 0 {
+            let use_xinput = lock(&self.shared.pads).iter().all(Option::is_none);
+            self.shared.xinput_active.store(use_xinput, Ordering::Release);
+        }
         let Some(pad) = lock(&self.shared.pads)[slot] else {
             self.packets.gone(slot);
-            return None;
+            return if self.shared.xinput_active.load(Ordering::Relaxed) {
+                self.xinput.pad(slot)
+            } else {
+                None
+            };
         };
         self.packets.read_as(slot, pad.changes, pad.down, &pad.state, pad.input);
         Some(pad.state)
@@ -261,10 +274,18 @@ impl Source for Sdl {
         host::keys()
     }
 
-    /// Leaves the speeds for the thread, which owns SDL.
+    /// Leaves the speeds for the thread, which owns SDL or XInput.
+    /// Ported from larp-more-better v0.8.1 (`crates/larp-hle/src/modules/gameinput/sdl.rs`).
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();
-        Box::new(move |slot, low, high| lock(&shared.rumble)[slot] = Some((low, high)))
+        let mut xinput = self.xinput.rumbler();
+        Box::new(move |slot, low, high| {
+            if shared.xinput_active.load(Ordering::Acquire) {
+                xinput(slot, low, high);
+            } else {
+                lock(&shared.rumble)[slot] = Some((low, high));
+            }
+        })
     }
 }
 
@@ -273,6 +294,7 @@ impl Source for Sdl {
 pub(super) fn start() -> Result<Box<dyn Source>, String> {
     let shared = Arc::new(Shared {
         pads: Mutex::new([None; PADS]),
+        xinput_active: AtomicBool::new(false),
         rumble: Mutex::new([None; PADS]),
     });
     // Unbuffered: a thread that starts after the wait gave up finds no one
@@ -289,6 +311,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
             Ok(Box::new(Sdl {
                 shared,
                 packets: Packets::default(),
+                xinput: host::Host::default(),
             }))
         }
         Ok(Err(why)) => Err(why),
@@ -700,7 +723,11 @@ mod tests {
             get_gamepad_type: gamepad_type, get_gamepad_button: button,
             get_gamepad_axis: axis, rumble_gamepad: rumble,
         };
-        let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
+        let shared = Shared {
+            pads: Mutex::new([None; PADS]),
+            xinput_active: AtomicBool::new(false),
+            rumble: Mutex::new([None; PADS]),
+        };
         let mut thread = Thread {
             api, shared: &shared, pads: [const { None }; PADS], changes: [0; PADS],
             refused: Vec::new(), rumble_refused: false,

@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG};
 
-use super::{Fallback, with_rect_fallback};
+use super::{D16_S8, Fallback, GraphicsState, d16_bias, d16_bias_on, with_rect_fallback};
 
 /// What a creation does: made, refused by the host, or passed over
 /// because its blob is on disk (`super::super::blobs::unless_on_disk`).
@@ -37,6 +37,83 @@ fn run(gs: bool, outcomes: &[Outcome]) -> (Fallback<u32>, Vec<bool>, u32) {
         || retries.set(retries.get() + 1),
     );
     (made, asked.into_inner(), retries.get())
+}
+
+#[test]
+fn a_16_bit_depth_bias_counts_24_bit_steps() {
+    assert_eq!(d16_bias(0), 0);
+    assert_eq!(d16_bias(2), 512);
+    assert_eq!(d16_bias(-4), -1024);
+    assert_eq!(d16_bias(i32::MAX), i32::MAX);
+    assert_eq!(d16_bias(i32::MIN), i32::MIN);
+}
+
+#[test]
+fn d16_bias_uses_the_title_format_in_either_stream_order() {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RASTERIZER_DESC, D3D12_DEPTH_STENCIL_DESC,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D24_UNORM_S8_UINT;
+
+    #[repr(C)]
+    struct Raster {
+        kind: u32,
+        desc: D3D12_RASTERIZER_DESC,
+    }
+    #[repr(C)]
+    struct Depth {
+        kind: u32,
+        desc: D3D12_DEPTH_STENCIL_DESC,
+    }
+    let raster = Raster {
+        kind: 10,
+        desc: D3D12_RASTERIZER_DESC {
+            DepthBias: -4,
+            DepthBiasClamp: 0.5,
+            SlopeScaledDepthBias: 1.5,
+            ..Default::default()
+        },
+    };
+    let depth = Depth {
+        kind: 11,
+        desc: D3D12_DEPTH_STENCIL_DESC::default(),
+    };
+    assert_eq!(std::mem::offset_of!(Raster, desc), 4);
+    assert_eq!(std::mem::offset_of!(Depth, desc), 4);
+    let d16 = [16, D16_S8];
+    let d24 = [16, 45]; // The title's native D24_UNORM_S8_UINT.
+    let subobjects = [
+        (10, std::ptr::from_ref(&raster).cast()),
+        (16, d16.as_ptr().cast()),
+    ];
+    for order in [subobjects, [subobjects[1], subobjects[0]]] {
+        let mut g = GraphicsState::default();
+        for (kind, data) in order {
+            assert!(unsafe { g.read(kind, data) });
+        }
+        assert_eq!(g.depth_format, DXGI_FORMAT_D24_UNORM_S8_UINT);
+        assert_eq!(
+            g.rasterizer.DepthBias,
+            if d16_bias_on() { -1024 } else { -4 }
+        );
+        assert_eq!(g.rasterizer.DepthBiasClamp, 0.5);
+        assert_eq!(g.rasterizer.SlopeScaledDepthBias, 1.5);
+        let d16_key = g.described().to_owned();
+        assert!(unsafe { g.read(16, d24.as_ptr().cast()) });
+        assert_eq!(g.depth_format, DXGI_FORMAT_D24_UNORM_S8_UINT);
+        assert_eq!(g.rasterizer.DepthBias, -4);
+        let d24_key = g.described().to_owned();
+        if d16_bias_on() {
+            assert_ne!(d16_key, d24_key, "cache key must follow the hosted depth bias");
+        }
+        // Reading the rasterizer after the depth format keeps the same scaling.
+        assert!(unsafe { g.read(10, std::ptr::from_ref(&raster).cast()) });
+        assert!(unsafe { g.read(16, d16.as_ptr().cast()) });
+        assert_eq!(
+            g.rasterizer.DepthBias,
+            if d16_bias_on() { -1024 } else { -4 }
+        );
+    }
 }
 
 #[test]

@@ -95,9 +95,11 @@ impl Cache {
                 Err(e) => return Err(e.into()),
             }
         };
-        // Sync before publishing so a crash cannot leave a renamed entry
-        // whose contents never reached disk.
-        let written = file.write_all(&output).and_then(|()| file.sync_all());
+        // Ported from CoinTosser (3d31dabeb2aaff032fe1d8b49998526d51326f27, GPL-3.0):
+        // crates/larp-pipeline/src/cache.rs
+        // Write -> drop -> atomic rename without per-shader `file.sync_all()`,
+        // avoiding per-file disk flush stalls during cold shader compilation.
+        let written = file.write_all(&output);
         drop(file);
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
         if published.is_err() {

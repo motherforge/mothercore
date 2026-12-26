@@ -31,13 +31,12 @@ pub fn wide_path(p: &Path) -> Vec<u16> {
     p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// The layer: `mothercore.exe`, the folder its DLLs go to (`bin`), the replacement shaders of a
-/// build tree, and the folder of its data, cache and logs.
+/// The layer: `mothercore.exe`, the folder its DLLs go to (`bin`), and the folder of its data,
+/// cache and logs.
 #[derive(Clone, Debug)]
 pub struct Layer {
     pub exe: PathBuf,
     pub bin: PathBuf,
-    pub replace: Option<PathBuf>,
     pub home: PathBuf,
 }
 
@@ -60,18 +59,16 @@ impl Root {
     pub fn at(dir: &Path) -> Root {
         let packaged_exe = dir.join("bin").join("mothercore.exe");
         let (layer, packaged) = if packaged_exe.is_file() {
-            (Some(Layer { exe: packaged_exe, bin: dir.join("bin"), replace: None, home: dir.to_path_buf() }), true)
+            (Some(Layer { exe: packaged_exe, bin: dir.join("bin"), home: dir.to_path_buf() }), true)
         } else if dir.join("mothercore.exe").is_file() {
             // Single-EXE or build tree: mothercore.exe in this folder.
             let target = dir.parent().unwrap_or(dir);
-            let replace = target.join("shader-replace");
             let standalone = game_exe_in(dir).is_some() || dir.join("launcher.ini").is_file() || !target.join("release").is_dir();
             let home = if standalone { dir.to_path_buf() } else { target.join("play") };
             (
                 Some(Layer {
                     exe: dir.join("mothercore.exe"),
                     bin: dir.to_path_buf(),
-                    replace: replace.is_dir().then_some(replace),
                     // A build tree inside the repository must not keep game-derived data or
                     // caches there (the runtime refuses source-tree paths): use the same
                     // `%LOCALAPPDATA%\mothercore` home the runtime defaults to.

@@ -48,6 +48,9 @@ use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+use crate::profile::opt_in_one;
+
+mod prebind;
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -339,6 +342,16 @@ impl Pending {
             {
                 warm_mesh(p);
             }
+            // Optional startup PSO prebind on a private direct command list
+            // (`MOTHERCORE_PSO_PREBIND`). Ported from CoinTosser
+            // (`3d31dabeb2aaff032fe1d8b49998526d51326f27`, GPL-3.0).
+            if on_worker()
+                && holding_input()
+                && prebind::wants(compute || keep_drawn)
+                && let Some(p) = made.as_ref()
+            {
+                prebind::record(self, p);
+            }
             if world && keep_finished && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
             }
@@ -443,6 +456,27 @@ impl Pending {
     fn lasting(&self) -> bool {
         self.computes()
             || self.shaders.iter().any(|s| s.cull || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+    }
+
+    /// Graphics state of this pipeline, following `base` for quad-mask
+    /// variants whose state lives on the base pipeline.
+    fn graphics_state(&self) -> Option<&GraphicsState> {
+        self.graphics
+            .as_deref()
+            .or_else(|| self.base.as_deref().and_then(|b| b.graphics.as_deref()))
+    }
+
+    /// Whether this pipeline is a non-lasting depth-tested world geometry
+    /// pipeline that can compile asynchronously on background workers without
+    /// stalling the frame (shadow/depth-only/post/UI stay synchronous).
+    ///
+    /// Ported from CoinTosser (`3d31dabeb2aaff032fe1d8b49998526d51326f27`, GPL-3.0),
+    /// `crates/larp-gpu/src/pipeline/make.rs`.
+    fn is_async_geometry(&self) -> bool {
+        !self.lasting()
+            && self
+                .graphics_state()
+                .is_some_and(GraphicsState::is_depth_tested_geometry)
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -1050,11 +1084,61 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // A worker making it below normal (the lowest for the rest after a
     // `drawn` hold) is raised before the wait is weighed ([`boost_maker`]).
     boost_maker(p);
-    {
+    // Async world-geometry PSO compile (ported from CoinTosser
+    // `3d31dabeb2aaff032fe1d8b49998526d51326f27`, GPL-3.0), only where asked for
+    // (`MOTHERCORE_ASYNC_GEOMETRY=1` with `MOTHERCORE_ALLOW_NON_PARITY=1`,
+    // non-parity): depth-tested color world geometry then
+    // skips draws while it compiles on background workers. By default every
+    // draw waits for its pipeline and none is dropped.
+    if !async_geometry() || !p.is_async_geometry() {
         let _diag = crate::telemetry::StageTimer::start(crate::telemetry::Stage::PsoWait);
         wait_for(p, frame);
     }
     p.made.get()?.as_ref()
+}
+
+/// `MOTHERCORE_ASYNC_GEOMETRY=1` (non-parity): depth-tested world geometry is
+/// left out of the frame while its pipeline compiles, instead of waited for.
+/// Off unless it and `MOTHERCORE_ALLOW_NON_PARITY` are both exactly `1`: a
+/// dropped draw can stay visible long after (see [`waits_for_all`]).
+///
+/// Ported from CoinTosser (`3d31dabeb2aaff032fe1d8b49998526d51326f27`, GPL-3.0),
+/// `crates/larp-gpu/src/pipeline/make.rs`, where it is on by default.
+fn async_geometry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("MOTHERCORE_ASYNC_GEOMETRY").ok();
+        let allow = std::env::var("MOTHERCORE_ALLOW_NON_PARITY").ok();
+        let on = async_geometry_for(value.as_deref(), allow.as_deref());
+        if on {
+            tracing::warn!(
+                "MOTHERCORE_ASYNC_GEOMETRY=1 is active (non-parity): world geometry is dropped from the frame while its pipelines compile"
+            );
+        } else if opt_in_one(value.as_deref()) {
+            tracing::warn!(
+                "MOTHERCORE_ASYNC_GEOMETRY=1 is ignored without MOTHERCORE_ALLOW_NON_PARITY=1; every draw waits for its pipeline"
+            );
+        }
+        on
+    })
+}
+
+fn async_geometry_for(value: Option<&str>, allow_non_parity: Option<&str>) -> bool {
+    opt_in_one(value) && opt_in_one(allow_non_parity)
+}
+
+#[cfg(test)]
+mod async_geometry_tests {
+    /// No draw is dropped for a compiling pipeline unless the player asks,
+    /// with the non-parity opt-in too.
+    #[test]
+    fn draws_wait_unless_asked_otherwise_with_the_non_parity_opt_in() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("on"), Some("2")] {
+            assert!(!super::async_geometry_for(off, Some("1")), "{off:?}");
+            assert!(!super::async_geometry_for(Some("1"), off), "allow {off:?}");
+        }
+        assert!(super::async_geometry_for(Some("1"), Some("1")));
+    }
 }
 
 /// Quad-mask variants are unconditionally waited for (`true`), ignoring
@@ -2199,6 +2283,8 @@ pub fn wait_until_all_made() {
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     PHASES_DONE.store(true, Ordering::Relaxed);
+    prebind::finish();
+    super::shed_dxil();
     if drawn {
         tracing::info!(
             queued_at_its_start = waiting,
@@ -2478,6 +2564,8 @@ fn progress() {
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     note_hold_ended();
                     HOLD.store(false, Ordering::Relaxed);
+                    prebind::finish();
+                    super::shed_dxil();
                     let _ = crate::drivercache::trim_after_pipelines();
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
@@ -3044,7 +3132,33 @@ fn parse_raise_in_hold(value: Option<&str>) -> bool {
     }
 }
 
-const RAISE_IN_HOLD_DEFAULT: bool = false;
+// Default normal priority during hold ported from CoinTosser
+// (`3d31dabeb2aaff032fe1d8b49998526d51326f27`, GPL-3.0),
+// `crates/larp-gpu/src/pipeline/make.rs`.
+const RAISE_IN_HOLD_DEFAULT: bool = true;
+
+/// Whether bulk startup pipeline building is active (used by sharded blob
+/// writers to match worker priority during hold).
+///
+/// Ported from CoinTosser (`3d31dabeb2aaff032fe1d8b49998526d51326f27`, GPL-3.0),
+/// `crates/larp-gpu/src/pipeline/make.rs`.
+pub(super) fn bulk_building() -> bool {
+    holding_input() || preload_run()
+}
+
+/// Keeps a blob writer at `THREAD_PRIORITY_NORMAL` during bulk startup builds
+/// (`bulk == true`) and `THREAD_PRIORITY_BELOW_NORMAL` during gameplay
+/// (`bulk == false`), avoiding redundant syscalls in steady state.
+///
+/// Ported from CoinTosser (`3d31dabeb2aaff032fe1d8b49998526d51326f27`, GPL-3.0),
+/// `crates/larp-gpu/src/pipeline/make.rs`.
+pub(super) fn sync_worker_priority(bulk: bool, current_bulk: &mut Option<bool>) {
+    if *current_bulk == Some(bulk) {
+        return;
+    }
+    *current_bulk = Some(bulk);
+    set_own_thread_priority(bulk);
+}
 
 /// Whether a worker runs at normal priority for the pipeline it makes next.
 fn raised_now(holding: bool, raise_in_hold: bool) -> bool {
@@ -3309,6 +3423,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
     let spawned = builder.spawn(move || {
         WORKER_SLOT.set(slot);
         register_worker(slot);
+        super::blobs::waits_for_room();
         // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a worker past
         // them (a replacement for one the compiler crashed under, [`lost`])
         // has its own, which no waiter raises by.
@@ -3520,12 +3635,6 @@ fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
         }
     }
     (hashes, invalid)
-}
-
-/// Whether an explicit opt-in variable is `1` (surrounding whitespace
-/// ignored); gate-relaxing switches are opt-in only.
-fn opt_in_one(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
 }
 
 /// What `MOTHERCORE_LEAVE_OUT` does under `MOTHERCORE_ALLOW_NON_PARITY`.
@@ -4883,12 +4992,12 @@ mod tests {
         assert!(parse_raise_in_hold(Some(" 1 ")));
         assert!(!parse_raise_in_hold(Some("Below")));
         assert!(!parse_raise_in_hold(Some(" 0 ")));
-        // The default is below normal on every host: `normal` is opt-in only.
+        // The default is normal during hold (ported from CoinTosser).
         // Literals, not `RAISE_IN_HOLD_DEFAULT`, so flipping the default fails.
-        assert!(!parse_raise_in_hold(None));
-        assert!(!parse_raise_in_hold(Some("")));
-        assert!(!parse_raise_in_hold(Some("other")));
-        assert!(!raised_now(true, parse_raise_in_hold(None)));
+        assert!(parse_raise_in_hold(None));
+        assert!(parse_raise_in_hold(Some("")));
+        assert!(parse_raise_in_hold(Some("other")));
+        assert!(raised_now(true, parse_raise_in_hold(None)));
     }
 
     #[test]

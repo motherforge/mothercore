@@ -40,6 +40,7 @@ pub mod inputnames;
 mod registry;
 pub mod playtime;
 pub mod rainrange;
+pub mod recguard;
 pub mod namehash;
 pub mod runtime;
 pub mod mapmouse;

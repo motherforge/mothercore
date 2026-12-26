@@ -239,9 +239,15 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 5]> {
 /// one that empties goes by the rule for empty heaps, as any other. Out of
 /// memory pauses growth of that kind and admits one retry at a time
 /// ([`HeapCreation`]).
+// Single-flight upload heap refill gate.
+// Ported from CoinTosser (`3d31dabeb2aaff032fe1d8b49998526d51326f27`, GPL-3.0),
+// `crates/larp-gpu/src/heaps.rs`.
+static UPLOAD_GROWTH: crate::refill::Refill = crate::refill::Refill::new();
+const UPLOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    let attempt = {
+    let try_existing = || -> Option<(ID3D12Heap, usize, u64)> {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let fullest = pool
@@ -265,8 +271,33 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             h.empty_since = None;
             return Some((h.heap.clone(), i, at));
         }
-        pool.creation.begin(Instant::now)?
+        None
     };
+    if kind == Kind::Upload {
+        return UPLOAD_GROWTH.get_or_grow(
+            UPLOAD_WAIT,
+            || try_existing().map(Some),
+            || {
+                let attempt = pools()[kind as usize].creation.begin(Instant::now)?;
+                grow_heap(device, kind, len, attempt)
+            },
+        );
+    }
+    let attempt = {
+        if let Some(found) = try_existing() {
+            return Some(found);
+        }
+        pools()[kind as usize].creation.begin(Instant::now)?
+    };
+    grow_heap(device, kind, len, attempt)
+}
+
+fn grow_heap(
+    device: &ID3D12Device,
+    kind: Kind,
+    len: u64,
+    attempt: u64,
+) -> Option<(ID3D12Heap, usize, u64)> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: heap_size(),
         Properties: match kind {

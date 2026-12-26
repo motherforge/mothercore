@@ -21,6 +21,8 @@ mod cullfirst;
 mod detile_gpu;
 mod metrics;
 mod drivercache;
+mod driverthreads;
+mod renderopt;
 mod submitahead;
 mod submitzones;
 pub mod framewaits;
@@ -65,6 +67,8 @@ pub mod dlss;
 pub mod dlssd;
 pub mod dlssfg;
 pub mod gbuffer;
+pub(crate) mod mask_combine;
+pub(crate) mod rrhit;
 pub mod latewarp;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
@@ -137,6 +141,7 @@ mod memory;
 mod shadow;
 mod telemetry;
 mod safecopy;
+mod refill;
 mod staging;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
