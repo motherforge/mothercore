@@ -23,6 +23,32 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
+/// The indirect-argument clamp (`crate::indirect`) is compiled on a thread
+/// of its own once the host device exists (`MOTHERCORE_CLAMP_AHEAD`), so no
+/// recording thread compiles it at its first indirect call.
+#[inline]
+pub(crate) fn clamp_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "MOTHERCORE_CLAMP_AHEAD", "indirect clamp program compiled before its first use")
+}
+
+/// A large pass over the view heap's buffer slots looks at them on several
+/// threads (`MOTHERCORE_HEAP_PASS_PARALLEL`; `crate::draw`'s `heap_looks`).
+#[inline]
+pub(crate) fn heap_pass_parallel() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "MOTHERCORE_HEAP_PASS_PARALLEL", "large heap buffer view passes look at their slots on several threads")
+}
+
+/// A title thread's fence wait with no event, for a value one of its queue
+/// signals already covers, waits for that signal and does not settle every
+/// submission in the air (`MOTHERCORE_FENCE_COVERED_WAIT`; `crate::fence`).
+#[inline]
+pub(crate) fn fence_covered_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "MOTHERCORE_FENCE_COVERED_WAIT", "null-event fence waits a queue signal covers do not settle the card")
+}
+
 /// The title's threads that record command lists run at least at the
 /// priority of its highest job threads (`MOTHERCORE_RECORD_PRIORITY`, on by
 /// default, `0` turns it off; `crate::list` `raise_recording_thread`). On the console the

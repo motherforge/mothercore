@@ -146,6 +146,11 @@ struct Fence {
     /// Signalled whenever [`set`] publishes a new fence value so null-event
     /// blocking callers of `SetEventOnCompletion` wake without lost signals.
     changed: Condvar,
+    /// The value the title's latest queue `Signal` asked this fence for
+    /// ([`asked`]). A null-event wait for a value at or below it is met by
+    /// that signal's [`set`], which the host makes once the submissions
+    /// sent before the signal have finished (`crate::host::late_signal`).
+    asked: AtomicU64,
     /// Null-event callers inside the wait on `changed`, so tests can tell
     /// when a waiter has blocked. Changed only while holding `waiters`.
     #[cfg(test)]
@@ -172,6 +177,7 @@ pub(crate) extern "system" fn create(
         rewind_seq: AtomicU64::new(0),
         waiters: Mutex::new(Vec::new()),
         changed: Condvar::new(),
+        asked: AtomicU64::new(0),
         #[cfg(test)]
         blocked: AtomicUsize::new(0),
     });
@@ -289,7 +295,54 @@ extern "system" fn completed(this: This) -> u64 {
 pub(crate) fn value(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
+/// A queue of the title's was asked to signal `this` to `value`
+/// (`crate::queue`'s `Signal`, before the call can be held, sent ahead or
+/// put behind submissions in the air): whatever becomes of it, it ends in
+/// [`set`]. The latest call's value is kept, not the highest: a title that
+/// winds a fence back leaves waits for the values above uncovered, and an
+/// uncovered wait settles as it always did.
+pub(crate) fn asked(this: This, value: u64) {
+    fence(this).asked.store(value, Ordering::Release);
+}
+
+/// How long a null-event wait that a queue signal covers
+/// ([`Fence::wait_null_event_covered`]) waits for that signal's [`set`]
+/// before it settles everything after all: longer than the card takes for
+/// what was sent before a signal in any frame worth having, short enough
+/// that a signal which cannot come without the settle (held behind a wait
+/// only the settle meets) costs little.
+const COVERED_WAIT: std::time::Duration = std::time::Duration::from_millis(6);
+
 impl Fence {
+    /// [`Fence::wait_null_event_with`] for the title's call. `drain` runs
+    /// first when the value has not been reached (calls still queued ahead
+    /// go to their queues). Then, where a queue signal of the title's
+    /// already covers `value` ([`asked`]; `MOTHERCORE_FENCE_COVERED_WAIT`,
+    /// on by default), the wait is for that signal's [`set`] alone and not
+    /// for `settle`, which waits until every submission in the air has
+    /// finished, those sent after the signal too, and goes on waiting while
+    /// other threads keep submitting: a title thread reading something back
+    /// stood behind all the work sent since. After [`COVERED_WAIT`] with
+    /// the value still short, it settles as before.
+    fn wait_null_event_covered(&self, value: u64, drain: impl FnOnce(), settle: impl FnOnce()) -> HRESULT {
+        if self.value.load(Ordering::Acquire) >= value {
+            return S_OK;
+        }
+        drain();
+        if self.asked.load(Ordering::Acquire) >= value && crate::perf_flags::fence_covered_wait() {
+            let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            let (waiters, slept) = self
+                .changed
+                .wait_timeout_while(waiters, COVERED_WAIT, |_| self.value.load(Ordering::Acquire) < value)
+                .unwrap_or_else(|e| e.into_inner());
+            drop(waiters);
+            if !slept.timed_out() {
+                return S_OK;
+            }
+        }
+        self.wait_null_event_with(value, settle)
+    }
+
     /// Blocks until `self.value` reaches at least `value` (`SetEventOnCompletion`
     /// with a null event handle). Uses the lock-free `rewind_seq` + `value` fast
     /// path when already reached and quiescent; otherwise invokes `settle` once
@@ -333,15 +386,24 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     let _zone = mothercore_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
     if event.is_null() {
-        return fence.wait_null_event_with(value, || {
-            // With submissions sent to the card and not waited for
-            // (`crate::host::late`) the signal may be behind them: settle
-            // them without holding `fence.waiters` before blocking.
-            if crate::host::late() {
-                crate::submitahead::drain(crate::submitahead::Drain::Fence);
-                crate::host::settle_for_fence();
-            }
-        });
+        // With submissions sent to the card and not waited for
+        // (`crate::host::late`) the signal may be behind them: they are
+        // settled, without holding `fence.waiters`, before blocking, unless
+        // a queue signal covers the value ([`Fence::wait_null_event_covered`]).
+        let late = crate::host::late();
+        return fence.wait_null_event_covered(
+            value,
+            || {
+                if late {
+                    crate::submitahead::drain(crate::submitahead::Drain::Fence);
+                }
+            },
+            || {
+                if late {
+                    crate::host::settle_for_fence();
+                }
+            },
+        );
     }
     // Lock-free fast path when no rewind is in progress and `fence.value` has
     // already reached `value`. Read-only pre-screen avoids touching TLS when
@@ -667,6 +729,61 @@ mod tests {
             assert_eq!(hr, S_OK);
             signaller.join().unwrap();
         }
+    }
+
+    #[test]
+    fn a_wait_a_queue_signal_covers_does_not_settle() {
+        let f = Arc::new(TestFence::new(0));
+        asked(f.ptr(), 9);
+        let f_s = Arc::clone(&f);
+        let signaller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1));
+            set(f_s.ptr(), 9);
+        });
+        let (drained, settled) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let hr = fence(f.ptr()).wait_null_event_covered(
+            9,
+            || {
+                drained.fetch_add(1, Ordering::Relaxed);
+            },
+            || {
+                settled.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        signaller.join().unwrap();
+        assert_eq!(hr, S_OK);
+        assert_eq!(drained.load(Ordering::Relaxed), 1);
+        assert_eq!(settled.load(Ordering::Relaxed), 0, "the signal's set met the wait");
+    }
+
+    #[test]
+    fn an_uncovered_wait_and_a_covered_one_whose_signal_stays_away_settle_once() {
+        // Uncovered: no queue signal asked for the value (a CPU signal or a
+        // write moves it), so the card is settled at once, as before.
+        // Covered, but the signal does not come within `COVERED_WAIT`: settled then.
+        for covered in [false, true] {
+            let f = Arc::new(TestFence::new(0));
+            if covered {
+                asked(f.ptr(), 4);
+            }
+            let settled = AtomicUsize::new(0);
+            let hr = fence(f.ptr()).wait_null_event_covered(
+                4,
+                || {},
+                || {
+                    settled.fetch_add(1, Ordering::Relaxed);
+                    // What the settle brings about in the layer.
+                    set(f.ptr(), 4);
+                },
+            );
+            assert_eq!(hr, S_OK);
+            assert_eq!(settled.load(Ordering::Relaxed), 1, "covered: {covered}");
+        }
+        // A fence wound back: the latest signal's value is what covers.
+        let f = TestFence::new(0);
+        asked(f.ptr(), 100);
+        asked(f.ptr(), 5);
+        assert_eq!(fence(f.ptr()).asked.load(Ordering::Acquire), 5);
     }
 
     #[test]

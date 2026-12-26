@@ -1084,6 +1084,26 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // A worker making it below normal (the lowest for the rest after a
     // `drawn` hold) is raised before the wait is weighed ([`boost_maker`]).
     boost_maker(p);
+    // The gate-breaking experiments (`crate::gatebreak`, all off unless
+    // asked for): only for work whose loss does not last.
+    if !p.lasting() {
+        if p.base.is_some() && crate::gatebreak::quad_fallback() {
+            // `draw::State::quad_pipeline` runs the draw with the base
+            // pipeline, whole, while a worker makes this variant.
+            crate::gatebreak::note_left_out(true);
+            return None;
+        }
+        if let Some(budget) = crate::gatebreak::pipeline_wait()
+            && frame.saturating_sub(p.asked.load(Ordering::Relaxed)) < crate::gatebreak::pipeline_drop_frames()
+        {
+            wait_within_frame(p, frame, budget);
+            let made = p.made.get().and_then(Option::as_ref);
+            if made.is_none() {
+                crate::gatebreak::note_left_out(p.base.is_some());
+            }
+            return made;
+        }
+    }
     // Async world-geometry PSO compile (ported from CoinTosser
     // `3d31dabeb2aaff032fe1d8b49998526d51326f27`, GPL-3.0), only where asked for
     // (`MOTHERCORE_ASYNC_GEOMETRY=1` with `MOTHERCORE_ALLOW_NON_PARITY=1`,
@@ -1139,6 +1159,36 @@ mod async_geometry_tests {
         }
         assert!(super::async_geometry_for(Some("1"), Some("1")));
     }
+}
+
+/// Waits for `p`, which a worker makes, for what is left of `frame`'s
+/// `budget` (`crate::gatebreak::pipeline_wait`: one budget a frame for all
+/// the threads that record it), and no longer. The waiting thread does not
+/// make the pipeline itself ([`wait_for`] does): a compile outlasts any
+/// budget worth setting.
+fn wait_within_frame(p: &Arc<Pending>, frame: u64, budget: Duration) {
+    static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    static SPENT_US: AtomicU64 = AtomicU64::new(0);
+    if FRAME.swap(frame, Ordering::Relaxed) != frame {
+        SPENT_US.store(0, Ordering::Relaxed);
+    }
+    let left = (budget.as_micros() as u64).saturating_sub(SPENT_US.load(Ordering::Relaxed));
+    if left == 0 {
+        return;
+    }
+    let started = Instant::now();
+    let until = started + Duration::from_micros(left);
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while p.made.get().is_none() {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        held = done.wait_timeout(held, left).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    drop(held);
+    SPENT_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
 /// Quad-mask variants are unconditionally waited for (`true`), ignoring

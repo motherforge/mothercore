@@ -799,7 +799,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        release_room(len as u64);
+        release_room(state(), len as u64);
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
@@ -811,7 +811,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
+        release_room(g, len as u64);
         return;
     };
     let (to, offset_in) = to;
@@ -846,10 +846,16 @@ fn wait_for_room(len: u64) {
     g.get_or_insert_with(State::default).bytes += len;
 }
 
-fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
-    }
+/// Gives back the `len` bytes [`wait_for_room`] counted for a copy that was
+/// given up (no upload memory, or its piece gone by the time its bytes were
+/// read), and wakes the makings waiting for room: no submission takes a
+/// given-up copy, so without the wake a waiter slept out
+/// [`wait_for_room`]'s whole second though the room was there.
+fn release_room(mut g: std::sync::MutexGuard<'static, Option<State>>, len: u64) {
+    let Some(s) = g.as_mut() else { return };
+    s.bytes = s.bytes.saturating_sub(len);
+    drop(g);
+    DRAINED.notify_all();
 }
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
@@ -865,8 +871,11 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     let settled_drop = s.settle();
     let copies = std::mem::take(&mut s.copies);
     HAS_COPIES.store(false, Ordering::Release);
-    let had = s.bytes;
-    s.bytes = 0;
+    // Only the taken copies' bytes go: a copy still being read into upload
+    // memory outside the lock ([`go_up`]) stays counted until it is queued
+    // and taken, or given up ([`release_room`]).
+    let had: u64 = copies.iter().map(|c| c.len).sum();
+    s.bytes = s.bytes.saturating_sub(had);
     drop(g);
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);

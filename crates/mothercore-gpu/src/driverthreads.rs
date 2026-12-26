@@ -1,5 +1,5 @@
 //! The driver's background threads kept off the title's cores
-//! (`MOTHERCORE_DRIVER_THREADS`, opt-in).
+//! (`MOTHERCORE_DRIVER_THREADS`; on, `0` or `off` leaves them free).
 //!
 //! Ported from CoinTosser (`3d31dabeb2aaff032fe1d8b49998526d51326f27`,
 //! `crates/larp-gpu/src/driverthreads.rs`, GPL-3.0).
@@ -15,6 +15,14 @@
 //!
 //! The threads are the runtime's, made when there is work for them: looked
 //! for by name at the frame-rate lines of the log, among this process's.
+//!
+//! On since v0.4.3. Measured (2026-12-26, Ryzen 7 5800X3D, RTX 5080, a
+//! walk in the city at 2560x1440, v0.4.2, two interleaved rounds): 35.7
+//! and 36.4 fps with it against 34.4 and 34.0 without. Sampled the same
+//! day, the threads ran the driver's shader compiler for about 30 ms of
+//! processor time a frame in bursts through the first minute in the world
+//! as Series X, and hardly at all as Series S. Only the driver's threads
+//! are moved; with fewer than twelve processors nothing is.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -41,9 +49,9 @@ unsafe extern "system" {
 /// What `MOTHERCORE_DRIVER_THREADS` asks for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
-    /// Unset, `0` or anything else: the threads run where Windows puts them.
+    /// `0` or `off`: the threads run where Windows puts them.
     Free,
-    /// `1` or `on`: on the last core.
+    /// Unset, `1`, `on` or anything else: on the last core.
     Kept,
     /// `ab`: kept and free by turns of two frame-rate lines, for a
     /// measurement in one run.
@@ -52,9 +60,9 @@ enum Mode {
 
 fn mode_of(value: Option<&str>) -> Mode {
     match value.map(str::trim) {
-        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") => Mode::Kept,
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") => Mode::Free,
         Some(v) if v.eq_ignore_ascii_case("ab") => Mode::Turns,
-        _ => Mode::Free,
+        _ => Mode::Kept,
     }
 }
 
@@ -232,12 +240,12 @@ mod tests {
     use super::{Mode, background, last_core, look, mode_of};
 
     #[test]
-    fn the_switch_is_opt_in() {
+    fn the_switch_is_on_unless_it_says_off() {
         for (value, mode) in [
-            (None, Mode::Free),
-            (Some(""), Mode::Free),
+            (None, Mode::Kept),
+            (Some(""), Mode::Kept),
             (Some("0"), Mode::Free),
-            (Some("off"), Mode::Free),
+            (Some(" Off "), Mode::Free),
             (Some("1"), Mode::Kept),
             (Some(" On "), Mode::Kept),
             (Some("ab"), Mode::Turns),

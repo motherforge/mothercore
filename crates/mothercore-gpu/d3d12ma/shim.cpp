@@ -197,6 +197,65 @@ extern "C" HRESULT mothercore_d3d12ma_texture(Heaps* heaps, ID3D12Device* device
     return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
 }
 
+// A small texture of a title's own object: `asked` in barrier layout `layout` (the title's barriers
+// name layouts, so it is made as its committed form is, through ID3D12Device10), placed on 4 KiB in
+// the small textures' pool as `mothercore_d3d12ma_texture` places one; `bytes` is the piece's size.
+// S_FALSE, with no texture, for one that is not placed: it takes more than `SMALL_MOST` or the host
+// does not place it on 4 KiB, the device has no ID3D12Device10, or no heap has room and none may be
+// made (`grow`). The caller commits that one, as before.
+extern "C" HRESULT mothercore_d3d12ma_small_in_layout(Heaps* heaps, ID3D12Device* device,
+                                                    const D3D12_RESOURCE_DESC* asked, INT32 layout, BOOL grow,
+                                                    ID3D12Resource** texture, UINT64* bytes) {
+    *texture = nullptr;
+    *bytes = 0;
+#ifdef __ID3D12Device10_INTERFACE_DEFINED__
+    D3D12_RESOURCE_DESC desc = *asked;
+    D3D12_RESOURCE_ALLOCATION_INFO info = allocation_info(device, &desc);
+    if (info.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
+    if (!on_4k(device, &desc, &info)) return S_FALSE;
+    ID3D12Device10* device10 = nullptr;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&device10))) || !device10) return S_FALSE;
+    const D3D12MA::ALLOCATION_FLAGS strategy =
+        heaps->sized ? D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY : D3D12MA::ALLOCATION_FLAG_NONE;
+    D3D12MA::ALLOCATION_DESC in = {};
+    in.CustomPool = heaps->pools[2];
+    in.Flags = (D3D12MA::ALLOCATION_FLAGS)(strategy | (grow ? D3D12MA::ALLOCATION_FLAG_NONE
+                                                              : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE));
+    D3D12MA::Allocation* piece = nullptr;
+    if (FAILED(heaps->allocator->AllocateMemory(&in, &info, &piece)) || !piece) {
+        device10->Release();
+        return S_FALSE;
+    }
+    D3D12_RESOURCE_DESC1 desc1 = {};
+    desc1.Dimension = desc.Dimension;
+    desc1.Alignment = desc.Alignment;
+    desc1.Width = desc.Width;
+    desc1.Height = desc.Height;
+    desc1.DepthOrArraySize = desc.DepthOrArraySize;
+    desc1.MipLevels = desc.MipLevels;
+    desc1.Format = desc.Format;
+    desc1.SampleDesc = desc.SampleDesc;
+    desc1.Layout = desc.Layout;
+    desc1.Flags = desc.Flags;
+    HRESULT hr = device10->CreatePlacedResource2(piece->GetHeap(), piece->GetOffset(), &desc1,
+                                                 (D3D12_BARRIER_LAYOUT)layout, nullptr, 0, nullptr,
+                                                 IID_PPV_ARGS(texture));
+    if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
+    // The texture holds the piece now; where it does not, this gives the piece back.
+    piece->Release();
+    device10->Release();
+    if (FAILED(hr) && *texture) {
+        (*texture)->Release();
+        *texture = nullptr;
+    }
+    if (SUCCEEDED(hr)) *bytes = info.SizeInBytes;
+    return hr;
+#else
+    (void)heaps; (void)device; (void)asked; (void)layout; (void)grow;
+    return S_FALSE;
+#endif
+}
+
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
 // allocator's own counts; no pass over its heaps).
 extern "C" void mothercore_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {

@@ -23,6 +23,7 @@ mod mods;
 #[cfg(windows)]
 mod image_residency;
 mod nvprofile;
+mod phaseorder;
 mod pieces;
 mod poolfix;
 mod poolfull;

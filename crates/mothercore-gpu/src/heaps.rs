@@ -368,6 +368,74 @@ fn grow_heap(
     Some((heap, number, 0))
 }
 
+/// How many upload heaps are made before the title needs them and kept
+/// when they empty: `MOTHERCORE_UPLOAD_HEAPS_AHEAD=<n>` (0 to 8; 2 by
+/// default, 0 keeps the one spare of every kind and makes none ahead).
+///
+/// Upload memory is taken in bursts: a streaming burst or a scene change
+/// asks for more than the heaps in use hold, and the take that finds no
+/// room makes a heap there and then, on the title's thread, a driver call
+/// that maps [`heap_size`] of memory (tens of milliseconds, longer under
+/// memory pressure). With one spare, every burst past it paid that again,
+/// since the heaps it filled emptied and were released between bursts.
+/// The heaps made ahead cost their size in committed memory for the run.
+fn upload_heaps_kept() -> usize {
+    static KEPT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| {
+        let kept = std::env::var("MOTHERCORE_UPLOAD_HEAPS_AHEAD")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(2, |n| n.min(8));
+        tracing::info!(
+            kept,
+            mb = (kept as u64 * heap_size()) >> 20,
+            "placed buffers: upload heaps made ahead and kept when empty (MOTHERCORE_UPLOAD_HEAPS_AHEAD)"
+        );
+        kept
+    })
+}
+
+/// Makes the upload heaps of [`upload_heaps_kept`] on a thread of its own
+/// once the host device exists (`crate::device::create` calls this when the
+/// title makes its device; the thread waits for the host device another
+/// caller makes): a whole heap is taken as one piece, as many times as
+/// heaps are wanted, and the pieces are given back, which leaves the heaps
+/// empty and kept.
+pub(crate) fn prepare() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if cfg!(test) || upload_heaps_kept() == 0 {
+            return;
+        }
+        let spawned = std::thread::Builder::new().name("mothercore-heaps-ahead".into()).spawn(|| {
+            let until = Instant::now() + Duration::from_secs(120);
+            while crate::host::host_cell().get().is_none() {
+                if Instant::now() >= until {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let Some(host) = crate::host::host_if_initialized() else { return };
+            let began = Instant::now();
+            let taken: Vec<usize> = (0..upload_heaps_kept())
+                .map_while(|_| take(&host.device, Kind::Upload, heap_size()).map(|(_, number, _)| number))
+                .collect();
+            let made = taken.len();
+            for number in taken {
+                put_back(Kind::Upload as usize, number, 0, heap_size());
+            }
+            tracing::info!(
+                made,
+                ms = began.elapsed().as_millis() as u64,
+                "placed buffers: upload heaps made ahead of their first use"
+            );
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "placed buffers: no thread to make upload heaps ahead; made as they are needed");
+        }
+    });
+}
+
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
 fn give(kind: usize, heap: usize, at: u64, len: u64) {
     put_back(kind, heap, at, len);
@@ -398,8 +466,12 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         if h.empty() && (kind == Kind::Card as usize || kind == Kind::CardTiles as usize) {
             h.empty_since = Some(crate::host::now_ms());
         }
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        // One spare of each kind is kept empty; of upload heaps, as many
+        // as were made ahead ([`upload_heaps_kept`]).
+        let kept = if kind == Kind::Upload as usize { upload_heaps_kept().max(1) } else { 1 };
+        let others_empty =
+            || pool.heaps.iter().enumerate().filter(|(i, h)| *i != heap && h.as_ref().is_some_and(Heap::empty)).count();
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && others_empty() >= kept {
             pool.heaps[heap].take()
         } else {
             None

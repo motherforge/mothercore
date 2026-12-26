@@ -505,6 +505,27 @@ fn drain_held() {
     drain_held_with(emit_pix_op);
 }
 
+/// Set for the one drain of a present that passes unmet memory waits
+/// (`crate::gatebreak::present_forces`, off unless asked for), with
+/// `RELEASING` held, which every drain holds.
+static FORCING: AtomicBool = AtomicBool::new(false);
+
+/// Memory waits passed unmet by such drains, since the start.
+static FORCED: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a memory wait a present passed unmet, and says the total at the
+/// first and at each power of two.
+fn note_forced() {
+    let n = FORCED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::warn!(
+            waits_passed_unmet = n,
+            "GATE-BREAKING experiment: a present ran held submissions before the memory value they waited for \
+             (said at each doubling)"
+        );
+    }
+}
+
 fn drain_held_with(mut on_pix: impl FnMut(&Queue, PixOp)) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
@@ -528,9 +549,15 @@ fn drain_held_with(mut on_pix: impl FnMut(&Queue, PixOp)) {
                         break;
                     }
                     Some(Held::Value(wait)) => match value_met(wait) {
-                        None => {
+                        // (An unmet wait passes only in a present's forced
+                        // drain, `crate::gatebreak::present_forces`.)
+                        None if !FORCING.load(Ordering::Relaxed) => {
                             at_value = true;
                             break;
+                        }
+                        None => {
+                            note_forced();
+                            None
                         }
                         met => met,
                     },
@@ -680,10 +707,18 @@ fn release_held_at_present() {
     RECHECK.store(false, Ordering::SeqCst);
     drain_held();
     if !lock(&WAITING).is_empty() {
-        // Wait for in-flight GPU work to finish and satisfy any pending
-        // fence/memory waits.
-        crate::host::settle_now(crate::host::WHY_SYNC);
-        drain_held();
+        if crate::gatebreak::present_forces() {
+            // The experiment: what is held for a memory value runs now,
+            // the value unmet, and the card is not settled for it.
+            FORCING.store(true, Ordering::Relaxed);
+            drain_held();
+            FORCING.store(false, Ordering::Relaxed);
+        } else {
+            // Wait for in-flight GPU work to finish and satisfy any pending
+            // fence/memory waits.
+            crate::host::settle_now(crate::host::WHY_SYNC);
+            drain_held();
+        }
     }
     drop(guard);
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
@@ -1066,6 +1101,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
+    crate::fence::asked(fence, value);
     if !this.is_null() && crate::submitahead::busy() {
         let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
         crate::submitahead::push_signal(move || {

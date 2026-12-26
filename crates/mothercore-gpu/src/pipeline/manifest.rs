@@ -126,8 +126,20 @@ const RUNTIME_ONLY: [&str; 44] = [
     // The startup splash (`splash`), a window of its own.
     "MOTHERCORE_SPLASH",
 ];
-/// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["MOTHERCORE_PRELOAD_", "MOTHERCORE_LOG_"];
+/// Nor do those with these prefixes. (From the third on: the switches of
+/// how the title's workers are woken and its render phases ordered, its
+/// occluder rasteriser, the order of storage reads and where the driver's
+/// background threads run. None reaches a description, and an A/B of one
+/// threw the manifest away at every change.)
+const RUNTIME_ONLY_PREFIXES: [&str; 7] = [
+    "MOTHERCORE_PRELOAD_",
+    "MOTHERCORE_LOG_",
+    "MOTHERCORE_JOIN_WAKE",
+    "MOTHERCORE_PHASE_ORDER",
+    "MOTHERCORE_OCCLUSION",
+    "MOTHERCORE_DSTORAGE_RING_ORDER",
+    "MOTHERCORE_DRIVER_THREADS",
+];
 /// Nor do these folders and files, which say where mothercore keeps or finds
 /// things outside the title's pipelines: its data, the blobs' folder (which
 /// is in the identity as the folder itself), captures, the input script,

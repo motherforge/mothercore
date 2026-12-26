@@ -3860,6 +3860,12 @@ pub(crate) struct HostList {
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<std::sync::Arc<str>>>,
+    /// The addresses of the names in `pipelines` ([`HostList::used_pipeline`]):
+    /// a bind of a pipeline the list has bound before is one hashed word
+    /// looked up, not a walk of the set comparing names. `pipelines` keeps
+    /// each name alive, so an address stands for one name until both are
+    /// cleared together.
+    pipelines_seen: Mutex<std::collections::HashSet<usize>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -8814,6 +8820,7 @@ impl Host {
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
                 pipelines: Mutex::default(),
+                pipelines_seen: Mutex::default(),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
@@ -13106,6 +13113,7 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
+        self.pipelines_seen.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         // The host copies the submission's card copies named. They were let go only at the
@@ -13768,6 +13776,12 @@ impl HostList {
 
     /// Notes a pipeline the list binds (its shared name: no copy of the text).
     pub(crate) fn used_pipeline(&self, name: &std::sync::Arc<str>) {
+        // Every change of pipeline in a recording comes here, thousands of
+        // times a frame, nearly all for a pipeline the list has bound before.
+        let address = std::sync::Arc::as_ptr(name).cast::<u8>() as usize;
+        if !self.pipelines_seen.lock().unwrap_or_else(|e| e.into_inner()).insert(address) {
+            return;
+        }
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(&**name) {
             pipelines.insert(name.clone());
@@ -21061,6 +21075,7 @@ pub(crate) mod pix_test_support {
             behind: OnceLock::new(),
             leases: Mutex::new([None, None, None]),
             pipelines: Mutex::default(),
+            pipelines_seen: Mutex::default(),
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
             indirect_args: Mutex::default(),

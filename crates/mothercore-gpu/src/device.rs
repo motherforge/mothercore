@@ -153,6 +153,9 @@ pub extern "system" fn create(
     if *iid == LEVEL_IIDS[8] {
         NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    crate::indirect::prepare();
+    crate::heaps::prepare();
+    crate::gatebreak::announce();
     object::answer(object::DEVICE, iid, Some(device()), out)
 }
 

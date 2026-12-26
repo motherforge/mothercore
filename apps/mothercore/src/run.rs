@@ -352,6 +352,10 @@ pub fn run(
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
+    // SAFETY: the image is mapped and its threads have not started.
+    unsafe { mothercore_hle::joinwake::install(&hash, image.base()) };
+    // SAFETY: the same.
+    unsafe { mothercore_hle::occlusion::install(&hash, image.base()) };
     if mothercore_loader::enable_parachute_guard(&hash, image.base()) {
         tracing::info!("loader: parachute crash guard enabled");
     }

@@ -63,6 +63,15 @@ unsafe extern "C" {
         how: *mut u32,
         saved: *mut u64,
     ) -> HRESULT;
+    fn mothercore_d3d12ma_small_in_layout(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        desc: *const D3D12_RESOURCE_DESC,
+        layout: i32,
+        grow: i32,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+    ) -> HRESULT;
     fn mothercore_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn mothercore_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
@@ -232,6 +241,51 @@ pub(crate) fn texture(
         crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
     }
     crate::made::at("texture placed in a heap", bytes);
+    // SAFETY: a reference the call gave us.
+    Some(unsafe { ID3D12Resource::from_raw(texture) })
+}
+
+/// A small texture of a title's own object, of `desc` (the host's layout)
+/// in barrier layout `layout`, placed on 4 KiB in the small textures' heaps
+/// in place of a committed texture of its own
+/// (`crate::gatebreak::small_object_textures`, off unless asked for). `None`
+/// for one that is not placed, which the caller commits as before: it is
+/// not small, the host does not place it so, or no heap has room for it
+/// while none may be made.
+///
+/// A committed texture is a call into the graphics kernel, on the title
+/// thread that first uses the object; a piece of a heap that is there asks
+/// the kernel for nothing. **What differs:** a committed texture starts
+/// zeroed and a piece holds what the texture before it held, so a title
+/// that reads such a texture where it never wrote it reads other bytes.
+pub(crate) fn small_in_layout(
+    host: &crate::host::Host,
+    desc: *const D3D12_RESOURCE_DESC,
+    layout: i32,
+) -> Option<ID3D12Resource> {
+    let allocator = allocator(host)?;
+    let mut texture = std::ptr::null_mut();
+    let mut bytes = 0u64;
+    let grow = crate::cardmem::may_grow(block());
+    // SAFETY: the allocator and the device are live; `desc` is a whole
+    // description the caller holds; the out pointers are ours.
+    let made = unsafe {
+        mothercore_d3d12ma_small_in_layout(
+            allocator.0,
+            host.device.as_raw(),
+            desc,
+            layout,
+            grow.into(),
+            &mut texture,
+            &mut bytes,
+        )
+    };
+    if made.is_err() || texture.is_null() {
+        return None;
+    }
+    crate::cardmem::add(crate::cardmem::PLACED, 1);
+    crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
+    crate::made::at("small object texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
     Some(unsafe { ID3D12Resource::from_raw(texture) })
 }

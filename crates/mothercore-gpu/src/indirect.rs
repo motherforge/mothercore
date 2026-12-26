@@ -326,6 +326,43 @@ fn clamp() -> Option<&'static Clamp> {
         .as_ref()
 }
 
+/// Makes the clamp ahead of the title's first indirect call
+/// (`MOTHERCORE_CLAMP_AHEAD`, on by default): [`clamp`] compiles HLSL with
+/// the system's compiler and makes a pipeline, tens of milliseconds that
+/// the first recording thread to execute indirectly otherwise spends inside
+/// its recording, with every other recording thread that reaches an
+/// indirect call meanwhile waiting on the same cell. Called when the title
+/// makes its device (`crate::device::create`); the thread waits for the
+/// host device another caller makes and never makes it itself, so the
+/// device still comes from the thread it always came from.
+pub(crate) fn prepare() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if cfg!(test) || !crate::perf_flags::clamp_ahead() {
+            return;
+        }
+        let spawned = std::thread::Builder::new().name("mothercore-clamp".into()).spawn(|| {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while crate::host::host_cell().get().is_none() {
+                if std::time::Instant::now() >= until {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let began = std::time::Instant::now();
+            if clamp().is_some() {
+                tracing::info!(
+                    ms = format_args!("{:.1}", began.elapsed().as_secs_f64() * 1000.0),
+                    "indirect: the argument clamp is made, ahead of its first use"
+                );
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "indirect: no thread to make the argument clamp ahead; made at its first use");
+        }
+    });
+}
+
 /// The clamp's pipeline: one of our own that any run can make, for what
 /// the host says of itself in a pipeline's cached blob
 /// (`crate::pipeline::blobs`).

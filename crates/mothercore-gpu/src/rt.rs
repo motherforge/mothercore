@@ -1253,6 +1253,7 @@ fn ended(at: u64, gone: Option<Structure>) {
     }
     if gone.as_ref().is_some_and(|s| !s.top) {
         forget_deferred_omm(at);
+        paced::forget(at, at + 1);
         let mut retired = Vec::new();
         crate::rt_omm_bake::take_blas_omms(at, &mut retired);
         crate::rt_omm_bake::clear_blas_sources(at);
@@ -1282,6 +1283,7 @@ pub(crate) fn released(at: usize, len: usize) {
         return;
     }
     let (from, to) = (at as u64, at as u64 + len as u64);
+    paced::forget(from, to);
     let ended_here: Vec<(u64, Structure)> = {
         let mut m = map();
         let Some(m) = m.as_mut() else { return };
@@ -2330,10 +2332,201 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
                 });
                 remember_deferred_omm(&job, ranges);
             }
+            // The experiment (`crate::gatebreak::blas_triangles_a_frame`, off unless asked
+            // for): past the frame's triangles a rehydrate's build waits for a later frame.
+            if !job.top && paced::holds_back(&job) {
+                let copies = COPIES.with(|c| c.borrow_mut().split_off(copy_start));
+                paced::keep(job, copies);
+                continue;
+            }
             jobs.push(job);
         }
     }
     record(list, jobs, true);
+}
+
+/// The gate-breaking experiment of `crate::gatebreak::blas_triangles_a_frame` (G2; off unless
+/// asked for): a frame builds at most so many triangles of rehydrated bottom levels.
+///
+/// The title rehydrates the structures of what it streams in as it arrives, a whole batch in
+/// one call, and the host builds each in full; a district coming in is a frame with several
+/// hundred thousand triangles of builds in it. With the experiment the builds past the
+/// frame's triangles are held here, oldest first, and made on the next frames' lists
+/// ([`record`], before that call's own builds). **What it costs:** until its build is made a
+/// structure is not in the map, so the instances that name it are null in the top level
+/// (`INSTANCES`, counted in its misses): the object is missing from reflections and traced
+/// shadows for those frames.
+///
+/// A held build keeps its job as [`job`] read it and the host copies its geometry is read
+/// from, which keeps their addresses. It is made only while each range still has that same
+/// copy (`crate::shadow::find`); otherwise it is dropped and counted, and the structure stays
+/// unbuilt until the title rehydrates it again. A held build also ends with the title memory
+/// it names ([`released`], [`ended`]) and when a newer build of the same place comes.
+mod paced {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct Held {
+        job: Job,
+        copies: Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
+        triangles: u64,
+    }
+
+    struct Pace {
+        /// The frame `spent` counts for.
+        frame: u64,
+        /// Triangles of rehydrates admitted this frame.
+        spent: u64,
+        held: VecDeque<Held>,
+        /// Builds held back, made later, dropped (their memory went, or a newer build came),
+        /// lost (a copy of their geometry was no longer the one they were read with).
+        counts: [u64; 4],
+    }
+
+    static PACE: Mutex<Pace> = Mutex::new(Pace { frame: 0, spent: 0, held: VecDeque::new(), counts: [0; 4] });
+
+    fn pace() -> std::sync::MutexGuard<'static, Pace> {
+        PACE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a build of `triangles` goes into a frame that has `spent` already, of `most`:
+    /// the first of a frame always does (one larger than the whole budget is built alone).
+    pub(super) fn admits(spent: u64, triangles: u64, most: u64) -> bool {
+        spent == 0 || spent.saturating_add(triangles) <= most
+    }
+
+    /// The triangles the title asks a bottom level to be built of, by its descriptions'
+    /// counts (packed indices and quantised positions have no host address yet).
+    fn triangles(job: &Job) -> u64 {
+        job.geometries
+            .iter()
+            .map(|g| {
+                // SAFETY: triangle descriptions (`geometry` makes only those).
+                let t = unsafe { g.Anonymous.Triangles };
+                u64::from(if t.IndexFormat == DXGI_FORMAT_UNKNOWN { t.VertexCount } else { t.IndexCount } / 3)
+            })
+            .sum()
+    }
+
+    impl Pace {
+        fn turn(&mut self) {
+            let frame = crate::frame::current();
+            if frame != self.frame {
+                self.frame = frame;
+                self.spent = 0;
+            }
+        }
+    }
+
+    /// Whether `job`, a rehydrate's bottom level, waits for a later frame: builds held
+    /// already go first, and the frame's triangles are counted.
+    pub(super) fn holds_back(job: &Job) -> bool {
+        let Some(most) = crate::gatebreak::blas_triangles_a_frame() else { return false };
+        let triangles = triangles(job);
+        let mut p = pace();
+        p.turn();
+        if p.held.is_empty() && admits(p.spent, triangles, most) {
+            p.spent += triangles;
+            return false;
+        }
+        true
+    }
+
+    /// Holds `job` with the host copies it reads; a build held for the same place is
+    /// replaced.
+    pub(super) fn keep(job: Job, copies: Vec<(Arc<crate::shadow::Shadow>, u64, u64)>) {
+        let triangles = triangles(&job);
+        let mut p = pace();
+        let before = p.held.len();
+        p.held.retain(|h| h.job.dest != job.dest);
+        p.counts[2] += (before - p.held.len()) as u64;
+        p.held.push_back(Held { job, copies, triangles });
+        p.counts[0] += 1;
+        if p.counts[0].is_power_of_two() {
+            tracing::warn!(
+                held_back = p.counts[0],
+                made_later = p.counts[1],
+                dropped = p.counts[2],
+                lost = p.counts[3],
+                waiting = p.held.len(),
+                "GATE-BREAKING experiment: rehydrated bottom levels built on a later frame; what names them is \
+                 missing from the top level until then (said at each doubling)"
+            );
+        }
+    }
+
+    /// The held builds this frame's triangles allow, oldest first, their copies brought up
+    /// to date on `l` and sized again; one for a place among `superseded` (this call builds
+    /// there) is dropped.
+    pub(super) fn take(ready: &Ready, l: &HostList, superseded: &[u64]) -> Vec<Job> {
+        let Some(most) = crate::gatebreak::blas_triangles_a_frame() else { return Vec::new() };
+        let due: Vec<Held> = {
+            let mut p = pace();
+            if p.held.is_empty() {
+                return Vec::new();
+            }
+            p.turn();
+            let mut due = Vec::new();
+            while let Some(first) = p.held.front() {
+                if superseded.contains(&first.job.dest) {
+                    p.held.pop_front();
+                    p.counts[2] += 1;
+                    continue;
+                }
+                if !admits(p.spent, first.triangles, most) {
+                    break;
+                }
+                p.spent += first.triangles;
+                due.extend(p.held.pop_front());
+            }
+            due
+        };
+        let mut jobs = Vec::with_capacity(due.len());
+        let mut lost = 0u64;
+        for Held { mut job, copies, .. } in due {
+            let same = copies.iter().all(|(copy, at, len)| {
+                crate::shadow::find(*at, *len).is_some_and(|now| Arc::ptr_eq(&now, copy) && now.left(*at) >= *len)
+            });
+            if !same {
+                lost += 1;
+                continue;
+            }
+            for (copy, at, len) in &copies {
+                copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
+            }
+            size_job(ready, &mut job);
+            jobs.push(job);
+        }
+        let mut p = pace();
+        p.counts[1] += jobs.len() as u64;
+        p.counts[3] += lost;
+        jobs
+    }
+
+    /// The title's memory `[from, to)` went: the builds held for places in it end.
+    pub(super) fn forget(from: u64, to: u64) {
+        if crate::gatebreak::blas_triangles_a_frame().is_none() {
+            return;
+        }
+        let mut p = pace();
+        let before = p.held.len();
+        p.held.retain(|h| !(from..to).contains(&h.job.dest));
+        p.counts[2] += (before - p.held.len()) as u64;
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn a_frame_takes_builds_up_to_its_triangles_and_always_its_first() {
+            // The first of a frame, whatever its size.
+            assert!(super::admits(0, 5_000_000, 120_000));
+            assert!(super::admits(0, 0, 120_000));
+            // Up to the budget, not past it.
+            assert!(super::admits(100_000, 20_000, 120_000));
+            assert!(!super::admits(100_000, 20_001, 120_000));
+            assert!(!super::admits(1, u64::MAX, 120_000));
+        }
+    }
 }
 
 /// In place of the DLL's `CopyRaytracingAccelerationStructure(list, dest, source, mode)`: a
@@ -2887,6 +3080,17 @@ fn host_inputs(
     geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
     instances: u64,
 ) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    // The experiment (`crate::gatebreak::tlas_fast_build`, off unless asked
+    // for): a top level is built for build speed, whatever the title asked.
+    // The switch is read once, so a structure's prebuild, build and updates
+    // all carry the same flags, as D3D12 requires of an update.
+    let flags = if top && crate::gatebreak::tlas_fast_build() {
+        const PREFER_FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        const PREFER_FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        (flags & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD
+    } else {
+        flags
+    };
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: if top {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
@@ -3189,6 +3393,15 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
         let mut passes = false;
+        // The experiment's builds held back on earlier frames (`paced`), as many as this
+        // frame's triangles allow, before this call's own: a top level of this call sees them.
+        if crate::gatebreak::blas_triangles_a_frame().is_some() {
+            let here: Vec<u64> = jobs.iter().filter(|j| !j.top).map(|j| j.dest).collect();
+            let due = paced::take(ready, l, &here);
+            if !due.is_empty() {
+                passes |= record_jobs(ready, l, state, due, true);
+            }
+        }
         if !rehydrate
             && mothercore_shader::emit::rt_omm_bake_enabled()
             && crate::rt_hw::tier_1_2_supported(&ready.device)

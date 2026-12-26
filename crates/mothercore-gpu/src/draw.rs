@@ -1894,6 +1894,68 @@ impl<'a> HeapPass<'a> {
 /// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
 /// for the run, and a recycled `HostHeap` address would reuse stale passes,
 /// slots, spans and copies — the stale state is the worse half of the bug.
+/// The slots from which a pass of [`Draw::heap_buffers`] looks on several
+/// threads ([`heap_looks`]): below it the threads cost more than they save
+/// (a pass that follows the events looks at a few hundred).
+const HEAP_PASS_PARALLEL_FROM: usize = 4096;
+
+/// What a pass finds at one slot of the heap: `None` for a slot the pass
+/// leaves as it knew it (freed while it held a buffer view and held back
+/// from the title's pool, `HostHeap::buffer_slot_returning`), else the
+/// slot's host view made from the title's record at `handle` and what it
+/// reads ([`Picked`]), `None` where it shows no buffer.
+fn heap_look(host: &crate::descriptor::host::HostHeap, index: u32, handle: Option<u64>) -> Option<Option<Picked>> {
+    if host.buffer_slot_held(index) {
+        return None;
+    }
+    let view = handle.and_then(|handle| host.mirror(index, handle, true));
+    Some(match (&view, handle) {
+        (Some(view), Some(handle)) => crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
+            let copy = found.map(|((shadow, address, len), _)| (shadow.shared(), address, address + len));
+            Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
+        }),
+        _ => None,
+    })
+}
+
+/// [`heap_look`] of every one of `slots` (with its handle), in their order, on up to four
+/// threads (this one among them; `MOTHERCORE_HEAP_PASS_PARALLEL`, on by
+/// default). Each look is of a slot of its own: the host makes a slot from
+/// its record under that slot's own key (`HostHeap::make_from`), the views
+/// of different slots are different descriptors of the heap, and the host
+/// copies are found as the threads that record lists find them, several at
+/// once. Nothing is kept by the threads: the caller, which holds the pass,
+/// keeps what they return. A thread that cannot be made leaves its share to
+/// this one.
+fn heap_looks(host: &crate::descriptor::host::HostHeap, slots: &[(u32, Option<u64>)]) -> Vec<Option<Option<Picked>>> {
+    let _zone = mothercore_tracy::zone!("draw: heap buffer views pass, on several threads");
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4);
+    let share = slots.len().div_ceil(threads).max(1);
+    let look =
+        |part: &[(u32, Option<u64>)]| part.iter().map(|&(index, handle)| heap_look(host, index, handle)).collect::<Vec<_>>();
+    std::thread::scope(|scope| {
+        let mut parts = slots.chunks(share);
+        let own = parts.next().unwrap_or(&[]);
+        let others: Vec<_> = parts
+            .map(|part| {
+                let spawned =
+                    std::thread::Builder::new().name("mothercore-heap-pass".into()).spawn_scoped(scope, move || look(part));
+                (part, spawned.ok())
+            })
+            .collect();
+        let mut looked = look(own);
+        looked.reserve(slots.len() - own.len());
+        for (part, thread) in others {
+            match thread.map(|t| t.join()) {
+                Some(Ok(found)) => looked.extend(found),
+                Some(Err(panic)) => std::panic::resume_unwind(panic),
+                None => looked.extend(look(part)),
+            }
+        }
+        looked
+    })
+}
+
 static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
     std::sync::Mutex::new(None);
 
@@ -4279,7 +4341,34 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
-        for (n, &index) in slots.iter().enumerate() {
+        // A large pass (a heap's first, or one after more changes than the
+        // logs keep: all 83,000 slots, 0.1 s at best on one thread) looks at
+        // its slots on several threads ([`heap_looks`]); what they find is
+        // kept here, in slot order, as the loop below keeps it. Not in a
+        // diagnostics build, whose sweep checks each look as it is made.
+        let parallel = cfg!(not(feature = "diagnostics"))
+            && slots.len() >= HEAP_PASS_PARALLEL_FROM
+            && crate::perf_flags::heap_pass_parallel();
+        if parallel {
+            // (The title's handles here: its heap object is this thread's to read.)
+            let asked: Vec<(u32, Option<u64>)> = slots.iter().map(|&index| (index, heap.handle(index))).collect();
+            for (&index, looked) in slots.iter().zip(heap_looks(host, &asked)) {
+                if let Some(now) = looked {
+                    picks.update(index, now);
+                }
+            }
+            if alive && let Some(why) = crate::descriptor::host::device_removed() {
+                GONE.store(true, Ordering::Relaxed);
+                tracing::error!(
+                    why,
+                    slots = slots.len(),
+                    "host device: removed while buffer views of the heap were made (on several threads; \
+                     MOTHERCORE_HEAP_PASS_PARALLEL=0 names the view)"
+                );
+                crate::host::log_removal_context();
+            }
+        }
+        for (n, &index) in slots.iter().enumerate().filter(|_| !parallel) {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.

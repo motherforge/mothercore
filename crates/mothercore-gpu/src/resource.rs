@@ -2475,6 +2475,11 @@ fn host_texture(
     };
     let pooled = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    let small_object = in_pool.is_none()
+        && clear_value.is_none()
+        && d.flags & (TARGET | DEPTH | UNORDERED) == 0
+        && d.sample_count <= 1
+        && crate::gatebreak::small_object_textures();
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
@@ -2516,6 +2521,15 @@ fn host_texture(
                     });
                 }
             }
+        }
+        // The experiment (`crate::gatebreak::small_object_textures`, off unless asked for): a
+        // small texture nothing but copies and uploads write is a piece of a heap that stays.
+        if small_object
+            && formats.is_empty()
+            && let Some(t) = crate::texheap::small_in_layout(host, &plain, state as i32)
+        {
+            pooled.set(true);
+            return Ok(Some(t));
         }
         let _zone = mothercore_tracy::zone!("host texture: CreateCommittedResource3");
         // SAFETY: a description of the host's layout, a clear value of the

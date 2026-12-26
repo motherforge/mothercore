@@ -7,7 +7,8 @@
 //! Submitted requests of every queue run on one pool of workers, as the
 //! console's hardware runs them: in parallel, started in queue order,
 //! queues served by weighted round robin over their priorities (about 10x
-//! per level, counted in bytes), with at most the staging buffer's worth of
+//! per level, counted in bytes; the real-time ones in the order they were
+//! submitted, [`ring_in_order`]), with at most the staging buffer's worth of
 //! compressed source in flight. Each request reads its source (a file or
 //! memory), inflates zlib data and/or unpacks BCPack data, and writes the
 //! destination, an address (a request whose destination is physical pages
@@ -27,7 +28,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use mothercore_formats::bcpack::{self, Tables};
@@ -181,10 +182,9 @@ extern "system" fn create_status_array(
         iid = iid_text(iid),
         "dstorage: status array"
     );
-    let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries },
+        StatusArray::new(capacity as usize, ring_in_order()),
     );
     put(out, array)
 }
@@ -431,6 +431,63 @@ static FILE_VTABLE: Methods<8> = Methods([
 
 struct StatusArray {
     entries: Box<[AtomicI32]>,
+    /// One stamp an entry, from a counter all arrays share: odd from the
+    /// moment the entry is enqueued, even from the first time the title asks
+    /// for it after that and hears it is pending ([`Lanes::waited_for`]).
+    /// Empty without [`ring_in_order`].
+    stamps: Box<[AtomicU64]>,
+}
+
+impl StatusArray {
+    fn new(capacity: usize, stamped: bool) -> Self {
+        StatusArray {
+            entries: (0..capacity).map(|_| AtomicI32::new(S_OK)).collect(),
+            stamps: (0..if stamped { capacity } else { 0 }).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    /// The next stamp: even, and above every one before it.
+    fn stamp() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(2);
+        NEXT.fetch_add(2, Ordering::Relaxed)
+    }
+
+    /// Entry `index` is pending from now on. False past the array's end.
+    fn enqueued(&self, index: usize) -> bool {
+        let Some(entry) = self.entries.get(index) else {
+            return false;
+        };
+        if let Some(stamp) = self.stamps.get(index) {
+            stamp.store(Self::stamp() | 1, Ordering::Release);
+        }
+        entry.store(E_PENDING, Ordering::Release);
+        true
+    }
+
+    fn result(&self, index: usize) -> HRESULT {
+        let Some(entry) = self.entries.get(index) else {
+            return E_INVALIDARG;
+        };
+        // The stamp first: it is then the one of the enqueue this result
+        // belongs to, or of an earlier one, which `asked` tells apart.
+        let stamp = self.stamps.get(index).map(|s| s.load(Ordering::Acquire));
+        let result = entry.load(Ordering::Acquire);
+        if result == E_PENDING
+            && let Some(stamp) = stamp
+        {
+            self.asked(index, stamp);
+        }
+        result
+    }
+
+    /// The title heard that entry `index` is pending when its stamp was
+    /// `seen`. Kept the first time only, and not for an entry that was
+    /// written and enqueued again in between.
+    fn asked(&self, index: usize, seen: u64) {
+        if seen & 1 != 0 {
+            let _ = self.stamps[index].compare_exchange(seen, Self::stamp(), Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -439,10 +496,7 @@ type Array = *mut Instance<StatusArray>;
 /// failure, or success.
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
-    let entries = &unsafe { &*this }.state.entries;
-    entries
-        .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+    unsafe { &*this }.state.result(index as usize)
 }
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
@@ -498,6 +552,24 @@ const STAGING: u64 = 32 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
+/// The class of the real-time queues. The title has one for each of the 16
+/// places of its streaming ring, which it takes results from in the order
+/// it filled them, and one for the package reads it blocks on.
+const REALTIME: usize = 3;
+/// How many real-time reads the title waits for may start in a row ahead of
+/// the oldest real-time read ([`Lanes::waited_for`]).
+const MOST_AHEAD: usize = 3;
+
+/// Whether real-time reads start in the order they were submitted
+/// (`MOTHERCORE_DSTORAGE_RING_ORDER`, on unless `0`). Off, the real-time
+/// queues take turns by the bytes each has started, like every other class:
+/// the places of the streaming ring filled last then finish before the one
+/// the title is waiting at, and it can refill none of them until that one
+/// is done.
+fn ring_in_order() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MOTHERCORE_DSTORAGE_RING_ORDER").map_or(true, |v| !matches!(v.trim(), "0" | "off")))
+}
 
 #[derive(Clone, Copy)]
 struct BlockedWinner {
@@ -519,6 +591,10 @@ struct Lanes {
     starved: bool,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
     blocked: Option<BlockedWinner>,
+    /// [`ring_in_order`], and how many real-time reads in a row started ahead
+    /// of the oldest one ([`MOST_AHEAD`]).
+    ring_in_order: bool,
+    ahead: usize,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -630,6 +706,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staging: staging_override().unwrap_or(STAGING),
                     starved: false,
                     blocked: None,
+                    ring_in_order: ring_in_order(),
+                    ahead: 0,
                     clock: [0; PRIORITY_CLASSES],
                     now: 0,
                     lane_now: [0; PRIORITY_CLASSES],
@@ -657,7 +735,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         scheduler.workers_started.store(started, Ordering::Release);
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, ring_in_order = ring_in_order(), "dstorage: workers (MOTHERCORE_DSTORAGE_RING_ORDER)");
         #[cfg(feature = "diagnostics")]
         mothercore_gpu::on_report(stats::report);
     });
@@ -764,8 +842,31 @@ fn work(scheduler: &'static Scheduler) {
 }
 
 impl Lanes {
+    /// A real-time lane other than `oldest` whose next read the title waits
+    /// for: the read comes before a status entry the title was told is
+    /// pending, and fits the staging buffer. Of several, the one asked for
+    /// first. (The title asks only for the ring place it is at, which is the
+    /// oldest, so in practice this is a package read that would otherwise
+    /// stand behind the whole ring.)
+    fn waited_for(&self, oldest: u64, fits: impl Fn(u64) -> bool) -> Option<u64> {
+        self.lanes
+            .iter()
+            .filter_map(|(&id, l)| {
+                let (seq, request, ..) = l.reads.front()?;
+                let (until, status) = l.statuses.front()?;
+                if l.class != REALTIME || id == oldest || seq >= until || !fits(staging_bytes(request)) {
+                    return None;
+                }
+                Some((status.asked()?, id))
+            })
+            .min()
+            .map(|(_, id)| id)
+    }
+
     /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
+    /// its lane that has started the fewest bytes (among real-time lanes the
+    /// one submitted first, or, [`MOST_AHEAD`] times in a row at most, one
+    /// the title waits for: [`ring_in_order`]), if the staging buffer
     /// has room for it (or nothing else holds any). If the winning lane's
     /// front request exceeds remaining staging, allows up to `MAX_HOL_BYPASS`
     /// smaller front requests from other lanes to bypass, then pauses bypasses
@@ -786,7 +887,11 @@ impl Lanes {
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
-        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
+        let in_order = self.ring_in_order;
+        let key = |l: &Lane, seq: u64| {
+            let started = if in_order && l.class == REALTIME { 0 } else { l.clock };
+            (clock[l.class], l.class, started, seq)
+        };
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
         let (_, winner_id, winner_seq, winner_staging) = self
@@ -799,10 +904,16 @@ impl Lanes {
             .min_by_key(|&(k, _, _, _)| k)?;
 
         let id = if fits(winner_staging) {
-            if self.blocked.is_some_and(|b| b.seq == winner_seq) {
-                self.blocked = None;
+            // A read that had to wait for staging space goes now, whatever
+            // else is waited for.
+            let waited = self.blocked.take_if(|b| b.seq == winner_seq).is_some();
+            if in_order && self.lanes.get(&winner_id)?.class == REALTIME {
+                let first = (!waited && self.ahead < MOST_AHEAD).then(|| self.waited_for(winner_id, fits)).flatten();
+                self.ahead = if first.is_some() { self.ahead + 1 } else { 0 };
+                first.unwrap_or(winner_id)
+            } else {
+                winner_id
             }
-            winner_id
         } else {
             // Preserve accumulated bypasses if another blocked leader takes
             // over while `staged > 0` so alternating leaders cannot starve.
@@ -1148,9 +1259,21 @@ impl Drop for Status {
 }
 
 impl Status {
+    fn state(&self) -> &StatusArray {
+        // SAFETY: we hold a reference.
+        &unsafe { &*self.array }.state
+    }
+
     fn entry(&self) -> &AtomicI32 {
-        // SAFETY: we hold a reference; the index was checked when enqueued.
-        &unsafe { &*self.array }.state.entries[self.index as usize]
+        // The index was checked when enqueued.
+        &self.state().entries[self.index as usize]
+    }
+
+    /// The stamp of the title's first question about this entry since it
+    /// was enqueued ([`StatusArray::stamps`]); none before that question.
+    fn asked(&self) -> Option<u64> {
+        let stamp = self.state().stamps.get(self.index as usize)?.load(Ordering::Relaxed);
+        (stamp & 1 == 0).then_some(stamp)
     }
 }
 
@@ -1167,14 +1290,13 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     // SAFETY: the title passes an array we created (null tolerated).
-    let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {
+    let Some(state) = (unsafe { array.as_ref() }).map(|a| &a.state) else {
         return;
     };
-    let Some(entry) = entries.get(index as usize) else {
+    if !state.enqueued(index as usize) {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
-    };
-    entry.store(E_PENDING, Ordering::Release);
+    }
     add_ref_instance(array);
     queue(
         this,
@@ -2074,6 +2196,8 @@ mod queue_tests {
             staging,
             starved: false,
             blocked: None,
+            ring_in_order: false,
+            ahead: 0,
             clock: [0; PRIORITY_CLASSES],
             now: 0,
             lane_now: [0; PRIORITY_CLASSES],
@@ -2197,6 +2321,174 @@ mod queue_tests {
             .unsubmitted
             .push(Command::Read(QueuedRequest::new(test_req(source_size, 0)), None));
         lanes.submit(id);
+    }
+
+    /// A status entry behind what lane `id` holds, in an array of its own.
+    /// What comes back stands for the title's own hold on that array.
+    fn push_status(lanes: &mut Lanes, id: u64) -> Status {
+        let state = StatusArray::new(1, lanes.ring_in_order);
+        assert!(state.enqueued(0));
+        let array: Array = Instance::create(Object::new("dstorage status array", &STATUS_VTABLE), state).cast();
+        let held = Status { array, index: 0, submitted: Stamp::now() };
+        add_ref_instance(array);
+        let queued = Status { array, index: 0, submitted: Stamp::now() };
+        lanes.lanes.get_mut(&id).unwrap().unsubmitted.push(Command::Status(queued));
+        lanes.submit(id);
+        held
+    }
+
+    /// Starts and finishes `n` reads, and says which lanes they came from.
+    fn run_reads(lanes: &mut Lanes, n: usize) -> Vec<u64> {
+        (0..n)
+            .map(|_| {
+                let job = lanes.start().expect("a read to start");
+                lanes.finish(&job, Ok(()));
+                job.lane
+            })
+            .collect()
+    }
+
+    /// Two real-time lanes: a read in lane 1, then `reads` reads and a
+    /// status entry in lane 2.
+    fn two_ring_lanes(in_order: bool, reads: usize) -> (Lanes, Status) {
+        let mut lanes = test_lanes(STAGING);
+        lanes.ring_in_order = in_order;
+        for id in [1, 2] {
+            lanes.lanes.insert(id, Lane::new(2, 128));
+        }
+        push_read(&mut lanes, 1, 32);
+        for _ in 0..reads {
+            push_read(&mut lanes, 2, 32);
+        }
+        let status = push_status(&mut lanes, 2);
+        (lanes, status)
+    }
+
+    #[test]
+    fn real_time_reads_start_in_submission_order_and_other_classes_take_turns() {
+        for (in_order, expected) in [(true, [1, 1, 1, 2]), (false, [2, 1, 1, 1])] {
+            let mut lanes = test_lanes(STAGING);
+            lanes.ring_in_order = in_order;
+            for id in [1, 2] {
+                lanes.lanes.insert(id, Lane::new(2, 8));
+            }
+            for _ in 0..4 {
+                push_read(&mut lanes, 1, 64);
+            }
+            // The next place of the ring is filled after the first started.
+            assert_eq!(run_reads(&mut lanes, 1), [1]);
+            push_read(&mut lanes, 2, 16);
+            assert_eq!(run_reads(&mut lanes, 4), expected, "in order {in_order}");
+        }
+        let mut lanes = test_lanes(STAGING);
+        lanes.ring_in_order = true;
+        for id in [1, 2] {
+            lanes.lanes.insert(id, Lane::new(1, 8));
+        }
+        for id in [1, 1, 2, 2] {
+            push_read(&mut lanes, id, 64);
+        }
+        assert_eq!(run_reads(&mut lanes, 4), [1, 2, 1, 2]);
+    }
+
+    #[test]
+    fn a_real_time_read_the_title_asked_about_starts_before_the_oldest() {
+        for (in_order, asks, reads, expected) in
+            [(false, true, 1, 1), (true, false, 1, 1), (true, true, 1, 2), (true, true, 40, 2)]
+        {
+            let (mut lanes, status) = two_ring_lanes(in_order, reads);
+            assert_eq!(status.asked(), None);
+            if asks {
+                assert!(!is_complete(status.array, 0));
+            }
+            assert_eq!(run_reads(&mut lanes, 1), [expected], "in order {in_order}, asks {asks}, {reads} reads");
+        }
+        // A read of another class whose turn it is still goes first.
+        for class in 0..REALTIME {
+            let (mut lanes, status) = two_ring_lanes(true, 1);
+            lanes.lanes.get_mut(&1).unwrap().class = class;
+            assert!(!is_complete(status.array, 0));
+            assert_eq!(run_reads(&mut lanes, 1), [1]);
+        }
+        // Of two entries asked about, the first asked about wins; a read
+        // behind its lane's status entry is not waited for.
+        let (mut lanes, status) = two_ring_lanes(true, 2);
+        push_read(&mut lanes, 2, 32);
+        lanes.lanes.insert(3, Lane::new(2, 8));
+        push_read(&mut lanes, 3, 32);
+        let other = push_status(&mut lanes, 3);
+        for status in [&other, &status] {
+            assert_eq!(status_result(status.array, 0), E_PENDING);
+        }
+        assert_eq!(run_reads(&mut lanes, 1), [3]);
+        assert_eq!(status_result(other.array, 0), S_OK);
+        assert_eq!(run_reads(&mut lanes, 2), [2, 2]);
+        assert_eq!(status_result(status.array, 0), S_OK);
+        assert_eq!(run_reads(&mut lanes, 2), [1, 2]);
+    }
+
+    #[test]
+    fn the_oldest_real_time_read_starts_after_three_that_went_ahead() {
+        let (mut lanes, status) = two_ring_lanes(true, 8);
+        assert!(!is_complete(status.array, 0));
+        assert_eq!(run_reads(&mut lanes, 5), [2, 2, 2, 1, 2]);
+        // Turns of another class in between do not reset the count.
+        let (mut lanes, status) = two_ring_lanes(true, 8);
+        assert!(!is_complete(status.array, 0));
+        lanes.lanes.insert(3, Lane::new(1, 8));
+        // 30 ticks each, a little under the 32 of a real-time read.
+        for _ in 0..4 {
+            push_read(&mut lanes, 3, 3);
+        }
+        assert_eq!(run_reads(&mut lanes, 8), [3, 2, 3, 2, 3, 2, 3, 1]);
+    }
+
+    #[test]
+    fn a_read_waited_for_does_not_take_staging_space_from_one_that_waited_for_it() {
+        for (sizes, expected) in [([64, 16, 16], 2), ([16, 16, 64], 1)] {
+            let mut lanes = test_lanes(64);
+            lanes.ring_in_order = true;
+            lanes.staged = 32;
+            for (id, size) in [1, 2, 3].into_iter().zip(sizes) {
+                lanes.lanes.insert(id, Lane::new(2, 8));
+                push_read(&mut lanes, id, size);
+            }
+            let status = push_status(&mut lanes, 3);
+            assert!(!is_complete(status.array, 0));
+            let job = lanes.start().unwrap();
+            assert_eq!((job.lane, lanes.staged, lanes.ahead), (expected, 48, 0));
+            if expected == 2 {
+                // The oldest stood for space, so it starts once it fits.
+                assert_eq!(lanes.blocked.map(|b| (b.lane, b.bypasses)), Some((1, 1)));
+                lanes.staged = 0;
+                assert_eq!(run_reads(&mut lanes, 1), [1]);
+                assert!(lanes.blocked.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_status_entry_is_stamped_as_asked_about_once_for_each_enqueue() {
+        let state = StatusArray::new(1, true);
+        let stamp = || state.stamps[0].load(Ordering::Relaxed);
+        assert_eq!((state.result(0), state.result(1), stamp()), (S_OK, E_INVALIDARG, 0));
+        assert!(!state.enqueued(1) && state.enqueued(0));
+        let first = stamp();
+        assert_eq!((state.result(0), first & 1), (E_PENDING, 1));
+        let noted = stamp();
+        assert!(noted & 1 == 0 && noted > first);
+        assert_eq!((state.result(0), stamp()), (E_PENDING, noted));
+        // A question answered from the first enqueue, after a second one.
+        assert!(state.enqueued(0));
+        let second = stamp();
+        state.asked(0, first);
+        assert_eq!(stamp(), second);
+        state.entries[0].store(END_OF_FILE, Ordering::Release);
+        assert_eq!((state.result(0), stamp()), (END_OF_FILE, second));
+        // With the switch off there are no stamps at all.
+        let off = StatusArray::new(1, false);
+        assert!(off.stamps.is_empty() && off.enqueued(0));
+        assert_eq!(off.result(0), E_PENDING);
     }
 
     #[test]
