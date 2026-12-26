@@ -204,7 +204,7 @@ pub const LUNA: Theme = Theme {
 };
 
 thread_local! {
-    static CURRENT: RefCell<Theme> = const { RefCell::new(MIDNIGHT) };
+    static CURRENT: RefCell<Theme> = const { RefCell::new(MOTHERCORE) };
 }
 
 /// The scheme this frame is drawn in.
@@ -213,19 +213,19 @@ pub fn current() -> Theme {
 }
 
 /// Makes `theme` the scheme: an id or display name from [`catalogue`]; an unknown name falls back
-/// to Midnight.
+/// to Mothercore.
 pub fn set(theme: &str) {
     let found = catalogue()
         .iter()
         .find(|e| e.id.eq_ignore_ascii_case(theme.trim()) || e.name.eq_ignore_ascii_case(theme.trim()))
         .map(|e| e.theme)
-        .unwrap_or(MIDNIGHT);
+        .unwrap_or(MOTHERCORE);
     CURRENT.with(|c| *c.borrow_mut() = found);
 }
 
 /// The default theme id.
 pub fn default_id() -> &'static str {
-    "midnight"
+    "mothercore"
 }
 
 fn embedded() -> [(&'static str, &'static str); 4] {

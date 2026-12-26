@@ -2669,8 +2669,8 @@ fn progress() {
 fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 48;
-    const CORAL: [u8; 3] = [242, 108, 91];
-    const CYAN: [u8; 3] = [56, 232, 255];
+    const BLUE: [u8; 3] = [56, 189, 248];
+    const BLUE_BRIGHT: [u8; 3] = [96, 212, 255];
     let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
     let title = mothercore_core::i18n::text(key);
     // Both counters are sampled independently as new jobs enter the queue.
@@ -2689,11 +2689,11 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
                 band: Band::Plain,
                 spans: vec![
                     Span { column: 0, text: title.into(), tone: Tone::Text },
-                    Span { column: COLUMNS.saturating_sub(count_w), text: count, tone: Tone::Rgb(CYAN) },
+                    Span { column: COLUMNS.saturating_sub(count_w), text: count, tone: Tone::Rgb(BLUE_BRIGHT) },
                 ],
             },
             Row {
-                band: Band::Meter { parts: vec![(filled - tip, CORAL), (tip, CYAN)], mark: None, thick: 6 },
+                band: Band::Meter { parts: vec![(filled - tip, BLUE), (tip, BLUE_BRIGHT)], mark: None, thick: 6 },
                 spans: Vec::new(),
             },
         ],

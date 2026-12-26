@@ -1535,6 +1535,10 @@ trait Backend {
         self.round_rect(l.x(-1.0), l.y(-1.0), l.x(REF_W + 1.0), l.y(REF_H + 1.0), l.s(15.0), CARD_LINE, 0.55);
         self.round_rect(l.x(0.0), l.y(0.0), l.x(REF_W), l.y(REF_H), l.s(13.5), CARD_BG, alpha);
         self.round_rect(l.x(2.0), l.y(2.0), l.x(REF_W - 2.0), l.y(REF_H - 2.0), l.s(12.0), CARD_BG2, 0.30);
+        // Mothercore blue top accent bar.
+        let split = l.x(REF_W * 0.68);
+        self.line(l.x(14.0), l.y(2.0), split, l.y(2.0), l.s(2.6), (56, 189, 248), 0.95);
+        self.line(split, l.y(2.0), l.x(REF_W - 14.0), l.y(2.0), l.s(2.6), (96, 212, 255), 0.95);
     }
     /// The ground of the help column.
     fn help_ground(&mut self, _l: &CardLayout) {}

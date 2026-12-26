@@ -83,8 +83,8 @@ const EDGE: COLORREF = rgb(38, 57, 80);
 const SLOT: COLORREF = rgb(26, 40, 58);
 const TEXT: COLORREF = rgb(236, 243, 250);
 const SUB: COLORREF = rgb(144, 168, 192);
-const ACCENT: COLORREF = rgb(242, 108, 91);
-const CYAN: COLORREF = rgb(56, 232, 255);
+const ACCENT: COLORREF = rgb(56, 189, 248);
+const CYAN: COLORREF = rgb(96, 212, 255);
 
 /// Closes the splash when dropped: `run` holds it, so an error that ends the start ends it too.
 #[must_use]
