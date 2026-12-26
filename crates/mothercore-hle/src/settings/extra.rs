@@ -245,7 +245,7 @@ pub(super) fn live_now(o: &Start) -> bool {
         Store::VehicleAutoCenter => crate::vehicle::auto_center_hook_active(),
         Store::Sensitivity | Store::InvertY | Store::WheelInvert => true,
         // The overlay style is painted anew at once ([`mothercore_gpu::overlay::perf::set_style`]).
-        Store::Settings => o.key == "overlay_style",
+        Store::Settings => matches!(o.key, "overlay_style" | "perf_overlay"),
         Store::Menu => matches!(
             o.key,
             "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
@@ -515,8 +515,15 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         // Keep explicit shared values in settings.ini so the launcher sees F10 changes even
         // when the choice is returned to its default first value.
         super::set_file_value(s, o.key, Some(value));
+        use mothercore_gpu::overlay::perf::{self, Size, Style};
         if o.key == "overlay_style" {
-            mothercore_gpu::overlay::perf::set_style(mothercore_gpu::overlay::perf::Style::of(value));
+            perf::set_style(Style::of(value));
+            // F9 may have temporarily selected the one-line HUD. Show the chosen layout now.
+            if perf::size() != Size::Off {
+                perf::set_size(Size::Medium);
+            }
+        } else if o.key == "perf_overlay" {
+            perf::set_size(if value == "1" { Size::Medium } else { Size::Off });
         }
         let note = if live_now(o) {
             String::new()

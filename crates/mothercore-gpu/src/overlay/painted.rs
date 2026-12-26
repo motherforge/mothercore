@@ -197,6 +197,15 @@ fn painter() -> Sender<Snapshot> {
     to
 }
 
+fn card_colour(default: [u8; 3]) -> [u8; 3] {
+    let corners = super::panels::background();
+    if corners == super::panels::COLOURS[0].1 {
+        default
+    } else {
+        corners[0].map(|channel| channel as u8)
+    }
+}
+
 fn paint_loop(from: Receiver<Snapshot>) {
     while let Ok(mut s) = from.recv() {
         // Only the newest.
@@ -207,7 +216,7 @@ fn paint_loop(from: Receiver<Snapshot>) {
             continue;
         }
         let mut canvas = small::paint(&s, s.height);
-        shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
+        shade(&mut canvas.px, canvas.w, |_| super::panels::opacity());
         let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
         // Under the record's lock, which a change of size takes: a picture made as the panel is
         // hidden is not shown after.
@@ -330,7 +339,7 @@ mod tests {
             };
             let mut canvas = small::paint(&s, h);
             shade(&mut canvas.px, canvas.w, |_| {
-                0.9 * super::super::panels::opacity()
+                super::super::panels::opacity()
             });
             let shown = straight(&canvas.px);
             let mut px = vec![[70u8, 80, 90]; (w * h) as usize];

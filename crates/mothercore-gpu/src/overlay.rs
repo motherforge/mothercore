@@ -1056,9 +1056,15 @@ mod copy {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
+        // A large HUD can obscure the menu's navigation. Leave its slot intact
+        // so closing F10 restores the latest picture without a second toggle.
+        let menu_open = SLOTS[Place::Middle as usize].shown.load(std::sync::atomic::Ordering::Acquire);
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
-            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
+            .filter(|&&place| match place {
+                Place::Middle => menu_open,
+                _ => !menu_open && SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire),
+            })
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
             .collect();
         (!buffers.is_empty()).then_some(buffers)
@@ -1155,7 +1161,13 @@ mod copy {
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
-            Place::Top => ((width - f.Width) / 2, inset),
+            Place::Top => {
+                // Wide HUDs can extend past the centre of the screen. Keep the
+                // loading bar on the opposite edge while a top HUD is visible.
+                let upper_hud = SLOTS[Place::Corner as usize].shown.load(std::sync::atomic::Ordering::Acquire)
+                    && !super::panels::sides().1;
+                ((width - f.Width) / 2, if upper_hud { height - f.Height - inset } else { inset })
+            }
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.

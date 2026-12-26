@@ -235,21 +235,12 @@ impl Canvas {
         }
     }
 
-    pub fn blit_rgba(&mut self, x: f32, y: f32, size: f32, src: &[u8], sw: usize, sh: usize) {
-        let sz = size.round().max(1.0) as i32;
-        let x0 = x.round() as i32;
-        let y0 = y.round() as i32;
-        for dy in 0..sz {
-            let sy = ((dy as f32 + 0.5) * sh as f32 / sz as f32).clamp(0.0, (sh - 1) as f32) as usize;
-            for dx in 0..sz {
-                let sx = ((dx as f32 + 0.5) * sw as f32 / sz as f32).clamp(0.0, (sw - 1) as f32) as usize;
-                let i = (sy * sw + sx) * 4;
-                let a = f32::from(src[i + 3]) / 255.0;
-                if a > 0.0 {
-                    self.put(x0 + dx, y0 + dy, [src[i], src[i + 1], src[i + 2]], a);
-                }
-            }
-        }
+    /// Shared Mothercore accent, inset from the rounded edges.
+    pub fn accent(&mut self, inset: f32, y: f32, height: f32) {
+        let width = (self.w as f32 - 2.0 * inset).max(0.0);
+        let split = width * 0.68;
+        self.fill_rect(inset, y, split, height, [242, 108, 91], 0.95);
+        self.fill_rect(inset + split, y, width - split, height, [56, 232, 255], 0.95);
     }
 }
 

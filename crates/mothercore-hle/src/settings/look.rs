@@ -4,7 +4,7 @@
 //! file defines their layout and painting.
 //!
 //! Two renderers paint the same scene into a native-output-pixel card blended
-//! over the game by alpha: `new` (shown as Classic) uses GDI and draws a
+//! over the game by alpha: `new` (shown as Mothercore) uses GDI and draws a
 //! rounded dark card, `modern` (shown as MC Style) uses a pure-Rust rasterizer
 //! and draws square stone panels with bevelled edges. If painting is
 //! unavailable the caller falls back to the legacy text panel in
@@ -700,7 +700,7 @@ fn view(s: &mut State) -> View {
     .to_owned();
     let badge_style = match menu::style(s) {
         "modern" => "MC STYLE",
-        _ => "CLASSIC",
+        _ => "MOTHERCORE",
     }
     .to_owned();
     let mut lines = Vec::new();
@@ -1146,8 +1146,6 @@ pub(super) fn show(s: &mut State, modern: bool) -> bool {
 // ---------------------------------------------------------------- painting
 
 type Rgb = (u8, u8, u8);
-
-const LOGO_64: &[u8] = include_bytes!("logo_64.rgba");
 
 // Mothercore Cyber-Glass palette: midnight navy-slate, electric cyan, and coral accents.
 const WHITE: Rgb = (0xF1, 0xF5, 0xF9);
@@ -1646,7 +1644,6 @@ trait Backend {
     fn round_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, color: Rgb, alpha: f32);
     fn line(&mut self, ax: f32, ay: f32, bx: f32, by: f32, thick: f32, color: Rgb, alpha: f32);
     fn circle(&mut self, cx: f32, cy: f32, r: f32, color: Rgb, alpha: f32);
-    fn logo(&mut self, x: f32, y: f32, size: f32, alpha: f32);
     fn finish(self) -> Vec<[u8; 4]>;
 }
 
@@ -1958,30 +1955,6 @@ impl Backend for RustCanvas {
             ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r
         });
     }
-    fn logo(&mut self, x: f32, y: f32, size: f32, alpha: f32) {
-        let sz = size.round().max(1.0) as i32;
-        let (x0, y0) = (x.round() as i32, y.round() as i32);
-        for dy in 0..sz {
-            let py = y0 + dy;
-            if py < 0 || py >= self.h {
-                continue;
-            }
-            let sy = (((dy as f32 + 0.5) * 64.0 / sz as f32) as usize).min(63);
-            for dx in 0..sz {
-                let px = x0 + dx;
-                if px < 0 || px >= self.w {
-                    continue;
-                }
-                let sx = (((dx as f32 + 0.5) * 64.0 / sz as f32) as usize).min(63);
-                let si = (sy * 64 + sx) * 4;
-                let a = f32::from(LOGO_64[si + 3]) / 255.0 * alpha;
-                if a > 0.0 {
-                    let col = (LOGO_64[si], LOGO_64[si + 1], LOGO_64[si + 2]);
-                    self.put(px, py, col, a);
-                }
-            }
-        }
-    }
     fn finish(self) -> Vec<[u8; 4]> {
         self.px
     }
@@ -2031,38 +2004,6 @@ impl Backend for GdiBackend {
             return;
         }
         self.c.disc(cx, cy, r, color);
-    }
-    fn logo(&mut self, x: f32, y: f32, size: f32, alpha: f32) {
-        let sz = size.round().max(1.0) as i32;
-        let (x0, y0) = (x.round() as i32, y.round() as i32);
-        let (w, h) = (self.c.w, self.c.h);
-        let out = self.c.px();
-        for dy in 0..sz {
-            let py = y0 + dy;
-            if py < 0 || py >= h {
-                continue;
-            }
-            let sy = (((dy as f32 + 0.5) * 64.0 / sz as f32) as usize).min(63);
-            for dx in 0..sz {
-                let px = x0 + dx;
-                if px < 0 || px >= w {
-                    continue;
-                }
-                let sx = (((dx as f32 + 0.5) * 64.0 / sz as f32) as usize).min(63);
-                let si = (sy * 64 + sx) * 4;
-                let sa = f32::from(LOGO_64[si + 3]) / 255.0 * alpha;
-                if sa <= 0.0 {
-                    continue;
-                }
-                let di = ((py * w + px) * 4) as usize;
-                let inv = 1.0 - sa;
-                out[di] = (f32::from(LOGO_64[si + 2]) * sa + f32::from(out[di]) * inv).round().min(255.0) as u8;
-                out[di + 1] = (f32::from(LOGO_64[si + 1]) * sa + f32::from(out[di + 1]) * inv).round().min(255.0) as u8;
-                out[di + 2] = (f32::from(LOGO_64[si]) * sa + f32::from(out[di + 2]) * inv).round().min(255.0) as u8;
-                let old = f32::from(out[di + 3]);
-                out[di + 3] = (255.0 * sa + old * inv).round().min(255.0) as u8;
-            }
-        }
     }
     fn finish(self) -> Vec<[u8; 4]> {
         self.c.finish_rgba()
@@ -2146,8 +2087,10 @@ fn draw_card<B: Backend>(v: &View, w: u32, h: u32, b: &mut B) {
     b.card(&l, (0.94 - f32::from(v.see) / 100.0 * 0.55).clamp(0.35, 0.95));
     b.help_ground(&l);
 
-    // Header: logo, title, subtitle, playtime and status badges.
-    b.logo(l.x(18.0), l.y(12.0), l.s(34.0), 1.0);
+    // Mothercore coral-to-cyan top accent bar.
+    let split = l.x(REF_W * 0.68);
+    b.line(l.x(14.0), l.y(2.0), split, l.y(2.0), l.s(2.6), (242, 108, 91), 0.95);
+    b.line(split, l.y(2.0), l.x(REF_W - 14.0), l.y(2.0), l.s(2.6), (56, 232, 255), 0.95);
     let mut entries: Vec<(&str, Rgb)> = vec![
         (&v.badge_profile, skin.accent),
         (&v.badge_gate, if v.badge_gate_ok { skin.good } else { skin.warn }),
@@ -2161,10 +2104,10 @@ fn draw_card<B: Backend>(v: &View, w: u32, h: u32, b: &mut B) {
     let badge_h = l.s(22.0);
     let widths: Vec<f32> = entries.iter().map(|(t, _)| b.text_width(t, l.px(11.0), true) + l.s(16.0)).collect();
     let total = widths.iter().sum::<f32>() + gap * (entries.len() as f32 - 1.0);
-    let title_room = (l.x(REF_W - 18.0) - total - l.s(18.0) - l.x(60.0)).max(l.s(180.0));
+    let title_room = (l.x(REF_W - 18.0) - total - l.s(18.0) - l.x(18.0)).max(l.s(180.0));
     let title_shown = b.fitted("MOTHERCORE // CONTROL CENTER", l.px(20.0), true, title_room);
-    b.draw_head(l.x(60.0), l.y(27.0), &title_shown, l.px(20.0), skin.text, 1.0);
-    b.draw_text(l.x(60.0), l.y(48.0), "F10 / IN-GAME SETTINGS / SHARED SETTINGS.INI", l.px(11.5), false, skin.dim, 0.95);
+    b.draw_head(l.x(18.0), l.y(27.0), &title_shown, l.px(20.0), skin.text, 1.0);
+    b.draw_text(l.x(18.0), l.y(48.0), "F10 / IN-GAME SETTINGS", l.px(11.5), false, skin.dim, 0.95);
     if let Some(pt) = &v.playtime {
         b.text_right(l.x(REF_W - 18.0), l.y(49.0), pt, l.px(11.5), false, skin.accent, 0.95);
     }

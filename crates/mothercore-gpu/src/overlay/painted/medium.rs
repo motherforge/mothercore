@@ -1,11 +1,9 @@
 //! The Mothercore System Performance HUD (F9 medium view): painted in Cyber-Glass style
-//! with the Mothercore emblem, live FPS & frametime sparkline, CPU/GPU telemetry bars,
+//! with live FPS & frametime sparkline, CPU/GPU telemetry bars,
 //! memory & VRAM breakdown, and active feature badges.
 
 use super::canvas::{Align, Canvas, Face};
 use super::paint::{O_CORAL, O_CYAN, O_LABEL, O_WHITE};
-
-const LOGO_64: &[u8] = include_bytes!("logo_64.rgba");
 
 const CARD_BG: [u8; 3] = [14, 21, 32];
 const CARD_BORDER: [u8; 3] = [44, 64, 88];
@@ -134,20 +132,19 @@ pub(crate) fn paint(s: &MediumSnapshot) -> Canvas {
     let pad = 20.0 * k;
     let inner_w = cw as f32 - 2.0 * pad;
     let right_x = cw as f32 - pad;
-    let op = (0.92 * crate::overlay::panels::opacity()).clamp(0.25, 0.98);
 
     // 1. Cyber-Glass rounded card background, soft border and subtle top inner sheen
-    c.fill_round_rect(1.0, 1.0, cw as f32 - 2.0, ch as f32 - 2.0, 12.0 * k, CARD_BG, op);
-    c.fill_rect(14.0 * k, 1.8 * k, cw as f32 - 28.0 * k, (1.0 * k).max(1.0), O_WHITE, 0.08);
+    let op = crate::overlay::panels::opacity();
+    c.fill_round_rect(1.0, 1.0, cw as f32 - 2.0, ch as f32 - 2.0, 12.0 * k, super::card_colour(CARD_BG), op);
+    c.accent(10.0 * k, 1.5 * k, (2.5 * k).max(2.0));
     c.stroke_round_rect(2.0 * k, 2.0 * k, cw as f32 - 4.0 * k, ch as f32 - 4.0 * k, 10.5 * k, (1.0 * k).max(1.0), O_WHITE, 0.055);
     c.stroke_round_rect(1.0, 1.0, cw as f32 - 2.0, ch as f32 - 2.0, 12.0 * k, (1.0 * k).max(1.0), CARD_BORDER, 0.70);
 
-    // 2. Header: Mothercore Logo + Title + Subtitle
+    // 2. Header: Title + Subtitle (clean, no logo)
     let mut y = 16.0 * k;
-    let logo_sz = 32.0 * k;
-    c.blit_rgba(pad, y, logo_sz, LOGO_64, 64, 64);
-    let tx = pad + logo_sz + 11.0 * k;
-    c.text(tx, y + 1.0 * k, 15.0 * k, 700, O_CYAN, 1.0, Align::Left, concat!("MOTHERCORE ", env!("CARGO_PKG_VERSION")));
+    let header_h = 32.0 * k;
+    let tx = pad;
+    c.text(tx, y + 1.0 * k, 15.0 * k, 700, O_CYAN, 1.0, Align::Left, "MOTHERCORE");
     c.text(tx, y + 18.0 * k, 9.5 * k, 400, O_LABEL, 0.9, Align::Left, "SYSTEM PERFORMANCE HUD");
 
     // Top-right: profile badge and the single concise overlay state indicator.
@@ -189,7 +186,7 @@ pub(crate) fn paint(s: &MediumSnapshot) -> Canvas {
         bx -= 6.0 * k;
     }
 
-    y += logo_sz + 10.0 * k;
+    y += header_h + 10.0 * k;
     c.fill_rect(pad, y, inner_w, (1.0 * k).max(1.0), RULE_COL, 0.85);
     y += 6.0 * k;
 
@@ -254,7 +251,7 @@ pub(crate) fn paint(s: &MediumSnapshot) -> Canvas {
     y += 8.0 * k;
 
     // 4. CPU Row
-    let cpu_label = if s.cpu_name.is_empty() { "CPU".to_owned() } else { short_name(&s.cpu_name, 22) };
+    let cpu_label = if !crate::overlay::perf::hw_line_enabled() || s.cpu_name.is_empty() { "CPU".to_owned() } else { short_name(&s.cpu_name, 22) };
     c.text(pad, y, 12.5 * k, 600, O_WHITE, 1.0, Align::Left, &cpu_label);
     let mut cpu_stats = Vec::new();
     if let Some(p) = s.cpu_pct {
@@ -276,7 +273,7 @@ pub(crate) fn paint(s: &MediumSnapshot) -> Canvas {
     y += 14.0 * k;
 
     // 5. GPU Row
-    let gpu_label = if s.gpu_name.is_empty() { "GPU".to_owned() } else { short_name(&s.gpu_name, 16) };
+    let gpu_label = if !crate::overlay::perf::hw_line_enabled() || s.gpu_name.is_empty() { "GPU".to_owned() } else { short_name(&s.gpu_name, 16) };
     let gw_name = c.text(pad, y, 12.5 * k, 600, O_WHITE, 1.0, Align::Left, &gpu_label);
     let mut bx = pad + gw_name + 8.0 * k;
     if s.rt_on {

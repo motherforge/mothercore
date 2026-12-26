@@ -215,10 +215,6 @@ impl Corner {
 
 /// Sentinel for `PANEL_KEY`: 0 = follow `MOTHERCORE_PANEL_KEY` (default F9), 0xFF = disabled.
 static PANEL_KEY: AtomicU32 = AtomicU32::new(0);
-/// 0 = follow `MOTHERCORE_PANEL_POSITION`, 1..=4 = explicit corner.
-static CORNER: AtomicU32 = AtomicU32::new(0);
-/// 0 = follow `MOTHERCORE_OVERLAY_OPACITY`, 40..=100 = explicit percent.
-static OPACITY: AtomicU32 = AtomicU32::new(0);
 /// 0 = follow `MOTHERCORE_PERF_HW_LINE` (default on), 1 = off, 2 = on.
 static HW_LINE: AtomicU32 = AtomicU32::new(0);
 
@@ -264,17 +260,15 @@ pub fn panel_key_vk() -> Option<u8> {
 
 /// Sets the panel corner live.
 pub fn set_corner(corner: Corner) {
-    CORNER.store(corner as u32 + 1, Ordering::Relaxed);
+    super::panels::set("panel_corner", corner.value());
 }
 
-/// Active panel corner (in-game override, else `MOTHERCORE_PANEL_POSITION`, default top-left).
 pub fn corner() -> Corner {
-    match CORNER.load(Ordering::Relaxed) {
-        1 => Corner::TopLeft,
-        2 => Corner::TopRight,
-        3 => Corner::BottomLeft,
-        4 => Corner::BottomRight,
-        _ => Corner::of(&std::env::var("MOTHERCORE_PANEL_POSITION").unwrap_or_default()),
+    match super::panels::sides() {
+        (false, false) => Corner::TopLeft,
+        (true, false) => Corner::TopRight,
+        (false, true) => Corner::BottomLeft,
+        (true, true) => Corner::BottomRight,
     }
 }
 
@@ -296,20 +290,13 @@ pub fn parse_opacity(value: &str) -> Option<u8> {
     None
 }
 
-/// Sets overlay background opacity percent live (clamped to `40..=100`).
+/// Use the same live value as the F10 opacity control, including transparent backgrounds.
 pub fn set_opacity_percent(pct: u8) {
-    OPACITY.store(u32::from(pct.clamp(40, 100)), Ordering::Relaxed);
+    super::panels::set("panel_opacity", &pct.to_string());
 }
 
-/// Active overlay background opacity percent (`40..=100`, default `80`).
 pub fn opacity_percent() -> u8 {
-    match OPACITY.load(Ordering::Relaxed) {
-        0 => std::env::var("MOTHERCORE_OVERLAY_OPACITY")
-            .ok()
-            .and_then(|v| parse_opacity(&v))
-            .unwrap_or(80),
-        v => v as u8,
-    }
+    (super::panels::opacity() * 100.0).round() as u8
 }
 
 /// Toggles the hardware/driver info line in the performance overlay live.
@@ -381,7 +368,9 @@ pub fn toggle() {
     // Under the sampler's lock, so that a panel being made as it is hidden
     // is not shown after.
     let _sampler = sampler::lock();
-    let now = Size::of(TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
+    // Mini maps both visible sizes to one line. Skip the duplicate stop.
+    let step = if style() == Style::Mini && size() == Size::Small { 2 } else { 1 };
+    let now = Size::of(TOGGLES.fetch_add(step, Ordering::AcqRel).wrapping_add(step));
     if now == Size::Off {
         super::hide_corner();
     }

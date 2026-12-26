@@ -1,12 +1,12 @@
 //! The small performance panel: one line in the style of the others, the frame rate (and with frame
-//! generation the rate shown), then unless hidden the frame time and the 1 % low, then the build.
+//! generation the rate shown), then unless hidden the frame time and the 1 % low, then the wordmark.
 
 use super::super::panels::{self, Part};
 use super::canvas::{Align, Canvas, Face};
 use super::paint::{O_CORAL, O_CYAN, O_LABEL, O_WHITE, Snapshot};
 
-/// The build, last on the line.
-const VERSION: &str = concat!("MOTHERCORE ", env!("CARGO_PKG_VERSION"));
+/// The wordmark, last on the line.
+const WORDMARK: &str = "MOTHERCORE";
 
 /// The reference's height: layouts are drawn for a screen of this many pixels and scaled to the
 /// screen's own.
@@ -40,8 +40,8 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
             parts.push((format!("{:.0}", s.low1_fps), 600, O_WHITE));
         }
     }
-    // The build, so a screenshot of the panel says which version a player runs.
-    parts.push((VERSION.into(), 400, O_LABEL));
+    // The wordmark, so a screenshot of the panel says which version a player runs.
+    parts.push((WORDMARK.into(), 400, O_LABEL));
     let size = 18.0;
     let pad = 14.0;
     let gaps: Vec<f32> = parts
@@ -50,7 +50,7 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
         .map(|(i, p)| {
             if i == 0 {
                 0.0
-            } else if p.0 == VERSION
+            } else if p.0 == WORDMARK
                 || (p.1 == 600 && parts[i - 1].1 == 400 && parts[i - 1].0 != "FG" && parts[i - 1].0 != "1%")
             {
                 14.0
@@ -79,5 +79,6 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
         let to = (row * w * 4) as usize;
         out.px[to..to + (w * 4) as usize].copy_from_slice(&c.px[from..from + (w * 4) as usize]);
     }
+    out.accent(6.0 * k, 0.0, (2.0 * k).max(1.0));
     out
 }

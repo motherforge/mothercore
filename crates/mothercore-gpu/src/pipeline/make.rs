@@ -1781,9 +1781,15 @@ fn canonical_host_key(p: &Pending) -> Option<String> {
         match cached {
             Some(cached) => hasher = cached,
             None => {
+                // store_dxil moves the bytecode out of host.dxil before publication.
+                // After eviction, skip dedup rather than blocking on a disk reload.
+                let bytes = translated.dxil.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+                if bytes.is_empty() {
+                    return None;
+                }
                 hasher.update(shader.stage.as_bytes());
-                hasher.update(&(translated.host.dxil.len() as u64).to_le_bytes());
-                hasher.update(&translated.host.dxil);
+                hasher.update(&(bytes.len() as u64).to_le_bytes());
+                hasher.update(&bytes);
                 let mut cache = HOST_PREFIXES.lock().unwrap_or_else(|e| e.into_inner());
                 if cache.len() >= HOST_PREFIX_CAP {
                     cache.clear();
@@ -2662,13 +2668,20 @@ fn progress() {
 /// for a title longer than the English one ([`crate::overlay::Panel::fit`]).
 fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
-    const COLUMNS: u16 = 40;
+    const COLUMNS: u16 = 48;
+    const CORAL: [u8; 3] = [242, 108, 91];
+    const CYAN: [u8; 3] = [56, 232, 255];
     let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
     let title = mothercore_core::i18n::text(key);
-    const HINT: &str = "You can continue once the pipelines are compiled.";
-    let count = format!("{made} / {of}");
+    // Both counters are sampled independently as new jobs enter the queue.
+    let made = made.min(of);
+    let fraction = |scale: u16| {
+        (u128::from(made) * u128::from(scale)).checked_div(u128::from(of)).unwrap_or_default() as u16
+    };
+    let count = format!("{made} / {of}   {}%", fraction(100));
     let count_w = mothercore_core::i18n::display_width(&count) as u16;
-    let filled = (made * u64::from(u16::MAX)).checked_div(of).map_or(u16::MAX, |f| f as u16);
+    let filled = fraction(u16::MAX);
+    let tip = filled.min(1024);
     Panel {
         columns: COLUMNS,
         rows: vec![
@@ -2676,11 +2689,13 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
                 band: Band::Plain,
                 spans: vec![
                     Span { column: 0, text: title.into(), tone: Tone::Text },
-                    Span { column: COLUMNS.saturating_sub(count_w), text: count, tone: Tone::Value },
+                    Span { column: COLUMNS.saturating_sub(count_w), text: count, tone: Tone::Rgb(CYAN) },
                 ],
             },
-            Row { band: Band::Meter { parts: vec![(filled, [220, 36, 60])], mark: None, thick: 4 }, spans: Vec::new() },
-            Row { band: Band::Plain, spans: vec![Span { column: 0, text: HINT.into(), tone: Tone::Dim }] },
+            Row {
+                band: Band::Meter { parts: vec![(filled - tip, CORAL), (tip, CYAN)], mark: None, thick: 6 },
+                spans: Vec::new(),
+            },
         ],
     }
     .fit(COLUMNS)
@@ -4572,6 +4587,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn progress_panel_tracks_cache_and_compile_counts() {
+        for (made, total, percent, expected) in [(0, 0, 0, 0), (1, 2, 50, 32767), (6, 5, 100, 65535)] {
+            for loading in [true, false] {
+                let panel = progress_panel(made, total, loading);
+                assert!(panel.rows[0].spans[1].text.ends_with(&format!(" {percent}%")));
+                let crate::overlay::Band::Meter { parts, .. } = &panel.rows[1].band else { panic!() };
+                assert_eq!(parts.iter().map(|p| u32::from(p.0)).sum::<u32>(), expected);
+            }
+        }
+    }
+
+    #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
         assert!(world_load_may_mark(0, false));
         assert!(world_load_may_mark(WORLD_LOAD_MAX - 1, false));
@@ -4963,6 +4990,41 @@ mod tests {
         // WAITING) while still reporting the change so a worker wakes.
         assert_eq!(queue.push(&a, REQUESTED, false), Some(false));
         assert_eq!(drained(&mut queue), ["pa", "pb"]);
+    }
+
+    #[test]
+    fn canonical_host_key_uses_resident_bytecode_after_storage() {
+        let program = |tag: u8| {
+            let p = pending("compute", "test");
+            let host = mothercore_shader::emit::HostShader {
+                stage: mothercore_shader::HwStage::Cs,
+                dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
+                user_data: vec![],
+                samplers: vec![],
+                static_samplers: vec![],
+                root_cbvs: vec![],
+                root_srvs: vec![],
+                root_uavs: vec![],
+                root_indexed_views: vec![],
+                half_views: vec![],
+                half_accesses: 0,
+                lds_meetings: [0, 0],
+                constant_reads: vec![],
+                slot_views: vec![],
+                heap_structures: false,
+            };
+            let mut t = super::super::native_half(host, vec![]);
+            t.store_dxil();
+            assert!(t.host.dxil.is_empty());
+            assert!(p.shaders[0].translated.set(Some(t)).is_ok());
+            p
+        };
+        let (a, b, same, shed) = (program(1), program(2), program(1), program(3));
+        let key = canonical_host_key(&a).unwrap();
+        assert_ne!(key, canonical_host_key(&b).unwrap());
+        assert_eq!(key, canonical_host_key(&same).unwrap());
+        shed.shaders[0].translated_if_done().unwrap().dxil.lock().unwrap().take();
+        assert_eq!(canonical_host_key(&shed), None);
     }
 
     #[test]

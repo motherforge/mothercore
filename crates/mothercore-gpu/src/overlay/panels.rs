@@ -95,7 +95,7 @@ pub fn shows(part: Part) -> bool {
 pub fn sides() -> (bool, bool) {
     let mut c = CORNER.load(Ordering::Relaxed);
     if c == u8::MAX {
-        c = corner_of(&var("panel_corner").unwrap_or_default());
+        c = var("panel_corner").map_or_else(|| super::perf::Corner::of(&var("panel_position").unwrap_or_default()) as u8, |v| corner_of(&v));
         CORNER.store(c, Ordering::Relaxed);
     }
     (c & 1 != 0, c & 2 != 0)
@@ -105,7 +105,9 @@ pub fn sides() -> (bool, bool) {
 pub fn opacity() -> f32 {
     let mut p = OPACITY.load(Ordering::Relaxed);
     if p == u8::MAX {
-        p = var("panel_opacity").map_or(50, |v| opacity_of(&v));
+        p = var("panel_opacity").map(|v| opacity_of(&v))
+            .or_else(|| var("overlay_opacity").and_then(|v| super::perf::parse_opacity(&v)))
+            .unwrap_or(50);
         OPACITY.store(p, Ordering::Relaxed);
     }
     f32::from(p) / 100.0

@@ -6,8 +6,6 @@
 use super::canvas::{Align, Canvas, Face};
 use super::medium::{MediumSnapshot, resolution_text};
 
-const LOGO_64: &[u8] = include_bytes!("logo_64.rgba");
-
 const BG: [u8; 3] = [8, 12, 18];
 const WHITE: [u8; 3] = [255, 255, 255];
 const CYAN: [u8; 3] = [125, 211, 252];
@@ -92,7 +90,6 @@ pub(crate) fn paint(s: &MediumSnapshot) -> Canvas {
     let gap = 10.0 * k;
     let bar_h = 44.0 * k;
     let row2_h = 18.0 * k;
-    let logo = 18.0 * k;
 
     let fps_val = if s.counted { format!("{:.0}", s.fps.max(0.0)) } else { "--".to_owned() };
     let low_val = if s.counted && s.low1_fps > 0.0 { format!("{:.0}", s.low1_fps) } else { "--".to_owned() };
@@ -147,12 +144,17 @@ pub(crate) fn paint(s: &MediumSnapshot) -> Canvas {
     };
     let row2_text = format!("{res_text} · {rt_text} · {up_text} · {pso_row2}{budget_row2}");
     let gpu_pct = s.gpu_pct.unwrap_or(0.0).clamp(0.0, 100.0);
-    let gpu_name = if s.gpu_name.is_empty() { "GPU".to_owned() } else { short_name(&s.gpu_name, 14) };
-    let gpu_val = if s.gpu_pct.is_some() { format!("{gpu_name} · {gpu_pct:.0}%") } else { gpu_name };
+    let gpu_name = if !crate::overlay::perf::hw_line_enabled() || s.gpu_name.is_empty() { String::new() } else { short_name(&s.gpu_name, 14) };
+    let gpu_val = match (gpu_name.is_empty(), s.gpu_pct.is_some()) {
+        (true, true) => format!("{gpu_pct:.0}%"),
+        (true, false) => "-".to_owned(),
+        (false, true) => format!("{gpu_name} · {gpu_pct:.0}%"),
+        (false, false) => gpu_name,
+    };
     let vram_val = vram_text(s);
 
     // Widths of every piece, measured in the monospace face.
-    let brand_w = logo + 6.0 * k + measure(10.5, 600, "MOTHERCORE");
+    let brand_w = measure(10.5, 700, "MOTHERCORE");
     let fps_w = measure(9.0, 600, "FPS") + 4.0 * k + measure(15.0, 700, &fps_val);
     let low_w = measure(9.0, 600, "1% LOW") + 4.0 * k + measure(12.0, 700, &low_val);
     let frame_w = measure(9.0, 600, "FRAME") + 4.0 * k + measure(12.0, 700, &ms_val) + 2.0 * k + measure(9.0, 600, "ms");
@@ -178,16 +180,15 @@ pub(crate) fn paint(s: &MediumSnapshot) -> Canvas {
     let mut c = Canvas::new(cw, ch);
     c.face = Face::Mono;
     c.k = k;
-    let op = (0.84 * crate::overlay::panels::opacity()).clamp(0.25, 0.96);
-    c.fill_round_rect(1.0, 1.0, cw as f32 - 2.0, ch as f32 - 2.0, 8.0 * k, BG, op);
+    let op = crate::overlay::panels::opacity();
+    c.fill_round_rect(1.0, 1.0, cw as f32 - 2.0, ch as f32 - 2.0, 8.0 * k, super::card_colour(BG), op);
+    c.accent(10.0 * k, 1.5 * k, (2.5 * k).max(2.0));
     c.stroke_round_rect(1.0, 1.0, cw as f32 - 2.0, ch as f32 - 2.0, 8.0 * k, (1.0 * k).max(1.0), WHITE, 0.13);
 
     let mut x = pad;
-    // Brand: logo + wordmark.
-    c.blit_rgba(x, (bar_h - logo) / 2.0, logo, LOGO_64, 64, 64);
-    x += logo + 6.0 * k;
-    c.text(x, 16.0 * k, 10.5 * k, 600, LABEL, 0.95, Align::Left, "MOTHERCORE");
-    x += brand_w - logo - 6.0 * k;
+    // Brand: wordmark only (no logo).
+    c.text(x, 16.0 * k, 10.5 * k, 700, [56, 232, 255], 0.95, Align::Left, "MOTHERCORE");
+    x += brand_w;
 
     // Divider.
     x += gap;
