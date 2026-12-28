@@ -170,6 +170,8 @@ if [[ -n "${MOTHERCORE_RESOLUTION:-}" ]]; then
 fi
 
 GPU_VENDOR="$(mothercore_detect_gpu)"
+# RX 9000 / R9700 with Mesa older than 26.3.1: use the BVH4 layout under ray tracing.
+mothercore_apply_radv_bvh4
 CPUS="$(nproc 2>/dev/null || echo 8)"
 PRELOAD_DEFAULT="$(( (CPUS * 3) / 4 ))"
 [[ "$PRELOAD_DEFAULT" -lt 4 ]] && PRELOAD_DEFAULT=4

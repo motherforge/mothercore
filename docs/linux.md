@@ -77,6 +77,15 @@ Once configured, you can start the game simply with:
 
 ## GPU & Driver Notes
 
+### Under Wine/Proton (automatic)
+
+- **Upload heaps in system memory.** Before making its device under Wine, Mothercore adds `no_upload_hvv` to `VKD3D_CONFIG`, so vkd3d-proton keeps `UPLOAD` heaps in system memory as the Windows drivers do instead of splitting staging memory between system memory and the BAR; that split caused a run-to-run frame-rate difference under Proton. `MOTHERCORE_WINE_UPLOAD_HVV=1` leaves vkd3d-proton's own placement.
+- **RADV transfer queue (AMD).** Under Wine, before the first device, Mothercore adds an entry for `mothercore.exe` to `~/.drirc` with `radv_enable_transfer_queue=true` (RADV's DMA copy queue for D3D12 copy queues). Existing entries stay; the entry is added once. `MOTHERCORE_NO_DRIRC=1` (or `MOTHERCORE_RADV_TRANSFER_QUEUE=0`) stops this. `RADV_EXPERIMENTAL=transfer_queue` or `RADV_PERFTEST=transfer_queue` on the Linux side does the same without the file.
+- **RDNA 4 with old Mesa.** For an RX 9000 / R9700 with Mesa older than 26.3.1, `linux/run.sh` adds `RADV_DEBUG=bvh4` (unless `RADV_DEBUG` already has `bvh4`), preventing the driver losing the card under ray tracing. Update Mesa to 26.3.1 or newer when possible; `MOTHERCORE_RADV_BVH4=0` turns this off.
+- **NVIDIA ray tracing under Wine.** Structures the game updates in place are kept whole instead of compacted (`MOTHERCORE_RT_KEEP_WHOLE`), and builds wait for the copies of positions (`MOTHERCORE_RT_COPIES_FIRST`); both are on by themselves on a discrete NVIDIA card under Wine to avoid Xid 13/109 driver faults, and `0` turns either off. Copies of ray tracing structures also wait on the copy stage (`vkd3d-proton`).
+- **Borderless under Wine.** A borderless window also gets `WS_POPUP` so Wayland compositors treat it as full-screen, and leaving borderless keeps a window that started borderless shown.
+- **Desktop input method (fcitx, ibus).** Before any window is created under Wine, Mothercore turns Wine's per-app `UseXIM` off for `mothercore.exe`, so a held key's repeats cannot pile up ahead of later keys at low frame rates. `MOTHERCORE_IME_DETACH=0` leaves it on; your own `UseXIM` registry setting is left alone.
+
 ### NVIDIA
 
 - Enables `PROTON_FORCE_NVAPI=1`, `VKD3D_FILTER_DEVICE_NAME=NVIDIA`, `DXVK_FILTER_DEVICE_NAME=NVIDIA`, and persistent NVIDIA GL/Vulkan shader caches outside the repo.

@@ -190,6 +190,62 @@ mothercore_icd_manifest_is_non_radv_amd() {
   [[ -f "$file" && -r "$file" ]] && grep -Eqi 'amdvlk|amdgpu-pro' "$file" 2>/dev/null
 }
 
+# Whether an RDNA 4 card (RX 9000 / R9700: Navi 48 0x755x, Navi 44 0x759x) is
+# present in sysfs under root $1 (default /).
+mothercore_has_rdna4() {
+  local root="${1:-/}" dir vendor device
+  for dir in "$root"/sys/class/drm/card*/device; do
+    [[ -r "$dir/vendor" && -r "$dir/device" ]] || continue
+    vendor="$(tr -d '[:space:]' < "$dir/vendor" | tr 'A-F' 'a-f')"
+    device="$(tr -d '[:space:]' < "$dir/device" | tr 'A-F' 'a-f')"
+    [[ "$vendor" == "0x1002" ]] || continue
+    case "$device" in
+      0x755*|0x759*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# The installed RADV Mesa version as "major minor patch" from
+# libvulkan_radeon.so under root $1. In Steam's container the host's libraries
+# are under /run/host/usr; NixOS keeps them in /run/opengl-driver/lib.
+mothercore_mesa_version() {
+  local root="${1:-/}" usr dir lib text
+  usr="$root/usr"
+  [[ -d "$root/run/host/usr" ]] && usr="$root/run/host/usr"
+  for dir in "$usr/lib64" "$usr/lib/x86_64-linux-gnu" "$usr/lib" "$root/run/opengl-driver/lib"; do
+    lib="$dir/libvulkan_radeon.so"
+    [[ -r "$lib" ]] || continue
+    text="$(grep -aom1 -E 'Mesa [0-9]+\.[0-9]+\.[0-9]+' "$lib" 2>/dev/null || true)"
+    if [[ "$text" =~ Mesa\ ([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+      printf '%s %s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Under ray tracing RADV older than 26.3.1 can lose an RX 9000 / R9700 card
+# after a while (the game ends). Ask RADV for the older BVH4 layout
+# (`RADV_DEBUG=bvh4`) on such a host, unless the user already set RADV_DEBUG
+# or MOTHERCORE_RADV_BVH4=0. Only sets the variable in this process.
+mothercore_apply_radv_bvh4() {
+  local root="${1:-/}" major minor patch
+  [[ "${MOTHERCORE_RADV_BVH4:-1}" != "0" ]] || return 0
+  mothercore_has_rdna4 "$root" || return 0
+  read -r major minor patch < <(mothercore_mesa_version "$root") || return 0
+  [[ -n "${patch:-}" ]] || return 0
+  if (( major > 26 || (major == 26 && (minor > 3 || (minor == 3 && patch >= 1))) )); then
+    return 0
+  fi
+  local debug="${RADV_DEBUG:-}"
+  case ",${debug//[[:space:]]/}," in
+    *,bvh4,*) return 0 ;;
+  esac
+  export RADV_DEBUG="${debug:+$debug,}bvh4"
+  printf 'RADV: Mesa %s.%s.%s on RDNA 4 can lose the card with ray tracing; enabling RADV_DEBUG=bvh4 (update Mesa to 26.3.1 or newer; MOTHERCORE_RADV_BVH4=0 turns this off)\n' "$major" "$minor" "$patch" >&2
+}
+
 # Whether the active Linux Vulkan setup targets AMD RADV (rather than NVIDIA,
 # AMDVLK, or AMDGPU-PRO).
 mothercore_using_radv() {

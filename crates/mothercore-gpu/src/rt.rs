@@ -692,9 +692,11 @@ const C_SCRATCH_UNALIGNED: usize = 51;
 /// Updates of a structure whose update before left another compacted size than its full
 /// build's ([`Structure::resized`]).
 const C_UPDATE_RESIZED: usize = 52;
+/// Compacting copies made as clones because their source is kept whole ([`keeps_whole`]).
+const C_COMPACT_WHOLE: usize = 53;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-const C_REFUSED: usize = 53;
+const C_REFUSED: usize = 54;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -895,14 +897,26 @@ impl Structure {
 
 /// A layer buffer the host builds of one call write their compacted sizes into
 /// (D3D12 post-build information), a qword a structure built with `ALLOW_COMPACTION`: mapped,
-/// zero until the card has written it. Held by the structures whose sizes it has (read at a
-/// compaction copy) and by the list that writes it.
+/// zero until the card (or the CPU, for a structure kept whole: [`keeps_whole`]) has written
+/// it. Held by the structures whose sizes it has (read at a compaction copy) and by the list
+/// that writes it.
 struct PostBuild {
     resource: ID3D12Resource,
     data: *mut u8,
 }
 
-// SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping only read.
+impl PostBuild {
+    /// Writes qword `slot` from the CPU: the whole size of a build kept whole
+    /// ([`keeps_whole`]) whose post-build qword the card is not asked for.
+    fn write(&self, slot: u32, size: u64) {
+        // SAFETY: a mapping of a buffer with at least `slot + 1` qwords; the
+        // card does not write this slot.
+        unsafe { std::ptr::write_volatile(self.data.cast::<u64>().add(slot as usize), size) }
+    }
+}
+
+// SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping, each qword written
+// once, by the card or by the CPU before the list is submitted.
 unsafe impl Send for PostBuild {}
 // SAFETY: as above.
 unsafe impl Sync for PostBuild {}
@@ -2559,6 +2573,10 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                     C[C_COMPACT_UNFLAGGED].fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
+                if keeps_whole(from.updatable) {
+                    C[C_COMPACT_WHOLE].fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
                 let n = from.compacted_size();
                 if n.is_none() {
                     C[C_COMPACT_UNREAD].fetch_add(1, Ordering::Relaxed);
@@ -2635,6 +2653,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let pre_barriers = pre_targets.map(uav_barrier_for);
         l.note_rt_write();
         l.noted_barrier();
+        structure_copy_wait(l, crate::barriers::Wait::StructureCopyBefore);
         // SAFETY: an open list; both structures (and the process-lifetime positions pool)
         // live while the list holds them.
         unsafe {
@@ -2671,6 +2690,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
             }
         }
+        structure_copy_wait(l, crate::barriers::Wait::StructureCopyAfter);
         l.keep(&from_resource);
         l.keep(&resource);
         keep_span(l, &from_span);
@@ -4127,6 +4147,13 @@ fn record_jobs(
                 (p.clone(), slots - 1)
             });
             let at = slot.as_ref().map(|s| s.1);
+            // One kept whole ([`keeps_whole`]) is told its whole size here,
+            // written by the CPU and not by the card.
+            if let Some((post, slot_index)) = &slot
+                && keeps_whole(flags & ALLOW_UPDATE != 0)
+            {
+                post.write(*slot_index, info.ResultDataMaxSizeInBytes);
+            }
             if job.top {
                 tops.push((job.dest, resource.clone(), gpu, span.clone(), holds.clone()));
             }
@@ -4253,6 +4280,10 @@ fn record_jobs(
     if !writes.is_empty() {
         write_copies(&ready.copies, l, &jobs, &writes);
         passes = true;
+        if copies_first() {
+            // SAFETY: an open list.
+            unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
+        }
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
@@ -4266,7 +4297,7 @@ fn record_jobs(
         // race on shared scratch or BVH memory. Disjoint builds emit zero extra barriers.
         let mut active_scratch: Vec<(u64, u64)> = Vec::new();
         let mut active_dest: Vec<(u64, u64)> = Vec::new();
-        for ((desc, _, slot), &(at, need, dest_size)) in descs.iter_mut().zip(&scratch_at) {
+        for ((desc, k, slot), &(at, need, dest_size)) in descs.iter_mut().zip(&scratch_at) {
             let s_addr = match at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
@@ -4278,7 +4309,10 @@ fn record_jobs(
                 l4.ResourceBarrier(&[uav_barrier()]);
             }
             desc.ScratchAccelerationStructureData = s_addr;
-            let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+            // A structure kept whole has its size written by the CPU already; the
+            // card writes the post-build size of the others.
+            let sized = slot.filter(|_| !keeps_whole(jobs[*k].flags & ALLOW_UPDATE != 0));
+            let info = sized.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
@@ -4311,6 +4345,56 @@ fn record_jobs(
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+
+/// D3D12's (and the title's build descriptions') `ALLOW_UPDATE` build flag.
+const ALLOW_UPDATE: u32 = 0x1;
+
+/// Whether this host needs a cure for NVIDIA's driver under Wine/Proton, or `name` asks
+/// for it (`1`) or against it (`0`): `MOTHERCORE_RT_KEEP_WHOLE` / `MOTHERCORE_RT_COPIES_FIRST`.
+fn nvidia_under_wine(name: &str) -> bool {
+    let card = || crate::host::on_wine() && host().is_some_and(|h| h.is_discrete_nvidia());
+    let on = asked_or(std::env::var(name).ok().as_deref(), card);
+    if on {
+        tracing::info!("host ray tracing: {name} is on");
+    }
+    on
+}
+
+/// What `value` says (`1`, `0`), else `itself`.
+fn asked_or(value: Option<&str>, itself: impl FnOnce() -> bool) -> bool {
+    match value.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => itself(),
+    }
+}
+
+/// Whether a structure (`updatable`: built with `ALLOW_UPDATE`) is never compacted: its
+/// compacted size is given as its whole size and a compacting copy is made as a clone.
+/// `MOTHERCORE_RT_KEEP_WHOLE`; on by itself on an NVIDIA card under Wine/Proton. The title
+/// updates compacted structures in place every frame, and under vkd3d-proton that made NVIDIA
+/// cards fault (Xid 13 / Xid 109). Costs the memory compaction would have saved for those.
+fn keeps_whole(updatable: bool) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    updatable && *ON.get_or_init(|| nvidia_under_wine("MOTHERCORE_RT_KEEP_WHOLE"))
+}
+
+/// Whether the builds of a call wait for its copies of positions. `MOTHERCORE_RT_COPIES_FIRST`;
+/// on by itself on an NVIDIA card under Wine/Proton: side by side they could hang such cards
+/// (Xid 109) at a burst of builds.
+fn copies_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| nvidia_under_wine("MOTHERCORE_RT_COPIES_FIRST"))
+}
+
+/// Under Wine, waits on `wait` on one side of a structure copy: vkd3d-proton turns the UAV
+/// barriers around the copy into a wait of the build and copy stages, which NVIDIA's Linux
+/// driver needs to hold the copy back. On Windows the targeted barriers are enough.
+fn structure_copy_wait(l: &HostList, wait: crate::barriers::Wait) {
+    if crate::host::on_wine() {
+        crate::barriers::wait(l, wait);
+    }
+}
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.
@@ -7125,5 +7209,17 @@ mod limits {
         assert!(COPY.contains("uint base;") && COPY.contains("q = base + id.x"));
         assert_eq!(COPY_ROOT.constants, 5);
         assert_eq!(TRIANGLES_ROOT.constants, 16);
+    }
+
+    #[test]
+    fn the_nvidia_wine_switches_go_before_the_card() {
+        use crate::rt::asked_or;
+        for card in [false, true] {
+            assert!(asked_or(Some(" 1 "), || card));
+            assert!(!asked_or(Some("0"), || card));
+            for nothing in [None, Some(""), Some("auto")] {
+                assert_eq!(asked_or(nothing, || card), card);
+            }
+        }
     }
 }

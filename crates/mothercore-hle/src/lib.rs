@@ -32,6 +32,7 @@ pub mod adapters;
 pub mod title_profiles;
 pub mod firstperson;
 pub mod fov;
+pub mod input_method;
 pub mod joinwake;
 pub mod occlusion;
 mod host;

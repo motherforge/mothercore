@@ -115,6 +115,10 @@ pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
+const SYNC_BUILD_RTAS: u32 = 0x80_0000;
+const SYNC_COPY_RTAS: u32 = 0x100_0000;
+const ACCESS_RTAS_READ: u32 = 0x4000;
+const ACCESS_RTAS_WRITE: u32 = 0x8000;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
@@ -1253,6 +1257,10 @@ pub(crate) enum Wait {
     CopyBetween,
     /// After a copy on the card.
     CopyAfter,
+    /// Before a copy of a ray tracing structure (`crate::rt` `copied`), under Wine.
+    StructureCopyBefore,
+    /// After it.
+    StructureCopyAfter,
     /// After the distant windows' culling dispatch, on AMD cards
     /// ([`night_barrier_on`]): its writes before all later work.
     WindowVisibility,
@@ -1279,6 +1287,14 @@ impl Wait {
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
+            Wait::StructureCopyBefore => Global {
+                sync: [SYNC_BUILD_RTAS | SYNC_COPY_RTAS, SYNC_COPY_RTAS],
+                access: [ACCESS_RTAS_WRITE, ACCESS_RTAS_READ],
+            },
+            Wait::StructureCopyAfter => Global {
+                sync: [SYNC_BUILD_RTAS | SYNC_COPY_RTAS, SYNC_ALL],
+                access: [ACCESS_RTAS_WRITE, ACCESS_COMMON],
+            },
             Wait::WindowVisibility => Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON] },
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
@@ -1291,6 +1307,8 @@ impl Wait {
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
+            Wait::StructureCopyBefore => "before a copy of a ray tracing structure",
+            Wait::StructureCopyAfter => "after a copy of a ray tracing structure",
             Wait::WindowVisibility => "after the distant windows' culling dispatch",
             Wait::Dump => "before the dump's copies of the draw above",
         }
@@ -1301,7 +1319,8 @@ impl Wait {
         match self {
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
-            Wait::CopyAfter => stats::SITE_COPY_AFTER,
+            Wait::CopyAfter | Wait::StructureCopyAfter => stats::SITE_COPY_AFTER,
+            Wait::StructureCopyBefore => stats::SITE_COPY_BEFORE,
             Wait::WindowVisibility => stats::SITE_WINDOW_VISIBILITY,
             Wait::Dump => stats::SITE_DUMP,
         }
@@ -2570,5 +2589,29 @@ mod tests {
         assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNDEFINED, 0), (true, None));
         assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS, 0), (true, None));
         assert_eq!(twin_barrier_actions(20, LAYOUT_SHADER_RESOURCE, 0), (true, None));
+    }
+
+    /// The waits around a ray tracing structure copy name the copy's stage, and D3D12 takes them.
+    #[test]
+    fn the_waits_around_a_structure_copy_name_its_stage() {
+        use windows::Win32::Graphics::Direct3D12 as d3d;
+        assert_eq!(
+            [SYNC_BUILD_RTAS, SYNC_COPY_RTAS],
+            [
+                d3d::D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32,
+                d3d::D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32,
+            ]
+        );
+        assert_eq!(
+            [ACCESS_RTAS_READ, ACCESS_RTAS_WRITE],
+            [
+                d3d::D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32,
+                d3d::D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32,
+            ]
+        );
+        let (before, after) = (Wait::StructureCopyBefore.global(), Wait::StructureCopyAfter.global());
+        assert_eq!(before.sync[1], SYNC_COPY_RTAS);
+        assert_eq!(after.sync[0] & SYNC_COPY_RTAS, SYNC_COPY_RTAS);
+        assert!(before.global_takes() && after.global_takes());
     }
 }

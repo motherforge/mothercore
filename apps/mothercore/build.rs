@@ -78,6 +78,10 @@ fn main() {
         // not while Windows starts the process: mods that read the host's
         // name then see `MOTHERCORE_HOST_NAME` (`src/host_name.rs`).
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winmm.dll");
+        // Under Wine this import would load `wined3d.dll` and start Wine's X11
+        // driver before `main`: the driver reads its `UseXIM` setting once, and
+        // `mothercore_hle::input_method::settle` has to write it first.
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3dcompiler_47.dll");
         // Windows reads `D3D12SDKVersion` when `d3d12.dll` is loaded: on
         // its first use, after `agility::choose` set it in `main`.
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");

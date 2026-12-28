@@ -3243,6 +3243,13 @@ fn headless_adapters_are_named_by_their_description() {
 }
 
 fn create() -> windows::core::Result<Host> {
+    // Under Wine, before vkd3d-proton makes its first device: UPLOAD heaps
+    // in system memory, and RADV's transfer queue entry for mothercore.exe.
+    if on_wine() {
+        wine_upload_heaps_in_system_memory();
+        let line = crate::drirc::ensure().line();
+        tracing::info!("{line}");
+    }
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
     // And PIX's capture libraries hook its making.
@@ -15722,6 +15729,43 @@ pub fn on_wine() -> bool {
     })
 }
 
+/// `current` with `option` added to vkd3d-proton's comma/semicolon list, or
+/// `None` when it is already there.
+fn with_vkd3d_option(current: &str, option: &str) -> Option<String> {
+    if current.split([',', ';']).any(|o| o.trim() == option) {
+        return None;
+    }
+    Some(if current.trim().is_empty() {
+        option.to_owned()
+    } else {
+        format!("{current},{option}")
+    })
+}
+
+/// Called before the host device is made: under Wine/Proton, asks
+/// vkd3d-proton to keep `UPLOAD` heaps in system memory
+/// (`VKD3D_CONFIG=no_upload_hvv`), as the Windows drivers do.
+/// `MOTHERCORE_WINE_UPLOAD_HVV=1` leaves vkd3d-proton's choice.
+///
+/// vkd3d-proton otherwise puts `UPLOAD` heaps in card memory written through
+/// the BAR (ReBAR) while `GPU_UPLOAD` is available, so staging memory can be
+/// split between system memory and BAR depending on load order. Writing
+/// through system memory (write-combined) avoids that run-to-run split.
+fn wine_upload_heaps_in_system_memory() {
+    const OPTION: &str = "no_upload_hvv";
+    if std::env::var("MOTHERCORE_WINE_UPLOAD_HVV").is_ok_and(|v| v.trim() == "1") {
+        tracing::info!("vkd3d-proton: UPLOAD heaps where it puts them (MOTHERCORE_WINE_UPLOAD_HVV=1)");
+        return;
+    }
+    let current = std::env::var("VKD3D_CONFIG").unwrap_or_default();
+    let Some(config) = with_vkd3d_option(&current, OPTION) else { return };
+    // SAFETY: the standard library sets environment variables under its own
+    // lock (SetEnvironmentVariableW), and vkd3d-proton reads VKD3D_CONFIG at
+    // the first device, which has not been made yet.
+    unsafe { std::env::set_var("VKD3D_CONFIG", &config) };
+    tracing::info!(config, "vkd3d-proton: UPLOAD heaps in system memory, not ReBAR (as on Windows)");
+}
+
 /// Copies host memory into title memory after a submission (what shaders
 /// wrote), leaving pages that are not mapped alone. Whether every byte was
 /// written: if not, a 4 KiB piece or more was not (others may have been).
@@ -19822,6 +19866,23 @@ impl Borderless {
     }
 }
 
+/// A borderless window's style: its frame removed, and under Wine also
+/// `WS_POPUP` (some Wayland compositors otherwise treat a frameless window
+/// as an undecorated window rather than a full-screen one). Upstream larp
+/// 54dff60fec, #4195.
+fn borderless_style(style: isize, wine: bool) -> isize {
+    let bare = style & !(WS_OVERLAPPEDWINDOW.0 as isize);
+    if wine { bare | WS_POPUP.0 as isize } else { bare }
+}
+
+/// The style saved before going borderless, put back while keeping whether
+/// the window is currently shown (a window that started borderless was saved
+/// before it was shown). Upstream larp 54dff60fec, #4195.
+fn restored_style(saved: isize, current: isize) -> isize {
+    let shown = WS_VISIBLE.0 as isize;
+    (saved & !shown) | (current & shown)
+}
+
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
 fn switch_borderless(hwnd: HWND) {
@@ -19834,7 +19895,8 @@ fn switch_borderless(hwnd: HWND) {
     // SAFETY: our caller's window, on its own thread; plain calls on it.
     unsafe {
         if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
+            let current = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, restored_style(was.style, current));
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
             let _ = SetWindowPlacement(hwnd, &was.placement);
             // The frame put back is drawn; also drop HWND_TOPMOST if composed borderless set it.
@@ -19857,9 +19919,8 @@ fn switch_borderless(hwnd: HWND) {
         }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let frame = WS_OVERLAPPEDWINDOW.0 as isize;
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, borderless_style(style, on_wine()));
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
         // Only trim 1px off borderless height when the swap chain exceeds the monitor's
@@ -21271,5 +21332,34 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+#[cfg(test)]
+mod wine_linux_defaults_tests {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE};
+
+    use super::{borderless_style, restored_style, with_vkd3d_option};
+
+    #[test]
+    fn vkd3d_config_gets_no_upload_hvv_only_once_and_keeps_existing_options() {
+        let opt = "no_upload_hvv";
+        assert_eq!(with_vkd3d_option("", opt).as_deref(), Some(opt));
+        assert_eq!(
+            with_vkd3d_option("pipeline_library_app_cache", opt).as_deref(),
+            Some("pipeline_library_app_cache,no_upload_hvv")
+        );
+        assert_eq!(with_vkd3d_option("no_upload_hvv", opt), None);
+        assert_eq!(with_vkd3d_option("fault; no_upload_hvv", opt), None);
+    }
+
+    #[test]
+    fn a_borderless_window_is_a_popup_under_wine_and_comes_back_shown() {
+        let (framed, shown) = (WS_OVERLAPPEDWINDOW.0 as isize, WS_VISIBLE.0 as isize);
+        let popup = WS_POPUP.0 as isize;
+        assert_eq!(borderless_style(framed | shown, false), shown);
+        assert_eq!(borderless_style(framed | shown, true), popup | shown);
+        assert_eq!(restored_style(framed, popup | shown), framed | shown);
+        assert_eq!(restored_style(framed | shown, popup), framed);
     }
 }

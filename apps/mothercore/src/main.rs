@@ -505,6 +505,11 @@ fn main() -> Result<()> {
         return mothercore_launcher::run_embedded();
     }
     let cli = Cli::parse();
+    // Before anything creates a window or asks for a key: under Wine, keep
+    // the desktop input method from holding the game's keys back.
+    if matches!(cli.command, Command::Run { .. }) {
+        mothercore_hle::input_method::settle().log();
+    }
     mothercore_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {

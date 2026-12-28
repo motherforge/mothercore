@@ -21,6 +21,7 @@ mod cullfirst;
 mod detile_gpu;
 mod metrics;
 mod drivercache;
+mod drirc;
 mod driverthreads;
 mod renderopt;
 mod submitahead;
