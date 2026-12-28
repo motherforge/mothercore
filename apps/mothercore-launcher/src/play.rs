@@ -184,7 +184,7 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     file.push(("vsync", s.get("vsync").into()));
     // Shared launcher/F10/runtime schema in `settings.ini` (`[layer]`): profile,
     // overlay mode (Full=classic, Medium=wide, Small=mini) and whether the panel shows at start.
-    file.push(("profile", s.get("console").into()));
+    file.push(("profile", effective_console(s)));
     file.push(("overlay_style", overlay_style_of(s.get("overlay_style")).into()));
     file.push(("perf_overlay", if s.on("perf_panel") { "1" } else { "0" }.into()));
     let menu_style = match s.get("menu_style") {
@@ -474,6 +474,14 @@ pub fn overlay_style_of(value: &str) -> &'static str {
         "mini" | "small" => "mini",
         _ => "classic",
     }
+}
+
+/// The console profile in effect for `s`: a preset profile (`PS5 Pro`, `Performance`) whose
+/// preset choices were customized counts as its base console (`Series X`), so the launcher
+/// ini, the game's `settings.ini` and the environment never disagree about the profile.
+pub fn effective_console(s: &Settings) -> String {
+    let cur = s.get("console");
+    crate::profiles::drifted_base(cur, |key| s.get(key)).unwrap_or(cur).to_owned()
 }
 
 /// The canonical launcher profile id from a shared/F10 value.
@@ -859,7 +867,7 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     };
     let bin = &layer.bin;
     set(&mut e, "MOTHERCORE_GAME_DIR", s.get("game_dir").trim().to_owned());
-    let profile = s.get("console").trim().to_ascii_lowercase();
+    let profile = effective_console(s).trim().to_ascii_lowercase();
     set(&mut e, "MOTHERCORE_PROFILE", profile);
     set(&mut e, "MOTHERCORE_DATA_DIR", layer.home.join("data").display().to_string());
     set(&mut e, "MOTHERCORE_CACHE_DIR", crate::paths::cache_dir(&layer.home, s.get("cache_dir")).display().to_string());
@@ -986,8 +994,8 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
 pub fn arguments(s: &Settings) -> Vec<String> {
     // Dora's Bench Mode: a launch-only console override that leaves the profile intact.
     let bench = s.get("bench_mode");
-    let profile = s.get("console");
-    let console = if bench == "series-s" || bench == "series-x" { bench } else { profile };
+    let profile = effective_console(s);
+    let console = if bench == "series-s" || bench == "series-x" { bench.to_owned() } else { profile };
     let mut a = vec![
         "run".to_owned(),
         paths::game_exe_path(Path::new(s.get("game_dir").trim())).display().to_string(),
@@ -2008,6 +2016,9 @@ mod tests {
         let d = scratch("profiles");
         let mut s = Settings::default();
         s.set("console", "performance");
+        for (key, value) in crate::profiles::get("performance").unwrap().hooks {
+            s.set(key, *value);
+        }
         let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
         let get = |e: &[(String, String)], k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str().to_owned());
         assert_eq!(get(&e, "MOTHERCORE_PROFILE").as_deref(), Some("performance"));
@@ -2016,6 +2027,29 @@ mod tests {
         let (file, _) = menu_choices(&s, Some(&layer_in(&d, false, false)));
         assert!(!file.iter().any(|(k, _)| *k == "allow_gate_violations"));
         assert_eq!(file.iter().find(|(k, _)| *k == "profile").map(|(_, v)| v.as_str()), Some("performance"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_customized_preset_profile_uses_its_base_console_in_env_args_and_file() {
+        let d = scratch("profile-custom");
+        let layer = layer_in(&d, false, true);
+        let mut s = Settings::default();
+        s.set("console", "performance");
+        for (key, value) in crate::profiles::get("performance").unwrap().hooks {
+            s.set(key, *value);
+        }
+        // What the player chose after picking Performance: DLSS at Ultra Quality.
+        s.set("upscaler", "dlss ultra quality");
+        let e = environment(&s, &layer, true, "20260101-000000");
+        let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(get("MOTHERCORE_PROFILE").as_deref(), Some("series-x"));
+        assert_eq!(arguments(&s)[3..5], ["--console".to_owned(), "series-x".to_owned()]);
+        let (file, _) = menu_choices(&s, Some(&layer));
+        let val = |k: &str| file.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+        assert_eq!(val("profile"), Some("series-x"));
+        assert_eq!(val("upscaler"), Some("dlss"));
+        assert_eq!(val("upscaler_mode"), Some("ultra quality"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

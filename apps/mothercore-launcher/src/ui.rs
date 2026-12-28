@@ -655,6 +655,7 @@ impl App {
             root,
         };
         app.take_f10_changes();
+        app.reconcile_profile();
         app.refresh_setup();
         app
     }
@@ -782,6 +783,7 @@ impl App {
     /// failed write is retried while the two differ and said once, not every frame. True
     /// when the file on disk now holds these settings.
     fn save_settings(&mut self) -> bool {
+        self.reconcile_profile();
         match self.s.save(&self.root.ini()) {
             Ok(()) => {
                 self.saved = self.s.clone();
@@ -2421,7 +2423,20 @@ impl App {
 
     /// The display name of the active console/performance profile.
     fn profile_label(&self) -> &'static str {
-        crate::profiles::label(self.s.get("console"))
+        crate::profiles::label(&crate::play::effective_console(&self.s))
+    }
+
+    /// Keeps the Console profile in step with the choices: a preset profile (`PS5 Pro`,
+    /// `Performance`) whose preset choice was changed falls back to its base console, so
+    /// `launcher.ini`, the environment and `settings.ini` agree on the profile in effect.
+    fn reconcile_profile(&mut self) -> bool {
+        let base = {
+            let s = &self.s;
+            crate::profiles::drifted_base(s.get("console"), |key| s.get(key))
+        };
+        let Some(base) = base else { return false };
+        self.s.set("console", base);
+        true
     }
 
     /// Applies the profile's preset hooks.
@@ -4569,6 +4584,7 @@ impl eframe::App for App {
             self.run(then, &ctx);
             ctx.request_repaint();
         }
+        self.reconcile_profile();
         match self.save_debounce.tick(std::time::Instant::now(), &self.s, &self.saved) {
             SaveTick::Idle => {}
             SaveTick::Wait(wait) => ctx.request_repaint_after(wait),
@@ -4909,8 +4925,9 @@ mod tests {
         text.push_str("console = performance\r\nallow_gate_violations = on\r\nresolution = 2560x1440\r\nupscaler = dlss quality\r\nframe_rate = 120\r\n");
         std::fs::write(&ini, text).unwrap();
         let (mut app, ctx) = app_in(&dir);
-        // The old file still loads, with its other explicit choices kept.
-        assert_eq!(app.s.get("console"), "performance");
+        // The old file still loads, with its other explicit choices kept. Its custom choices
+        // no longer match the Performance preset, so the profile is its base console.
+        assert_eq!(app.s.get("console"), "series-x");
         assert_eq!(app.s.get("resolution"), "2560x1440");
         assert_eq!(app.s.get("upscaler"), "dlss quality");
         assert_eq!(app.s.get("frame_rate"), "120");
@@ -4923,6 +4940,31 @@ mod tests {
         assert_eq!(app.s.get("resolution"), "1920x1080");
         assert_eq!(app.s.get("upscaler"), "fsr performance");
         assert!(!app.s.on("priority"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn customizing_a_preset_profile_keeps_launcher_env_and_settings_ini_in_step() {
+        let dir = folder("profile-sync", true, true);
+        std::fs::create_dir_all(dir.join("bin").join("dlss")).unwrap();
+        std::fs::write(dir.join("bin").join("dlss").join("nvngx_dlss.dll"), b"x").unwrap();
+        std::fs::write(dir.join("game").join("MicrosoftGame.config"), "<TitleId>ABCDEF01</TitleId>").unwrap();
+        let (mut app, _ctx) = app_in(&dir);
+        app.set_profile("performance");
+        assert_eq!((app.s.get("console"), app.s.get("resolution")), ("performance", "1920x1080"));
+        // The player then picks DLSS Ultra Quality instead of the preset's FSR Performance.
+        app.s.set("upscaler", "dlss ultra quality");
+        assert!(app.save_settings());
+        assert_eq!(app.s.get("console"), "series-x");
+        let launcher = std::fs::read_to_string(dir.join("launcher.ini")).unwrap();
+        assert!(launcher.lines().any(|l| l.trim() == "console = series-x"), "{launcher}");
+        let settings = std::fs::read_to_string(dir.join("data").join("ABCDEF01").join("settings.ini")).unwrap();
+        let value = |key: &str| crate::options::value_in(&settings, key);
+        assert_eq!(value("profile").as_deref(), Some("series-x"));
+        assert_eq!(value("upscaler").as_deref(), Some("dlss"));
+        assert_eq!(value("upscaler_mode").as_deref(), Some("ultra quality"));
+        let env = crate::play::environment(&app.s, app.root.layer.as_ref().unwrap(), true, "20260101-000000");
+        assert!(env.iter().any(|(k, v)| k == "MOTHERCORE_PROFILE" && v == "series-x"), "{env:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

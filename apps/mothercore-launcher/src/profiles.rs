@@ -73,6 +73,19 @@ pub fn label(id: &str) -> &'static str {
     get(id).map_or("Series X", |p| p.label)
 }
 
+/// The base console a preset profile (`PS5 Pro`, `Performance`) drifts to once one of its
+/// preset choices no longer matches the current settings: `None` when the profile has no
+/// preset hooks or still matches all of them. Keeps the profile key and badge in step with
+/// the choices written to `launcher.ini`, the environment and `settings.ini`.
+pub fn drifted_base<'a>(id: &str, value: impl Fn(&str) -> &'a str) -> Option<&'static str> {
+    let def = get(id)?;
+    if def.hooks.is_empty() {
+        return None;
+    }
+    let differs = def.hooks.iter().any(|(key, want)| value(key) != *want);
+    differs.then_some(def.base_console)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,5 +107,21 @@ mod tests {
         let perf = get("performance").unwrap();
         assert!(perf.hooks.iter().any(|(k, v)| *k == "upscaler" && *v == "fsr performance"));
         assert!(perf.hooks.iter().any(|(k, v)| *k == "resolution" && *v == "1920x1080"));
+    }
+
+    #[test]
+    fn a_preset_profile_falls_back_to_its_base_console_when_a_hook_is_customized() {
+        let perf: std::collections::BTreeMap<&str, &str> = get("performance").unwrap().hooks.iter().copied().collect();
+        let value = |k: &str| perf.get(k).copied().unwrap_or("default");
+        assert_eq!(drifted_base("performance", value), None, "preset still matches");
+        assert_eq!(drifted_base("series-x", |_| "anything"), None, "no hooks");
+        assert_eq!(drifted_base("series-s", |_| "anything"), None, "no hooks");
+        let custom = |k: &str| if k == "upscaler" { "dlss ultra quality" } else { value(k) };
+        assert_eq!(drifted_base("performance", custom), Some("series-x"));
+        let custom = |k: &str| if k == "resolution" { "2560x1440" } else { value(k) };
+        assert_eq!(drifted_base("performance", custom), Some("series-x"));
+        let pro: std::collections::BTreeMap<&str, &str> = get("ps5-pro").unwrap().hooks.iter().copied().collect();
+        let custom = |k: &str| if k == "frame_rate" { "120" } else { pro.get(k).copied().unwrap_or("default") };
+        assert_eq!(drifted_base("ps5-pro", custom), Some("series-x"));
     }
 }
