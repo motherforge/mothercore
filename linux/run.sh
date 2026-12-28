@@ -192,7 +192,9 @@ fi
 export MOTHERCORE_CACHE_DIR="${MOTHERCORE_CACHE_DIR:-$(mothercore_to_wine_path "$MOTHERCORE_LINUX_CACHE")}"
 export MOTHERCORE_DATA_DIR="${MOTHERCORE_DATA_DIR:-$(mothercore_to_wine_path "$MOTHERCORE_LINUX_DATA/data")}"
 
-# What settings.ini sets (by hand or in the F10 menu) wins over these defaults.
+# The frame-rate cap is the only setting defaulted here; what settings.ini sets
+# (by hand or in the F10 menu) wins over it. Upscaler, upscaler mode, frame
+# generation/generator and Reflex are left to settings.ini and F10.
 mothercore_default_unless_saved MOTHERCORE_FRAME_RATE frame_rate 60
 # Leave MOTHERCORE_PRELOAD_THREADS unset unless the user chose one so mothercore's
 # RAM- and UMA-aware worker cap protects 16 GB systems and handhelds (#456, #755).
@@ -216,13 +218,12 @@ case "$GPU_VENDOR" in
 
     if [[ -e "$MOTHERCORE_LINUX_DLSS_DIR/nvngx_dlss.dll" ]]; then
       export MOTHERCORE_DLSS_PATH="${MOTHERCORE_DLSS_PATH:-$(mothercore_to_wine_path "$MOTHERCORE_LINUX_DLSS_DIR")}"
-      mothercore_default_unless_saved MOTHERCORE_UPSCALER upscaler dlss
-      mothercore_default_unless_saved MOTHERCORE_UPSCALER_SCALE upscaler_mode balanced
-      mothercore_default_unless_saved MOTHERCORE_REFLEX reflex boost
+      # MOTHERCORE_UPSCALER, MOTHERCORE_UPSCALER_SCALE, MOTHERCORE_REFLEX,
+      # MOTHERCORE_FRAME_GENERATION and MOTHERCORE_FRAME_GENERATOR are not
+      # defaulted here: settings.ini and F10 control them. A value set by the
+      # user (environment or linux.env) still passes through as-is.
       dlss_symlinks+=("$MOTHERCORE_LINUX_DLSS_DIR/nvngx_dlss.dll")
       if [[ -e "$MOTHERCORE_LINUX_DLSS_DIR/nvngx_dlssg.dll" ]]; then
-        mothercore_default_unless_saved MOTHERCORE_FRAME_GENERATION frame_generation 2x
-        mothercore_default_unless_saved MOTHERCORE_FRAME_GENERATOR frame_generator dlss
         dlss_symlinks+=("$MOTHERCORE_LINUX_DLSS_DIR/nvngx_dlssg.dll")
       fi
       if [[ -e "$MOTHERCORE_LINUX_DLSS_DIR/nvngx_dlssd.dll" ]]; then
@@ -254,10 +255,8 @@ case "$GPU_VENDOR" in
         *) export RADV_EXPERIMENTAL="${RADV_EXPERIMENTAL},transfer_queue" ;;
       esac
     fi
-    if [[ -n "${MOTHERCORE_FSR_PATH:-}" ]]; then
-      mothercore_default_unless_saved MOTHERCORE_UPSCALER upscaler fsr
-      mothercore_default_unless_saved MOTHERCORE_UPSCALER_SCALE upscaler_mode balanced
-    fi
+    # Upscaler and upscaler mode are left to settings.ini and F10; only a
+    # variable the user set (environment or linux.env) is passed through.
     ;;
 esac
 

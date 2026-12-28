@@ -6,6 +6,7 @@
 set -euo pipefail
 
 COMMON="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/../common.sh"
+RUN_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/../run.sh"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 failures=0
@@ -31,6 +32,22 @@ upscaler_with() {
   )
 }
 
+# What MOTHERCORE_UPSCALER_SCALE ends as with settings.ini text $1.
+scale_with() {
+  local data
+  data="$(mktemp -d "$TMP/data.XXXX")"
+  mkdir -p "$data/data/0000/"
+  printf '%b' "$1" >"$data/data/0000/settings.ini"
+  (
+    unset MOTHERCORE_UPSCALER_SCALE
+    # shellcheck source=/dev/null
+    source "$COMMON"
+    MOTHERCORE_LINUX_DATA="$data"
+    mothercore_default_unless_saved MOTHERCORE_UPSCALER_SCALE upscaler_mode balanced
+    env | sed -n 's/^MOTHERCORE_UPSCALER_SCALE=//p'
+  )
+}
+
 check() {
   if [[ "$2" == "$3" ]]; then
     passes=$((passes + 1))
@@ -50,6 +67,15 @@ check "a comment sets nothing" "$(upscaler_with '# upscaler = off\n; upscaler = 
 check "another option sets nothing" "$(upscaler_with 'upscaler_mode = quality\n')" dlss
 check "the user's variable wins over the file" "$(upscaler_with 'upscaler=off\n' fsr)" fsr
 check "the user's off wins over the default" "$(upscaler_with - off)" off
+
+check "upscaler_mode=default is saved: no balanced default" "$(scale_with 'upscaler_mode = default\n')" ""
+check "upscaler_mode=native is saved: no balanced default" "$(scale_with 'upscaler_mode = native\n')" ""
+check "no upscaler_mode line: the balanced default" "$(scale_with 'upscaler = off\n')" balanced
+
+# run.sh must leave upscaler, upscaler mode, frame generation/generator and
+# Reflex to settings.ini and F10: no mothercore_default_unless_saved call for them.
+injected="$(grep -E 'mothercore_default_unless_saved[[:space:]]+MOTHERCORE_(UPSCALER|UPSCALER_SCALE|FRAME_GENERATION|FRAME_GENERATOR|REFLEX)([[:space:]]|$)' "$RUN_SH" || true)"
+check "run.sh injects no upscaler, mode, frame-generation or reflex default" "$injected" ""
 
 printf '\n%d passed, %d failed\n' "$passes" "$failures"
 [[ "$failures" -eq 0 ]]

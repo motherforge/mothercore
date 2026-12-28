@@ -112,8 +112,11 @@ mothercore_load_config() {
   export MOTHERCORE_LINUX_LOG="${MOTHERCORE_LINUX_LOG:-$MOTHERCORE_LINUX_DATA/play.log}"
 }
 
-# Whether a settings.ini of the layer sets option $1 to something other than
-# `default`. A variable outranks the file, so a default of ours must stay unset then.
+# Whether a settings.ini of the layer sets option $1. A variable outranks the
+# file, so a default of ours must stay unset when the file chooses for the
+# option. Values other than `default` count, and `upscaler_mode = default` also
+# counts: choosing the built-in mode is still the player's choice, not an
+# unset option to replace with run.sh's balanced default.
 mothercore_setting_saved() {
   local key="$1" file line name value
   for file in "$MOTHERCORE_LINUX_DATA"/data/*/settings.ini; do
@@ -124,7 +127,8 @@ mothercore_setting_saved() {
       value="${line#*=}"
       name="${name//[[:space:]]/}"
       value="${value//[[:space:]]/}"
-      [[ "${name,,}" == "$key" && -n "$value" && "${value,,}" != "default" ]] && return 0
+      [[ "${name,,}" == "$key" && -n "$value" ]] || continue
+      [[ "${value,,}" != "default" || "$key" == "upscaler_mode" ]] && return 0
     done <"$file"
   done
   return 1
