@@ -10,20 +10,18 @@ GPL-3.0-or-later projects and was modified afterwards: everything was renamed,
 some files were removed or rewritten, and the work continues here. Where the
 code came from:
 
-- Mothercore Runtime (GPL-3.0) and its
+- The original upstream larp runtime (GPL-3.0-or-later) and its
   contributors: the loader, the runtime services, the Direct3D 12 back end and
   the shader recompiler. GPL-3.0-or-later.
-- mothercore (https://github.com/motherforge/mothercore), commit 1c2a608 and the
-  community fork built on it (up to its commit 7643ba7, 06/12/2026), by
-  gamingwithhomie and the
+- Upstream larp community fork, commit 1c2a608 and the community fork built on
+  it (up to its commit 7643ba7, 06/12/2026), by gamingwithhomie and the
   people whose pull requests it carries: host ray tracing in place of the
   console's structure builder, the replacement shaders and much of the
   renderer. GPL-3.0-or-later.
-- upstream-amd (https://github.com/motherforge/mothercore), commit
-  a02f916 (2026.12.05-amd-4.1): the direct base of this tree (the fixed view
-  heap and the other AMD fixes, the mouse and keyboard port); its later
-  commits up to 122dec1d (2026.12.07-amd-4.6), among them FSR frame
-  generation through AMD's swap chain.
+- upstream-amd, commit a02f916 (2026.12.05-amd-4.1): the direct base of this
+  tree (the fixed view heap and the other AMD fixes, the mouse and keyboard
+  port); its later commits up to 122dec1d (2026.12.07-amd-4.6), among them FSR
+  frame generation through AMD's swap chain.
 - jaxe (https://github.com/MrEikka/jaxe), by MrEikka, GPL-3.0: Intel XeSS
   frame generation (crates/mothercore-gpu/src/xefg.rs), carried by upstream-amd.
 - Darner (https://github.com/tyr0nsur/Darner) and its contributors,
@@ -101,6 +99,13 @@ code came from:
   (crates/mothercore-gpu/src/pipeline/host.rs), the repair of streamed textures
   that miss levels, after VODKA #4020 (crates/mothercore-gpu/src/mips.rs), and
   XInput rumble beside SDL (crates/mothercore-hle/src/modules/gameinput/sdl.rs).
+- ReVIve (https://gitgud.io/Jrjy3/ReVIve), GPL-3.0-or-later: Wine/Proton
+  improvements — VKD3D_CONFIG=no_upload_hvv and borderless WS_POPUP handling
+  (crates/mothercore-gpu/src/host.rs), ~/.drirc RADV transfer queue setup
+  (crates/mothercore-gpu/src/drirc.rs), RDNA 4 RADV_DEBUG=bvh4 detection
+  (linux/common.sh, linux/run.sh), Wine UseXIM input method handling
+  (crates/mothercore-hle/src/input_method.rs), and NVIDIA ray-tracing structure
+  handling under Wine (crates/mothercore-gpu/src/rt.rs, barriers.rs).
 - The trees named in the NOTICE of the earlier Mothercore (branch
   perf/optimization of this repository), for the work brought over from it.
 
