@@ -920,6 +920,21 @@ fn reads_positions(file: &File) -> bool {
     })
 }
 
+/// Whether a replacement read at the start may read triangles' positions (its `.views`
+/// declare them, or its container or a variant's binds their pool). Nothing else reads them.
+pub(crate) fn any_reads_positions() -> bool {
+    fn one(file: &File) -> bool {
+        reads_positions(file)
+            || file.views.iter().any(|v| v.positions)
+            || [&file.wide, &file.od].into_iter().flatten().any(|f| one(f))
+    }
+    match FOLDER.get() {
+        Some(Ok(files)) => files.values().any(one),
+        // Not read (yet): unknown, so yes.
+        _ => true,
+    }
+}
+
 /// vkd3d-proton's hash of a shader (`vkd3d_shader_hash`, FNV-1 over the
 /// bytes): the name of its dumps (`VKD3D_SHADER_DUMP_PATH`).
 fn fnv1(bytes: &[u8]) -> u64 {

@@ -100,6 +100,16 @@ fn asked(value: Option<&str>) -> Mode {
 }
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// Whether a long phase that waits at a gate goes in front too
+/// (`MOTHERCORE_PHASE_ORDER_GATED`: on unless `0` or `off`). Seen in a batch
+/// as the title queues it (2026-12-28): the phases that "wait for another"
+/// name one of three gates, each first named by a short phase near the
+/// batch's front, and the two longest of them (some 10 ms each) stood so
+/// late that they began 11 and 13 ms into a frame queued whole at 1.2 ms.
+/// The first phase of a batch to name a gate is never moved, and two
+/// threads go on in the title's order, so what opens a gate is reached as
+/// before.
+static GATED: AtomicBool = AtomicBool::new(false);
 /// Whether batches are put in order (and wakes held).
 static ORDERS: AtomicBool = AtomicBool::new(false);
 /// Whether the wakes go out after the lock is given back.
@@ -259,6 +269,64 @@ unsafe fn weight(task: usize) -> u32 {
     }
 }
 
+/// The gate a queued phase waits at (0: none).
+///
+/// # Safety
+/// `task` is a task in the title's queue, or 0.
+unsafe fn gate_of(task: usize) -> usize {
+    if task == 0 {
+        return 0;
+    }
+    // SAFETY: as `weight`.
+    unsafe {
+        let phase = (task as *const usize).read();
+        if phase == 0 { 0 } else { ((phase + PHASE_WAITS_FOR) as *const usize).read() }
+    }
+}
+
+/// A queued phase's mean time, whether it waits or not.
+///
+/// # Safety
+/// `task` is a task in the title's queue, not 0, that names a phase.
+unsafe fn length(task: usize) -> u32 {
+    // SAFETY: as `weight`.
+    unsafe {
+        let phase = (task as *const usize).read();
+        let function = ((phase + PHASE_FUNCTION) as *const usize).read().wrapping_sub(BASE.load(Relaxed));
+        timed(key(function, ((phase + PHASE_NUMBER) as *const u32).read()))
+    }
+}
+
+/// A queued phase's weight for the order, the batch read front to back:
+/// `weight`, and where `gated`, a phase that waits at a gate an earlier phase
+/// of the batch named has its mean time too. The first to name a gate keeps
+/// its place (weight 0), so no phase is put before the one that opens its
+/// gate; `gates` and `seen` are the gates named so far.
+///
+/// # Safety
+/// `task` is a task in the title's queue, or 0.
+unsafe fn weight_at_gates(task: usize, gated: bool, gates: &mut [usize; 16], seen: &mut usize) -> u32 {
+    // SAFETY: the caller's.
+    let weight = unsafe { weight(task) };
+    if weight != 0 || !gated {
+        return weight;
+    }
+    // SAFETY: the caller's.
+    let gate = unsafe { gate_of(task) };
+    if gate == 0 {
+        return 0;
+    }
+    if gates[..*seen].contains(&gate) {
+        // SAFETY: it names a gate, so it names a phase.
+        return unsafe { length(task) };
+    }
+    if *seen < gates.len() {
+        gates[*seen] = gate;
+        *seen += 1;
+    }
+    0
+}
+
 /// Puts the batch in the queue in order. With the queue's lock held, before
 /// any thread is woken for it.
 ///
@@ -286,10 +354,13 @@ unsafe fn put_in_order(woken: usize) {
     let mut weights = [0u32; RING_PLACES];
     let mut kept = [false; RING_PLACES];
     let mut still = [false; MOST_IN_FRONT];
+    // The gates named so far in the batch: the first to name one stays.
+    let mut gates = [0usize; 16];
+    let mut gates_seen = 0;
     for i in 0..count {
         // SAFETY: as above; the task is one the title queued.
         tasks[i] = unsafe { ring.add(place(i)).read() };
-        weights[i] = unsafe { weight(tasks[i]) };
+        weights[i] = unsafe { weight_at_gates(tasks[i], GATED.load(Relaxed), &mut gates, &mut gates_seen) };
         if let Some(n) = IN_FRONT.iter().position(|f| f.load(Relaxed) == tasks[i]) {
             (kept[i], still[n]) = (true, true);
         }
@@ -439,6 +510,9 @@ pub(crate) unsafe fn install(base: usize, threads: usize) {
     // One alone sends what is held too, which is only sooner than needed.
     WAKES_AFTER_UNLOCK.store(after_unlock == [true, true], Relaxed);
     ORDERS.store(true, Relaxed);
+    let gated = !std::env::var("MOTHERCORE_PHASE_ORDER_GATED").is_ok_and(|v| matches!(v.trim(), "0" | "off"));
+    GATED.store(gated, Relaxed);
+    tracing::info!("perf: long render phases that wait at a gate start early too (MOTHERCORE_PHASE_ORDER_GATED) on={gated}");
     tracing::info!(
         threads,
         wakes_after_unlock = after_unlock == [true, true],
@@ -525,6 +599,38 @@ mod tests {
         assert_eq!((timed(a), timed(b)), (4_000, 500));
         let longest = longest();
         assert!(longest.contains(&(1, 0x7F00_1000, 4_000)) && longest.contains(&(2, 0x7F00_1000, 500)));
+    }
+
+    #[test]
+    fn a_long_phase_at_a_gate_is_weighed_once_another_has_named_its_gate() {
+        // Records as the title queues them: what the phase waits for, its
+        // function, and its number in the high half of the fourth word.
+        let phase = |gate: usize, function: usize, number: usize| [gate, function, 0, number << 32];
+        let (free, opener, long, short, other) = (
+            phase(0, 0x7E00_2000, 1),
+            phase(0xA000, 0x7E00_2000, 83),
+            phase(0xA000, 0x7E00_2000, 25),
+            phase(0xA000, 0x7E00_2000, 26),
+            phase(0xB000, 0x7E00_2000, 11),
+        );
+        for (record, micros) in [(&free, 17_000), (&opener, 40), (&long, 9_000), (&short, 300), (&other, 9_500)] {
+            time(key(record[PHASE_FUNCTION / 8], (record[3] >> 32) as u32), micros);
+        }
+        let tasks = [&free, &opener, &long, &short, &other, &long].map(|record| [record.as_ptr() as usize]);
+        let weigh = |gated: bool| {
+            let (mut gates, mut seen) = ([0usize; 16], 0);
+            // SAFETY: each task names a record above, and 0 is allowed.
+            let weights: Vec<u32> = std::iter::once(0)
+                .chain(tasks.iter().map(|task| task.as_ptr() as usize))
+                .map(|task| unsafe { weight_at_gates(task, gated, &mut gates, &mut seen) })
+                .collect();
+            (weights, seen)
+        };
+        // The first to name a gate stays where it is, however long; those
+        // after it at the same gate have their time.
+        assert_eq!(weigh(true), (vec![0, 17_000, 0, 9_000, 300, 0, 9_000], 2));
+        // Off: as before, only a phase that waits for nothing is weighed.
+        assert_eq!(weigh(false), (vec![0, 17_000, 0, 0, 0, 0, 0], 0));
     }
 
     #[test]

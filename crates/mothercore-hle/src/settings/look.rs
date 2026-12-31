@@ -1053,7 +1053,12 @@ fn value_of(opt: &super::Opt) -> Option<f64> {
 
 /// The output size chosen (at the next start), else the console's default.
 fn output_size(s: &State) -> (u32, u32) {
-    match opt_of(s, "resolution").and_then(value_of) {
+    let chosen = opt_of(s, "resolution").and_then(|o| match &o.env {
+        Some((_, v)) => Some(*v),
+        None => super::series_s_output(o.def, o.wanted, crate::console::current() == crate::console::Console::SeriesS)
+            .map(|i| o.def.choices[i].value),
+    });
+    match chosen {
         Some(v) => mothercore_game::settings::size_of(v),
         None if crate::console::current() == crate::console::Console::SeriesS => (1920, 1080),
         None => (3840, 2160),

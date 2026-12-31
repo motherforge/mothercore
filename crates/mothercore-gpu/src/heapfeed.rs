@@ -24,6 +24,14 @@
 //! was made for is worked out again under the lock before it is cut
 //! (`Feed`).
 //!
+//! Where the card buffer lies in card memory the CPU maps, an announcement
+//! holds nothing of the feed's: its bytes go straight into the buffer. It
+//! then takes no lock of the feed's at all (`MOTHERCORE_FED_STRIPED`,
+//! [`written_mapped`]): the copy is made under a lock per 16 KiB of the
+//! heap ([`through`]), so two copies of the same bytes still follow one
+//! another, and the card's own ranges are read behind a gate that a change
+//! of them waits at ([`Own`]), so no announcement is at work across one.
+//!
 //! Diagnostics builds, `MOTHERCORE_HEAP_CHECK=1`: the feed keeps a model in
 //! the PC's memory of every byte it queued, the first fill's included, and
 //! at each flip ([`flipped`]) compares title memory with it over the heap's
@@ -51,7 +59,8 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -411,6 +420,13 @@ impl Feed {
                 written_through();
                 return Ok(());
             }
+            if crate::perf_flags::fed_striped() {
+                // Stripe by stripe, as the announcements that take no lock
+                // of the feed's go ([`through`]): a copy made under this
+                // lock and one of theirs follow one another there.
+                through(self.mapped, start, from, to);
+                return Ok(());
+            }
             take(from, into, to - from);
             written_through();
             return Ok(());
@@ -447,6 +463,218 @@ fn written_through() {
     };
     #[cfg(not(target_arch = "x86_64"))]
     std::sync::atomic::fence(Ordering::SeqCst);
+}
+
+/// The card buffer's first byte as the CPU maps it (`Feed::mapped`), asked
+/// with no lock. Set once, under the feed's lock, before [`RANGE`] is
+/// ([`fill`]): a caller that finds the range finds it. 0: fed by copies.
+static MAPPED: AtomicUsize = AtomicUsize::new(0);
+
+/// On a line of the cache of its own: what one thread writes at every
+/// announcement does not take the line another thread's lies in.
+#[repr(align(64))]
+struct Apart<T>(T);
+
+/// The bytes of the heap that share a lock on their way into the mapped
+/// card buffer ([`through`]). An announcement is some hundred bytes as a
+/// rule (a record, a material's table), and takes one.
+const STRIPE_BYTES: usize = 16 << 10;
+
+/// The locks of the stripes: stripe `i` of the heap has lock `i % STRIPES`.
+/// Stripes 16 MiB apart share one, which costs a wait at most.
+const STRIPES: usize = 1024;
+
+static STRIPE: [Apart<Mutex<()>>; STRIPES] = [const { Apart(Mutex::new(())) }; STRIPES];
+
+/// Title bytes `[from, to)` of the heap, which begins at `start`, straight
+/// into the card buffer mapped at `mapped`, a stripe at a time: a stripe's
+/// bytes are taken and stored, and the stores drained ([`written_through`]),
+/// under that stripe's lock. So of two copies of the same bytes the one
+/// that has the stripe later reads title memory later and stores later, as
+/// under the feed's one lock, while copies of other stripes do not wait
+/// for one another. One lock is held at a time, in rising order, and
+/// nothing else is taken under it.
+fn through(mapped: usize, start: usize, from: usize, to: usize) {
+    let mut at = from;
+    while at < to {
+        let stripe = (at - start) / STRIPE_BYTES;
+        let stop = to.min(start + (stripe + 1) * STRIPE_BYTES);
+        let held = STRIPE[stripe % STRIPES].0.lock().unwrap_or_else(|e| e.into_inner());
+        take(at, (mapped + (at - start)) as *mut u8, stop - at);
+        written_through();
+        drop(held);
+        at = stop;
+    }
+}
+
+/// The most ranges of the card's own that announcements read with no lock
+/// ([`Own`]): the title has two frame heaps of the card's, of three buffers
+/// at most. With more, every announcement goes by the feed's lock.
+const OWN_MOST: usize = 8;
+
+/// The counts of the announcements at work (`Own::inside`): a thread
+/// counts in one of them, its own as a rule.
+const OWN_SHARDS: usize = 32;
+
+/// The card's own ranges ([`cards_own`]) for the announcements that take
+/// no lock of the feed's ([`written_mapped`]), behind a gate. An
+/// announcement is counted in while it works by them; a change of them
+/// shuts the gate, waits until none is counted in, changes them and opens
+/// it. So no announcement is at work across a change, as none is under the
+/// feed's one lock, and announcements neither wait for one another here
+/// nor write a line of memory they share ([`Apart`]).
+///
+/// Each side writes its own word and then reads the other's, all in one
+/// order (`SeqCst`): an announcement that read the gate open was counted
+/// before the gate was shut, so the change sees its count and waits for
+/// it; one that reads it shut goes by the feed's lock, which the change
+/// holds.
+struct Own {
+    /// A change is at work ([`Own::set`]).
+    changing: AtomicBool,
+    /// The announcements at work by the ranges: a count per shard.
+    inside: [Apart<AtomicU32>; OWN_SHARDS],
+    /// How many of `ranges` are set; over [`OWN_MOST`]: more than there is
+    /// room for.
+    len: AtomicUsize,
+    /// `[from, to)`, sorted and apart. Written with the gate shut and no
+    /// announcement counted in.
+    ranges: [[AtomicUsize; 2]; OWN_MOST],
+}
+
+static OWN: Own = Own::new();
+
+/// An announcement counted in at the gate ([`Own::enter`]): counted out
+/// where it is dropped.
+struct Inside<'a> {
+    own: &'a Own,
+    shard: usize,
+}
+
+impl Drop for Inside<'_> {
+    fn drop(&mut self) {
+        self.own.inside[self.shard].0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Own {
+    const fn new() -> Self {
+        Self {
+            changing: AtomicBool::new(false),
+            inside: [const { Apart(AtomicU32::new(0)) }; OWN_SHARDS],
+            len: AtomicUsize::new(0),
+            ranges: [const { [AtomicUsize::new(0), AtomicUsize::new(0)] }; OWN_MOST],
+        }
+    }
+
+    /// Counted in, with the ranges as they are and as they stay until the
+    /// count is dropped. `None`: they are being changed, or are more than
+    /// there is room for, and the caller goes by the feed's lock.
+    fn enter(&self) -> Option<(Inside<'_>, [(usize, usize); OWN_MOST], usize)> {
+        let shard = shard();
+        self.inside[shard].0.fetch_add(1, Ordering::SeqCst);
+        let inside = Inside { own: self, shard };
+        if self.changing.load(Ordering::SeqCst) {
+            return None;
+        }
+        let len = self.len.load(Ordering::Relaxed);
+        if len > OWN_MOST {
+            return None;
+        }
+        let mut ranges = [(0, 0); OWN_MOST];
+        for (range, slot) in ranges.iter_mut().zip(&self.ranges).take(len) {
+            *range = (slot[0].load(Ordering::Relaxed), slot[1].load(Ordering::Relaxed));
+        }
+        Some((inside, ranges, len))
+    }
+
+    /// The ranges are now `joined` (sorted and apart): the gate is shut,
+    /// the announcements counted in are waited for (each is at one copy),
+    /// the ranges are changed and the gate is opened. Under the feed's
+    /// lock: one change at a time, and the announcements that go by that
+    /// lock are behind it.
+    fn set(&self, joined: &[(usize, usize)]) {
+        self.changing.store(true, Ordering::SeqCst);
+        let mut turns = 0u32;
+        while self.inside.iter().any(|count| count.0.load(Ordering::SeqCst) != 0) {
+            turns += 1;
+            if turns < 64 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        if joined.len() > OWN_MOST {
+            self.len.store(usize::MAX, Ordering::Relaxed);
+        } else {
+            for (slot, &(a, b)) in self.ranges.iter().zip(joined) {
+                slot[0].store(a, Ordering::Relaxed);
+                slot[1].store(b, Ordering::Relaxed);
+            }
+            self.len.store(joined.len(), Ordering::Relaxed);
+        }
+        self.changing.store(false, Ordering::SeqCst);
+    }
+}
+
+/// This thread's count among `Own::inside`: given in turn at its first
+/// announcement.
+fn shard() -> usize {
+    thread_local! {
+        static SHARD: Cell<usize> = const { Cell::new(usize::MAX) };
+    }
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    SHARD
+        .try_with(|shard| {
+            if shard.get() == usize::MAX {
+                shard.set(NEXT.fetch_add(1, Ordering::Relaxed) % OWN_SHARDS);
+            }
+            shard.get()
+        })
+        .unwrap_or(0)
+}
+
+/// [`written`] where the card buffer lies in card memory the CPU maps
+/// (`MOTHERCORE_FED_STRIPED`), with the feed's lock not taken. The heap's
+/// range `[start, stop)` is known, so the buffer is made and filled. The
+/// announcement is counted in at the gate of the card's own ranges
+/// ([`Own`]), and what of `[address, end)` lies in the heap and outside
+/// them goes through stripe by stripe ([`through`]). False where the
+/// caller is to go by the feed's lock: the buffer is fed by copies, the
+/// check keeps its model under that lock, or the card's own ranges are
+/// being changed.
+fn written_mapped(start: usize, stop: usize, address: usize, end: usize, event: Event) -> bool {
+    let mapped = MAPPED.load(Ordering::Acquire);
+    if mapped == 0 || !crate::perf_flags::fed_striped() {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    if check_on() {
+        return false;
+    }
+    written_by(&OWN, mapped, start, stop, address, end, event)
+}
+
+/// [`written_mapped`] by the card's own ranges behind the gate `own`, into
+/// the card buffer mapped at `mapped`. False, with nothing done, where the
+/// gate is shut.
+fn written_by(own: &Own, mapped: usize, start: usize, stop: usize, address: usize, end: usize, event: Event) -> bool {
+    let Some((inside, own, owned)) = own.enter() else { return false };
+    let (from, to) = (address.max(start), end.min(stop));
+    let mut kept = 0;
+    for (a, b) in outside(from, to, &own[..owned]) {
+        through(mapped, start, a, b);
+        kept += b - a;
+        count(2 * event as usize, 1);
+        count(2 * event as usize + 1, (b - a) as u64);
+    }
+    drop(inside);
+    // The card's own bytes passed over.
+    if kept < to - from {
+        count(REFUSED, 1);
+        count(REFUSED + 1, (to - from - kept) as u64);
+    }
+    true
 }
 
 /// Whether the fed heap is written straight into card memory the CPU maps.
@@ -513,6 +741,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
+        MAPPED.store(feed.mapped, Ordering::Release);
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
@@ -687,6 +916,11 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
 /// card's own ranges as they are then. Each range's bytes are taken and
 /// its copy queued in one section of the lock, so a later copy of the same
 /// bytes holds later bytes.
+///
+/// Where the card buffer lies in card memory the CPU maps, the feed's lock
+/// is not taken: the bytes go through under the locks of their stripes
+/// ([`written_mapped`]), and a later copy of the same bytes holds later
+/// bytes by those.
 pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
@@ -695,6 +929,10 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Outside the heap, once its range is known: no lock.
     let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     if stop != 0 && (address >= stop || end <= start) {
+        return;
+    }
+    // Straight into card memory the CPU maps: no lock of the feed's.
+    if stop != 0 && written_mapped(start, stop, address, end, event) {
         return;
     }
     // Where the bytes not yet queued begin, and upload memory made for the
@@ -792,7 +1030,16 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    let mut feed = feed();
+    // As they were (the same buffers at every flip, as a rule): nothing
+    // changes, and no announcement is waited for.
+    if feed.cards_own == joined {
+        return;
+    }
+    // Shut to the announcements that take no lock of the feed's while the
+    // set changes ([`Own`]); those that take it are behind it.
+    OWN.set(&joined);
+    feed.cards_own = joined;
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -2221,5 +2468,178 @@ mod tests {
             "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
             old_outside_ms / new_outside_ms
         );
+    }
+
+    /// Title memory for a test: bytes that are not the card's filler.
+    fn title_bytes(len: usize) -> Vec<u8> {
+        (0..len).map(|i| ((i * 31 + i / 251) % 0xA0) as u8).collect()
+    }
+
+    const FILLER: u8 = 0xA5;
+
+    #[test]
+    fn through_copies_the_range_and_nothing_else_across_stripes() {
+        let len = 3 * STRIPE_BYTES + 1000;
+        let title = title_bytes(len);
+        let start = title.as_ptr() as usize;
+        for (from, to) in [
+            (0, len),
+            (5, 6),
+            (STRIPE_BYTES - 1, STRIPE_BYTES + 1),
+            (STRIPE_BYTES, 2 * STRIPE_BYTES),
+            (STRIPE_BYTES + 7, 3 * STRIPE_BYTES + 999),
+            (2 * STRIPE_BYTES - 3, 2 * STRIPE_BYTES - 3),
+        ] {
+            let mut card = vec![FILLER; len];
+            through(card.as_mut_ptr() as usize, start, start + from, start + to);
+            assert_eq!(card[from..to], title[from..to], "[{from}, {to})");
+            assert!(card[..from].iter().all(|&b| b == FILLER), "before [{from}, {to})");
+            assert!(card[to..].iter().all(|&b| b == FILLER), "behind [{from}, {to})");
+        }
+    }
+
+    #[test]
+    fn announcement_with_no_feed_lock_passes_over_the_cards_own_ranges() {
+        let len = 2 * STRIPE_BYTES;
+        let title = title_bytes(len);
+        let start = title.as_ptr() as usize;
+        let own = Own::new();
+        // The card's own: one range across the stripes' border, one behind.
+        let cards = [(start + STRIPE_BYTES - 100, start + STRIPE_BYTES + 50), (start + STRIPE_BYTES + 300, start + STRIPE_BYTES + 400)];
+        own.set(&cards);
+        let mut card = vec![FILLER; len];
+        let mapped = card.as_mut_ptr() as usize;
+        // Wider than the heap on both sides: cut to it.
+        assert!(written_by(&own, mapped, start, start + len, start - 64, start + len + 64, Event::Flip));
+        for (i, (&went, &is)) in card.iter().zip(&title).enumerate() {
+            let at = start + i;
+            if cards.iter().any(|&(a, b)| (a..b).contains(&at)) {
+                assert_eq!(went, FILLER, "byte {i} is the card's own");
+            } else {
+                assert_eq!(went, is, "byte {i}");
+            }
+        }
+        assert!(own.inside.iter().all(|count| count.0.load(Ordering::SeqCst) == 0));
+        // Shut: nothing is done, and the caller goes by the feed's lock.
+        own.changing.store(true, Ordering::SeqCst);
+        let mut card = vec![FILLER; len];
+        assert!(!written_by(&own, card.as_mut_ptr() as usize, start, start + len, start, start + len, Event::Flip));
+        assert!(card.iter().all(|&b| b == FILLER));
+        assert!(own.inside.iter().all(|count| count.0.load(Ordering::SeqCst) == 0));
+    }
+
+    #[test]
+    fn own_gate_change_waits_for_an_announcement_at_work() {
+        use std::time::{Duration, Instant};
+
+        let own = Own::new();
+        let (inside, _, n) = own.enter().expect("open");
+        assert_eq!(n, 0);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                own.set(&[(10, 20), (30, 40)]);
+                done.store(true, Ordering::SeqCst);
+            });
+            let begun = Instant::now();
+            while !own.changing.load(Ordering::SeqCst) {
+                assert!(begun.elapsed() < Duration::from_secs(20), "the change never began");
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(!done.load(Ordering::SeqCst), "the change went on beside an announcement at work");
+            // Shut meanwhile: a newcomer is sent to the feed's lock, and is not left counted.
+            assert!(own.enter().is_none());
+            drop(inside);
+        });
+        assert!(done.load(Ordering::SeqCst));
+        let (inside, ranges, n) = own.enter().expect("open again");
+        assert_eq!(&ranges[..n], &[(10, 20), (30, 40)]);
+        drop(inside);
+        assert!(own.inside.iter().all(|count| count.0.load(Ordering::SeqCst) == 0));
+        // More than there is room for: by the feed's lock, until they fit again.
+        let many: Vec<(usize, usize)> = (0..OWN_MOST + 1).map(|i| (i * 10, i * 10 + 5)).collect();
+        own.set(&many);
+        assert!(own.enter().is_none());
+        assert!(own.inside.iter().all(|count| count.0.load(Ordering::SeqCst) == 0));
+        own.set(&many[..OWN_MOST]);
+        let (_inside, ranges, n) = own.enter().expect("room again");
+        assert_eq!(&ranges[..n], &many[..OWN_MOST]);
+    }
+
+    #[test]
+    fn own_gate_never_shows_a_set_in_part_under_changes() {
+        use std::time::{Duration, Instant};
+
+        // Set `k`: `k % 5 + 1` ranges that all name `k`.
+        fn set(k: usize) -> Vec<(usize, usize)> {
+            (0..k % 5 + 1).map(|i| (1000 * k + 10 * i, 1000 * k + 10 * i + 5)).collect()
+        }
+        let own = Own::new();
+        own.set(&set(1));
+        let stop = AtomicBool::new(false);
+        let seen = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        let Some((inside, ranges, n)) = own.enter() else { continue };
+                        assert_eq!(&ranges[..n], &set(ranges[0].0 / 1000)[..], "a set in part");
+                        drop(inside);
+                        seen.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+            let begun = Instant::now();
+            let mut k = 2;
+            while (seen.load(Ordering::Relaxed) < 50_000 || k < 2_000) && begun.elapsed() < Duration::from_secs(20) {
+                own.set(&set(k));
+                k += 1;
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert!(seen.load(Ordering::Relaxed) > 0);
+        assert!(own.inside.iter().all(|count| count.0.load(Ordering::SeqCst) == 0));
+    }
+
+    #[test]
+    fn striped_copies_of_the_same_bytes_end_as_title_memory_does() {
+        // Four threads each write 64 bytes of their own and announce them, one of them across the
+        // stripes' border; two more announce a range around them all the while. Whatever copy of
+        // a byte comes last has read it last, so the card ends as title memory does.
+        const LEN: usize = 2 * STRIPE_BYTES;
+        let mut title = vec![0u8; LEN];
+        let mut card = vec![FILLER; LEN];
+        let (start, mapped) = (title.as_mut_ptr() as usize, card.as_mut_ptr() as usize);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let writers: Vec<_> = (0..4usize)
+                .map(|w| {
+                    s.spawn(move || {
+                        let at = start + STRIPE_BYTES - 96 + 64 * w;
+                        for round in 0..20_000u32 {
+                            // SAFETY: this thread's own 64 bytes of the test's buffer, which outlives the scope.
+                            unsafe { std::ptr::write_bytes(at as *mut u8, (round % 200) as u8 + 1, 64) };
+                            through(mapped, start, at, at + 64);
+                        }
+                    })
+                })
+                .collect();
+            for _ in 0..2 {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        through(mapped, start, start + STRIPE_BYTES - 200, start + STRIPE_BYTES + 400);
+                    }
+                });
+            }
+            for writer in writers {
+                writer.join().unwrap();
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        let around = STRIPE_BYTES - 200..STRIPE_BYTES + 400;
+        assert_eq!(card[around.clone()], title[around.clone()]);
+        assert!(card[..around.start].iter().all(|&b| b == FILLER));
+        assert!(card[around.end..].iter().all(|&b| b == FILLER));
     }
 }

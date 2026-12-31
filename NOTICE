@@ -106,6 +106,16 @@ code came from:
   (linux/common.sh, linux/run.sh), Wine UseXIM input method handling
   (crates/mothercore-hle/src/input_method.rs), and NVIDIA ray-tracing structure
   handling under Wine (crates/mothercore-gpu/src/rt.rs, barriers.rs).
+- EngineHook (https://git.gtahub.st/EngineHook/EngineHook), commit dfd0ad8,
+  GPL-3.0-or-later: the walk that turns a scene's entities into ray-tracing
+  instances (crates/mothercore-rt-gather, brought over whole and renamed) and
+  what drives it (apps/mothercore/src/rtgather, adapted). The cache write-back
+  left out (apps/mothercore/src/heap_events.rs) and the plain fill of the batch
+  lists (apps/mothercore/src/batchfill.rs) follow its findings; their code is
+  this tree's own.
+- Tequila (https://github.com/recompdev/tequila), v1.0.0, commit faf90b81,
+  GPL-3.0-or-later, by recompdev: mesh shaders without the outputs their pixel
+  shader never reads (crates/mothercore-gpu/src/pipeline/meshtrim.rs, adapted).
 - The trees named in the NOTICE of the earlier Mothercore (branch
   perf/optimization of this repository), for the work brought over from it.
 

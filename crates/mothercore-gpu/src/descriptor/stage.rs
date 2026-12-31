@@ -1121,6 +1121,35 @@ pub(crate) struct Quick {
     pub(crate) carried: bool,
 }
 
+/// Asks for the entry record `raw` names its view by, so that the look-ups
+/// of a table's records ([`quick`], [`take`]) do not each wait for their own
+/// (`crate::warm`).
+#[inline]
+pub(crate) fn warm(raw: [u64; 4]) {
+    let Some(r) = super::staged_record_from_raw(raw) else { return };
+    let entry = match r.generation >> KIND_SHIFT {
+        0 => entry_made(r.i),
+        PLACED | MIP => {
+            // (The carried words unchecked: a wrong line asked for is no harm.)
+            let [i, _, _, position, check] = r.carried;
+            if check == 0 || position == BYTES {
+                return;
+            }
+            if position != ENTRY {
+                if let Some(owner) = heap().and_then(|h| h.owner.get(i as usize)) {
+                    crate::warm::line(owner);
+                }
+                return;
+            }
+            PLACED_TABLE.made(i)
+        }
+        _ => None,
+    };
+    if let Some(e) = entry {
+        crate::warm::line(e);
+    }
+}
+
 /// The slot of the view record `r` names, if a kept view of the table
 /// answers for it or it carries the slot of a view of per-frame memory
 /// whose set still has it: one load each. (A bind whose list named the

@@ -209,7 +209,9 @@ pub fn freeing(allocator: usize, at: usize) {
     let Some((from, to)) = untrack_and_decommit_range(&mut live, &COUNTS[0], at) else {
         return;
     };
-    if from < to {
+    // Kept committed where asked (`crate::perf_flags::wc_keep`): the range's next
+    // allocation finds its pages there, already touched.
+    if from < to && !crate::perf_flags::wc_keep() {
         let started = std::time::Instant::now();
         // SAFETY: whole pages of the heap's reservation that no live
         // allocation reaches; the allocator has not freed the range yet,

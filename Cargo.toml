@@ -21,6 +21,7 @@ mothercore-formats = { path = "crates/mothercore-formats" }
 mothercore-pipeline = { path = "crates/mothercore-pipeline" }
 mothercore-game = { path = "crates/mothercore-game" }
 mothercore-tracy = { path = "crates/mothercore-tracy" }
+mothercore-rt-gather = { path = "crates/mothercore-rt-gather" }
 mothercore-net = { path = "crates/mothercore-net" }
 
 # External crates

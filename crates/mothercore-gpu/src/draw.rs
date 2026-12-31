@@ -426,6 +426,8 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 pub(crate) struct State {
     hud_radar_group: u8,
     pipeline: usize,
+    /// How far `pipeline`'s chain was asked for ahead (`crate::warm`).
+    ahead: crate::warm::Ahead,
     /// Non-zero host pipeline pointer when `prepare_for` resolved a pipeline
     /// carrying an OMM alpha-slice hook, avoiding a second `host_pipeline()` +
     /// `quad_pipeline()` lookup in `capture_omm_for_draw`.
@@ -1887,6 +1889,44 @@ impl<'a> HeapPass<'a> {
     fn finish(self) {
         self.completed.store(self.stamp, Ordering::Release);
     }
+
+    /// For a list of frame `frame` that finds the frame's pass not done:
+    /// the stamp to wait for, if another thread is at that pass (or a later
+    /// frame's) now, as `under_way` says. The list then goes on recording
+    /// and waits where it is submitted ([`HeapPass::wait`]): what the pass
+    /// makes are the heap's host views, which the card reads when a list
+    /// runs, not when it is recorded. `None`: the pass is done, or no
+    /// thread is at it and this one is to take it.
+    fn left_to_another(completed: &AtomicU64, under_way: &AtomicU64, frame: u64) -> Option<u64> {
+        let stamp = frame.saturating_add(1);
+        (completed.load(Ordering::Acquire) < stamp && under_way.load(Ordering::Acquire) >= stamp).then_some(stamp)
+    }
+
+    /// Until the pass stamped `stamp` (or a later one) is done: at once
+    /// where it is, else behind the pass under way, which holds `lock`.
+    fn wait(completed: &AtomicU64, lock: &Mutex<()>, stamp: u64) {
+        if completed.load(Ordering::Acquire) >= stamp {
+            return;
+        }
+        drop(lock.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+}
+
+/// The stamp of the heap pass a thread is at ([`HeapPass::left_to_another`]),
+/// until this is dropped: 0 then, whatever way the pass ends.
+struct UnderWay<'a>(&'a AtomicU64);
+
+impl<'a> UnderWay<'a> {
+    fn set(under_way: &'a AtomicU64, stamp: u64) -> Self {
+        under_way.store(stamp, Ordering::Release);
+        Self(under_way)
+    }
+}
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Release);
+    }
 }
 
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
@@ -2673,6 +2713,7 @@ impl State {
         let State {
             hud_radar_group,
             pipeline,
+            ahead,
             omm_pipeline,
             heaps,
             graphics,
@@ -2734,6 +2775,7 @@ impl State {
         }
         *hud_radar_group = 0;
         *pipeline = 0;
+        *ahead = Default::default();
         *omm_pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();
@@ -2850,6 +2892,14 @@ impl State {
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
         if self.cache_topology(topology) {
             emit_topology(list, topology);
+        }
+    }
+
+    /// The title sets `pipeline` next: its chain is asked for from here on
+    /// (`crate::warm`), unless it is the one set.
+    pub(crate) fn pipeline_ahead(&mut self, pipeline: This) {
+        if self.pipeline != pipeline as usize && crate::warm::on() {
+            self.ahead.set(crate::pipeline::kept_pending(pipeline));
         }
     }
 
@@ -3007,6 +3057,7 @@ impl State {
     /// and a slot nothing described asks again at its next bind (the
     /// persistent tables are read once the title has made them).
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        self.ahead.step();
         let slots = &mut self.table_slots[usize::from(compute)];
         let s = slot as usize;
         if slots.len() <= s {
@@ -3024,10 +3075,12 @@ impl State {
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
+        self.ahead.step();
         set(self.roots(compute), slot, Root::View(address, size));
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
+        self.ahead.step();
         let roots = self.roots(compute);
         let s = slot as usize;
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
@@ -3670,6 +3723,7 @@ impl State {
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = mothercore_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         let _diag = crate::telemetry::StageTimer::start(crate::telemetry::Stage::Binds);
+        self.ahead.finish();
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
         let _memo = crate::descriptor::host::copy_memo()
@@ -4246,10 +4300,24 @@ impl State {
         // of one frame is seen a frame late.
         static FRAME: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: Mutex<()> = Mutex::new(());
+        static UNDER_WAY: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
+        // Another thread is at this frame's pass: this list does not stand
+        // still behind it while it records, and waits for it where it is
+        // submitted, before any of its commands runs
+        // (`MOTHERCORE_HEAP_PASS_WAIT_LATE`). The recording threads all
+        // come here at the start of a frame, and all but one stood waiting.
+        if list.is_title()
+            && crate::perf_flags::heap_pass_wait_late()
+            && let Some(stamp) = HeapPass::left_to_another(&FRAME, &UNDER_WAY, frame)
+        {
+            list.defer_host(move || HeapPass::wait(&FRAME, &WHOLE_PASS, stamp));
+            return Some(gpu);
+        }
         let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
             return Some(gpu);
         };
+        let _under_way = UnderWay::set(&UNDER_WAY, frame.saturating_add(1));
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -6147,6 +6215,8 @@ impl State {
         built: &mut Built,
     ) -> Option<()> {
         use crate::tablefill::{self, N};
+        /// How many entries on a build asks for a view.
+        const AHEAD: usize = 4;
         let writes = match described {
             Described::Persistent(i) => tablefill::writes(i),
             _ => 0,
@@ -6225,7 +6295,16 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
+            // Of a list built whole, whose every record is looked up, each entry
+            // has the view of the one a few on asked for (`crate::warm`). Two
+            // passes ahead of the build, for the entries and then their views,
+            // cost what they saved (sampled, Series S, 2026-12-29).
+            let look_ahead = !from_before && staged_here && crate::warm::on();
             built.rebuild_entries(|built, i, e| {
+                if look_ahead && let Some(k) = built.entries.get(i + AHEAD).map(|e| e & tablefill::INDEX) && title(k).is_some() {
+                    // SAFETY: as the read of this entry's record below.
+                    crate::descriptor::stage::warm(unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
+                }
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
                 // SAFETY: an entry of the table in the view heap, 32 bytes.
@@ -8826,7 +8905,7 @@ mod picks_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{HeapPass, Mutex, Picked, Picks};
+    use super::{HeapPass, Mutex, Picked, Picks, UnderWay};
 
     fn snap_sorted(picks: &mut Picks<u32>) -> Vec<(u32, u64, u64)> {
         let mut out: Vec<(u32, u64, u64)> =
@@ -8965,6 +9044,43 @@ mod picks_tests {
         let Some(pass) = HeapPass::begin(gate, lock, frame) else { return false };
         pass.finish();
         true
+    }
+
+    #[test]
+    fn heap_pass_under_way_is_left_to_its_thread_and_waited_for_late() {
+        let (completed, under_way) = (AtomicU64::new(0), AtomicU64::new(0));
+        let lock = Mutex::new(());
+        // No thread is at it: this one takes it.
+        assert_eq!(HeapPass::left_to_another(&completed, &under_way, 7), None);
+        let pass = HeapPass::begin(&completed, &lock, 7).unwrap();
+        let mark = UnderWay::set(&under_way, 8);
+        // Frame 7's pass is under way: a list of frame 7 (or one still of frame 6) leaves it to
+        // that thread; a list of frame 8 does not, its pass is another.
+        assert_eq!(HeapPass::left_to_another(&completed, &under_way, 7), Some(8));
+        assert_eq!(HeapPass::left_to_another(&completed, &under_way, 6), Some(7));
+        assert_eq!(HeapPass::left_to_another(&completed, &under_way, 8), None);
+        // The wait stands behind the pass and ends with it.
+        let waited = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                HeapPass::wait(&completed, &lock, 8);
+                assert!(completed.load(Ordering::Acquire) >= 8, "the wait ended before the pass");
+                waited.store(true, Ordering::Release);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert!(!waited.load(Ordering::Acquire), "the wait did not stand behind the pass under way");
+            pass.finish();
+        });
+        assert!(waited.load(Ordering::Acquire));
+        // Done: nothing is left to another, and a wait returns at once, the lock held or not.
+        assert_eq!(HeapPass::left_to_another(&completed, &under_way, 7), None);
+        let held = lock.lock().unwrap();
+        HeapPass::wait(&completed, &lock, 8);
+        drop(held);
+        // The mark goes with the pass's thread, however it ends.
+        drop(mark);
+        assert_eq!(under_way.load(Ordering::Acquire), 0);
+        assert_eq!(HeapPass::left_to_another(&completed, &under_way, 8), None);
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 mod advisor;
 mod agility;
+mod batchfill;
 mod census;
 mod copyback;
 #[cfg(windows)]
@@ -27,6 +28,10 @@ mod phaseorder;
 mod pieces;
 mod poolfix;
 mod poolfull;
+// Our walk of the ray-tracing scenes reproduces the title's fused arithmetic, so it is there
+// only in a build for processors that have it (`tools/build-release.ps1`).
+#[cfg(all(target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
+mod rtgather;
 mod run;
 mod shader;
 mod shader_manifest;

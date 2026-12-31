@@ -1223,6 +1223,7 @@ dependencies = [
  "mothercore-loader",
  "mothercore-net",
  "mothercore-pe",
+ "mothercore-rt-gather",
  "mothercore-shader",
  "mothercore-tracy",
  "tracing",
@@ -1349,6 +1350,10 @@ dependencies = [
  "mothercore-tracy",
  "tracing",
 ]
+
+[[package]]
+name = "mothercore-rt-gather"
+version = "0.4.0"
 
 [[package]]
 name = "mothercore-shader"

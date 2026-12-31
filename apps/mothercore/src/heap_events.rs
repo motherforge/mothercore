@@ -175,10 +175,18 @@ impl Marks {
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// mark. Then the function, unless its work is left out
+/// (`mothercore_gpu::cache_writeback_skip`): it only writes the
+/// range's cache lines back and answers with the range's last byte.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
-    // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
+    let original = |address: usize, len: usize| -> u64 {
+        if mothercore_gpu::cache_writeback_skip() {
+            return address.wrapping_add(len).wrapping_sub(1) as u64;
+        }
+        // SAFETY: the function as it was.
+        let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
+        original(address, len)
+    };
     if !heapfeed::on() {
         return original(address, len);
     }

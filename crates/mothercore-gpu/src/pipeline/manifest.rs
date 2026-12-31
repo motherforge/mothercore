@@ -854,7 +854,7 @@ mod tests {
             .iter()
             .chain(mothercore_shader::LATER_SWITCHES)
             .copied()
-            .chain(["MOTHERCORE_SHADER_REPLACE", "MOTHERCORE_PIPELINE_BLOBS"]);
+            .chain(["MOTHERCORE_SHADER_REPLACE", "MOTHERCORE_PIPELINE_BLOBS", "MOTHERCORE_MESH_TRIM"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");

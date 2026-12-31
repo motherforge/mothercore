@@ -527,11 +527,12 @@ extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
 /// The pool's page numbers lie in a table in the image with room for 1 GiB
 /// of pages, so the table moves to memory of ours near the image and the
 /// four instructions that address it are aimed there; without that the
-/// pool keeps the console's size. Call before the title runs.
-pub fn capacities(blake3_hex: &str, base: usize) {
+/// pool keeps the console's size. Call before the title runs. Whether the
+/// heap has the room as Series S.
+pub fn capacities(blake3_hex: &str, base: usize) -> bool {
     let Some(c) = mothercore_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
         tracing::warn!("hook: none for this build (capacities): the write-combined heap and the alias pool are the console's");
-        return;
+        return false;
     };
     mothercore_hle::title_wc_heap(base + c.wc_heap_allocator);
     // The heap committed as it is used: both entries hooked, or the heap
@@ -568,19 +569,16 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     // SAFETY (every patch below): the table is for this exact image (its
     // hash), mapped at `base`; each patch replaces bytes it compares
     // first with as many, and no title code runs yet.
-    let heap = c
-        .wc_heap
-        .iter()
-        .filter(|&&(rva, size)| match unsafe {
-            mothercore_loader::patch(base + rva, &size.to_le_bytes(), &WC_HEAP.to_le_bytes())
-        } {
+    let rows = c.wc_heap.map(|(rva, size)| {
+        match unsafe { mothercore_loader::patch(base + rva, &size.to_le_bytes(), &WC_HEAP.to_le_bytes()) } {
             Ok(()) => true,
             Err(e) => {
                 tracing::warn!("hook: write-combined heap size at title+{rva:#x} not patched: {e}");
                 false
             }
-        })
-        .count();
+        }
+    });
+    let (heap, series_s_room) = (rows.iter().filter(|&&done| done).count(), rows[0]);
     tracing::debug!(
         "hook: write-combined heap of {WC_HEAP:#x} bytes in {heap} of {} rows of the title's sizes",
         c.wc_heap.len()
@@ -590,7 +588,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         Ok(table) => table,
         Err(e) => {
             tracing::warn!("hook: alias pool not enlarged: {e}");
-            return;
+            return false;
         }
     };
     // An instruction that addresses the table, aimed at `to`.
@@ -622,7 +620,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
                 let _ = unsafe { mothercore_loader::patch(base + rva, &new, &old) };
             }
         }
-        return;
+        return false;
     }
     let pages = c
         .alias_pages
@@ -650,6 +648,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         ALIAS_PAGES as usize >> 4,
         c.alias_pages.len()
     );
+    series_s_room && pages == c.alias_pages.len()
 }
 
 /// `sub_140BC0380(this, size, slot)` as it was.
@@ -1483,17 +1482,28 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 
 /// The two functions that bind a global block's shared table, as they
 /// were; where the title's byte per block is and how many blocks there are;
-/// the lock one thread holds while a block's table is rewritten; first
-/// binds that took the lock, and those of them that found another thread
-/// holding it.
+/// the locks one thread holds while a block's table is rewritten, one per
+/// block and the last for all (`GLOBAL_TABLE_ALL`); first binds that took
+/// a lock, and those of them that found another thread holding it.
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static GLOBAL_TABLE_LOCKS: [std::sync::Mutex<()>; GLOBAL_TABLE_ALL + 1] =
+    [const { std::sync::Mutex::new(()) }; GLOBAL_TABLE_ALL + 1];
+/// The lock of every block with `MOTHERCORE_GLOBAL_TABLE_LOCKS=0`, and of a
+/// block past the ones that have their own.
+const GLOBAL_TABLE_ALL: usize = 63;
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 thread_local! {
-    /// This thread is inside a bind that holds the lock (a block's setter
-    /// may bind another block).
-    static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The locks this thread holds, a bit each: it is inside the binds of
+    /// those blocks (a block's setter may bind another block).
+    static GLOBAL_TABLE_HELD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether each global block has a lock of its own
+/// (`MOTHERCORE_GLOBAL_TABLE_LOCKS`, on unless `0`).
+fn global_table_split() -> bool {
+    static SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SPLIT.get_or_init(|| std::env::var("MOTHERCORE_GLOBAL_TABLE_LOCKS").map_or(true, |v| v.trim() != "0"))
 }
 
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
@@ -1504,6 +1514,15 @@ thread_local! {
 /// no thread rewrites a table that another already records draws from
 /// (`mothercore_game::hooks::GlobalTables`). A bind that finds the byte set
 /// takes no lock: the byte is set after the last entry is written.
+///
+/// Each block has its own table, so each has its own lock: one lock for all
+/// made a thread's first bind of one block wait for another thread's
+/// rewrite of another's table (0.5 ms a frame of the lighting phase, Series
+/// S, 2026-12-29). A setter that binds another block takes that block's
+/// lock too. No two threads can wait for each other so unless two setters
+/// bind each other's blocks, which would never return on one thread either;
+/// a nested bind still waits a bounded time only, then binds as the title
+/// does.
 ///
 /// The title takes no lock here: two threads that find the byte clear both
 /// rewrite the table, and a rewrite first writes the entry of the render
@@ -1520,12 +1539,15 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
         // SAFETY: the title's array of a byte per block, in its image.
         && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    let own = if global_table_split() { index.min(GLOBAL_TABLE_ALL) } else { GLOBAL_TABLE_ALL };
+    let holding = GLOBAL_TABLE_HELD.get();
+    if written || holding >> own & 1 != 0 {
         return original(context, block);
     }
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
-        Ok(held) => held,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+    let lock = &GLOBAL_TABLE_LOCKS[own];
+    let held = match lock.try_lock() {
+        Ok(held) => Some(held),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
         Err(std::sync::TryLockError::WouldBlock) => {
             let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
             if waited.is_power_of_two() {
@@ -1535,15 +1557,40 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            if holding == 0 {
+                Some(lock.lock().unwrap_or_else(|e| e.into_inner()))
+            } else {
+                global_table_nested(lock)
+            }
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    GLOBAL_TABLE_INSIDE.set(true);
+    GLOBAL_TABLE_HELD.set(holding | u64::from(held.is_some()) << own);
     let result = original(context, block);
-    GLOBAL_TABLE_INSIDE.set(false);
+    GLOBAL_TABLE_HELD.set(holding);
     drop(held);
     result
+}
+
+/// `lock`, for a bind inside another block's: waited for 50 ms at most
+/// (a rewrite takes microseconds), None after that.
+fn global_table_nested(lock: &'static std::sync::Mutex<()>) -> Option<std::sync::MutexGuard<'static, ()>> {
+    let began = std::time::Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(held) => return Some(held),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if began.elapsed() > std::time::Duration::from_millis(50) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!("global tables: a bind inside another's waited 50 ms for its block, it goes on without (said once)");
+            });
+            return None;
+        }
+        std::thread::yield_now();
+    }
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {

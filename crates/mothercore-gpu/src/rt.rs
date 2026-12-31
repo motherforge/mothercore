@@ -489,6 +489,28 @@ fn triangles_of(d: &D3D12_RAYTRACING_GEOMETRY_DESC) -> u32 {
     }
 }
 
+/// [`positions_wanted`] for a value of its switch, and whether a replacement may read positions.
+fn positions_asked(value: Option<&str>, read: bool) -> bool {
+    read || value.is_some_and(|v| v.trim() == "1")
+}
+
+/// Whether bottom levels get a copy of their triangles' positions. Only a shader replacement
+/// that declares positions reads the copies, so without one they are work and memory for
+/// nothing: 67 passes and 340,000 triangles (12 MB) a frame in a city, 122 MB kept, no lane
+/// reading them (Series X mode, RTX 5080, 2026-12-30). `MOTHERCORE_RT_POSITIONS=1`: always, as
+/// before. Read at the first build, after the replacements were.
+fn positions_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = positions_asked(
+            std::env::var("MOTHERCORE_RT_POSITIONS").ok().as_deref(),
+            crate::shader_replace::any_reads_positions(),
+        );
+        tracing::info!(on, "host ray tracing: copies of the triangles' positions (MOTHERCORE_RT_POSITIONS)");
+        on
+    })
+}
+
 /// The bytes of a copy of `geometries`, with their triangles.
 fn copy_len(geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> (u64, u64) {
     let triangles: u64 = geometries.iter().map(|g| u64::from(triangles_of(g))).sum();
@@ -3600,6 +3622,16 @@ mod indexed_table_tests {
     use super::next_indexed;
 
     #[test]
+    fn positions_are_copied_only_for_a_reader_or_when_asked() {
+        assert!(!super::positions_asked(None, false));
+        assert!(!super::positions_asked(Some("0"), false));
+        assert!(super::positions_asked(Some(" 1 "), false));
+        // A replacement that reads them gets them whatever the switch says.
+        assert!(super::positions_asked(None, true));
+        assert!(super::positions_asked(Some("0"), true));
+    }
+
+    #[test]
     fn sorted_cursor_matches_linear_lookup_for_sparse_indices() {
         let tables = [(1usize, 10usize), (4, 40), (7, 70)];
         let mut cursor = 0;
@@ -4128,7 +4160,7 @@ fn record_jobs(
                     .filter(|s| s.gpu == gpu)
                     .and_then(|s| s.range.clone())
                     .filter(|r| r.len >= len);
-                let range = if triangles == 0 {
+                let range = if triangles == 0 || !positions_wanted() {
                     None
                 } else if let Some(own) = own {
                     POS[X_IN_PLACE].fetch_add(1, Ordering::Relaxed);

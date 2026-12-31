@@ -70,12 +70,21 @@ fn mode_of(value: Option<&str>) -> Mode {
 /// two, which Windows numbers side by side for the two hardware threads of
 /// one core. `None` with fewer than twelve, too few to give a core away.
 fn last_core(allowed: usize) -> Option<usize> {
+    last_processors(allowed, 2)
+}
+
+/// The highest `count` of the processors `allowed`; `None` with fewer than twelve.
+pub(crate) fn last_processors(allowed: usize, count: u32) -> Option<usize> {
     if allowed.count_ones() < 12 {
         return None;
     }
-    let highest = |mask: usize| 1usize << (usize::BITS - 1 - mask.leading_zeros());
-    let first = highest(allowed);
-    Some(first | highest(allowed & !first))
+    let (mut left, mut last) = (allowed, 0usize);
+    for _ in 0..count.min(allowed.count_ones()) {
+        let highest = 1usize << (usize::BITS - 1 - left.leading_zeros());
+        last |= highest;
+        left &= !highest;
+    }
+    Some(last)
 }
 
 /// One of the runtime's threads; its handle stays open for the run.
@@ -258,6 +267,8 @@ mod tests {
     #[test]
     fn the_last_core_is_the_highest_two_processors_allowed() {
         assert_eq!(last_core(0xFFFF), Some(0xC000));
+        assert_eq!(super::last_processors(0xFFFF, 4), Some(0xF000));
+        assert_eq!(super::last_processors(0x07FF, 4), None);
         assert_eq!(last_core(0x0FFF), Some(0x0C00));
         assert_eq!(last_core(0xFFFF_FFFF), Some(0xC000_0000));
         assert_eq!(last_core(usize::MAX), Some(0b11 << (usize::BITS - 2)));

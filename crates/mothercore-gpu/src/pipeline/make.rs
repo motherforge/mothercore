@@ -113,6 +113,40 @@ impl Pending {
         Self::with_key(shaders, graphics, key)
     }
 
+    /// Asks for link `at` of what a bind reads of it, the ones before having
+    /// been asked for (`crate::warm::Ahead`): its stages, what each names,
+    /// what each table of theirs names. The next link, 0 when none is left.
+    pub(crate) fn warm(&self, at: u8) -> u8 {
+        use crate::warm;
+        // (One still being made, or refused, is not walked.)
+        let Some(Some(made)) = self.made.get() else {
+            return 0;
+        };
+        match at {
+            1 => {
+                warm::slice(&made.stages, 1024);
+                2
+            }
+            2 => {
+                for stage in &made.stages {
+                    stage.shader.warm();
+                    warm::slice(&stage.plan.tables, 1024);
+                    warm::slice(&stage.root_cbvs, 64);
+                    warm::slice(&stage.root_srvs, 64);
+                }
+                3
+            }
+            _ => {
+                for table in made.stages.iter().flat_map(|s| &s.plan.tables) {
+                    warm::slice(&table.named_bits, 64);
+                    warm::slice(&table.named, 64);
+                    warm::slice(&table.slot_bits, 64);
+                }
+                0
+            }
+        }
+    }
+
     fn with_key(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>, key: String) -> Pending {
         Pending {
             shaders,
@@ -1720,8 +1754,9 @@ fn claim(p: &Pending) -> bool {
 ///
 /// Its creation is counted towards the in-play split
 /// ([`super::blobs::in_play`]).
-/// Title threads making pipelines in `Create*PipelineState` under Wine, which the
-/// background workers leave the driver's compiler to ([`takes_rest`]).
+/// Title threads making pipelines in `Create*PipelineState`, which the background
+/// workers leave the driver's compiler to ([`takes_rest`]): under Wine, and on
+/// Windows with [`gives_way`].
 static FOREGROUND_MAKING: AtomicUsize = AtomicUsize::new(0);
 
 struct ForegroundMaking;
@@ -1736,18 +1771,49 @@ impl ForegroundMaking {
 impl Drop for ForegroundMaking {
     fn drop(&mut self) {
         FOREGROUND_MAKING.fetch_sub(1, Ordering::SeqCst);
-        if crate::host::on_wine() {
-            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            AVAILABLE.notify_all();
-        }
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        AVAILABLE.notify_all();
     }
 }
 
-/// Whether the rest gives way to title threads making pipelines: under Wine during play. Not
-/// while the title is held at its menu (`holding`, [`holding_input`]) nor in a preload run
-/// (`preload`, [`preload_run`]), where there is no play to leave room for.
-fn rest_yields(wine: bool, holding: bool, preload: bool) -> bool {
-    wine && !holding && !preload
+/// The rest gives way in play on Windows too (`MOTHERCORE_PIPELINE_GIVE_WAY`):
+/// a background worker takes no further pipeline while a title thread makes one
+/// of its own, nor while the frame under way is late (`crate::frame::late`,
+/// which holds for a quarter of a second at most). What the title asks for is
+/// made at any time, and a pipeline a worker has begun is finished: only when
+/// the rest is made changes, never what.
+fn gives_way() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "MOTHERCORE_PIPELINE_GIVE_WAY",
+        "background pipeline work gives way to title threads making pipelines and to a late frame",
+    )
+}
+
+/// How long a worker that gave way to a late frame sleeps before it looks again.
+const LATE_LOOK: Duration = Duration::from_millis(4);
+
+/// Times a worker left the rest in the queue for a late frame or a title
+/// thread's own pipeline ([`gives_way`]).
+static GAVE_WAY: AtomicU64 = AtomicU64::new(0);
+
+/// At a frame-rate line of the log: how often background workers gave way, when it grew.
+pub(crate) fn gave_way_line() {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let now = GAVE_WAY.load(Ordering::Relaxed);
+    let before = SAID.swap(now, Ordering::Relaxed);
+    if now != before {
+        tracing::info!(times = now - before, "host pipeline workers: gave way to the title");
+    }
+}
+
+/// Whether the rest gives way to title threads making pipelines (`asked`: under Wine, or
+/// [`gives_way`]) during play. Not while the title is held at its menu (`holding`,
+/// [`holding_input`]) nor in a preload run (`preload`, [`preload_run`]), where there is no
+/// play to leave room for.
+fn rest_yields(asked: bool, holding: bool, preload: bool) -> bool {
+    asked && !holding && !preload
 }
 
 /// Whether a worker of `role` may take one of the rest now, `title_making` title threads
@@ -1763,7 +1829,7 @@ fn takes_rest(role: Role, yields: bool, title_making: usize) -> bool {
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     {
-        let _foreground = crate::host::on_wine().then(ForegroundMaking::enter);
+        let _foreground = (crate::host::on_wine() || gives_way()).then(ForegroundMaking::enter);
         super::blobs::in_play(|| make_guarded(p));
     }
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
@@ -2983,11 +3049,21 @@ fn next(index: usize, workers: usize, slot: usize) -> Option<(Arc<Pending>, bool
         }
         // What the title asks for is taken at any time; the end of a title thread's making
         // wakes the workers that gave way ([`ForegroundMaking`]).
-        let yields = rest_yields(crate::host::on_wine(), holding_input(), preload_run());
-        if let Some(job) = queue.pop(takes_rest(role, yields, FOREGROUND_MAKING.load(Ordering::SeqCst)), slot) {
+        let yields = rest_yields(crate::host::on_wine() || gives_way(), holding_input(), preload_run());
+        let late = yields && gives_way() && crate::frame::late();
+        let takes = takes_rest(role, yields, FOREGROUND_MAKING.load(Ordering::SeqCst)) && !late;
+        if let Some(job) = queue.pop(takes, slot) {
             return Some(job);
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        if role == Role::Any && !takes && WAITING.load(Ordering::Relaxed) > 0 {
+            GAVE_WAY.fetch_add(1, Ordering::Relaxed);
+        }
+        // Nothing tells a worker that the frame is no longer late: it looks.
+        queue = if late {
+            AVAILABLE.wait_timeout(queue, LATE_LOOK).unwrap_or_else(|e| e.into_inner()).0
+        } else {
+            AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner())
+        };
     }
 }
 
@@ -3288,8 +3364,46 @@ fn set_own_thread_level(level: u8) -> bool {
         2 => THREAD_PRIORITY_NORMAL,
         _ => THREAD_PRIORITY_BELOW_NORMAL,
     };
-    // SAFETY: a plain call on our own thread's pseudo handle.
-    unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
+    // SAFETY: plain calls on our own thread's pseudo handle.
+    unsafe {
+        place(GetCurrentThread(), level == 0);
+        SetThreadPriority(GetCurrentThread(), priority) != 0
+    }
+}
+
+/// The processors the rest is made on in play, and all of the process's
+/// (`MOTHERCORE_PIPELINE_LAST_CORES=1`, off by default): the last two cores', so
+/// that the title's threads keep the others' caches and execution units to
+/// themselves. `None`: not asked for, or fewer than twelve processors.
+fn last_cores() -> Option<(usize, usize)> {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+    static MASKS: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+    *MASKS.get_or_init(|| {
+        if !crate::perf_flags::pipeline_last_cores() {
+            return None;
+        }
+        let (mut process, mut system) = (0usize, 0usize);
+        // SAFETY: this process and two places to write to.
+        let read = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } != 0;
+        let last = if read { crate::driverthreads::last_processors(process, 4) } else { None };
+        tracing::info!(
+            "host pipeline workers: the rest in play on processors {:#x} of {process:#x}",
+            last.unwrap_or(process),
+        );
+        last.map(|last| (last, process))
+    })
+}
+
+/// Keeps the worker `thread` on [`last_cores`] (`kept`) or lets it run on all.
+///
+/// # Safety
+/// `thread` is a live handle, or the pseudo handle, of one of our workers with
+/// the right to set its limited information.
+unsafe fn place(thread: windows_sys::Win32::Foundation::HANDLE, kept: bool) {
+    if let Some((last, all)) = last_cores() {
+        // SAFETY: by contract.
+        unsafe { windows_sys::Win32::System::Threading::SetThreadAffinityMask(thread, if kept { last } else { all }) };
+    }
 }
 
 /// Keeps worker `i`'s thread handle for [`boost_maker`] (on the worker's own thread).
@@ -3434,6 +3548,8 @@ fn boost_maker(p: &Pending) {
         handle != 0
             && unsafe {
                 use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
+                // A thread waits for it now: on any processor, not the last ones only.
+                place(handle as windows_sys::Win32::Foundation::HANDLE, false);
                 SetThreadPriority(handle as windows_sys::Win32::Foundation::HANDLE, THREAD_PRIORITY_NORMAL) != 0
             }
     });
@@ -4196,7 +4312,7 @@ impl Drop for Compile {
 
 /// Whether this thread is one of the pipeline workers ([`spawn_worker_slot`]):
 /// never a title thread making a pipeline it waits for.
-fn on_worker() -> bool {
+pub(super) fn on_worker() -> bool {
     WORKER_SLOT.try_with(std::cell::Cell::get).unwrap_or(usize::MAX) != usize::MAX
 }
 
@@ -4847,7 +4963,7 @@ mod tests {
     }
 
     #[test]
-    fn the_rest_gives_way_only_under_wine_in_play() {
+    fn the_rest_gives_way_only_where_asked_and_in_play() {
         assert!(rest_yields(true, false, false));
         // Held at the menu, or a preload run: every worker compiles at once.
         assert!(!rest_yields(true, true, false));

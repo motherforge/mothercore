@@ -1109,6 +1109,11 @@ impl HostPipeline {
         if stages.iter().zip(&stage_dxil).any(|(&(s, _, quad), bytes)| translation(s, quad).is_some() && bytes.is_none()) {
             return refuse("shader DXIL unavailable after shedding", shaders);
         }
+        // The pair without the outputs its pixel program never reads (`super::meshtrim`).
+        let trimmed = match (mesh, &stage_dxil[..]) {
+            (Some(_), [Some(ms), Some(ps)]) => super::meshtrim::trim(host, ms, ps),
+            _ => None,
+        };
         let code = |i: usize| {
             stage_dxil.get(i).and_then(Option::as_deref).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -1219,11 +1224,29 @@ impl HostPipeline {
         let state = quad_state.as_deref().unwrap_or_else(|| g.described());
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name_root_places("mesh triangles", &root_bytes, &places, &[dxil(0), dxil(1)], state);
-            // Before the host compiles it: a crash in the driver's compiler
-            // leaves this line without the "made" line after it.
-            tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let make = |ms: &[u8], ps: &[u8]| {
+                let name = super::blobs::name_root_places("mesh triangles", &root_bytes, &places, &[ms, ps], state);
+                let code = |bytes: &[u8]| match bytes {
+                    [] => D3D12_SHADER_BYTECODE::default(),
+                    _ => D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                };
+                // Before the host compiles it: a crash in the driver's compiler
+                // leaves this line without the "made" line after it.
+                tracing::trace!(?shaders, "host pipeline: creating");
+                mesh_pipeline(&host.device, &root, code(ms), code(ps), g, sample_mask, depth_bounds, &name)
+            };
+            let made = match &trimmed {
+                Some([ms, ps]) => match make(ms, ps) {
+                    // Refused, not passed over: the pair as it was.
+                    Err(e) if !super::blobs::passed_over() => {
+                        super::meshtrim::refused(&e, &format!("{shaders:?}"));
+                        make(dxil(0), dxil(1))
+                    }
+                    made => made,
+                },
+                None => make(dxil(0), dxil(1)),
+            };
+            let pso = match made {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
@@ -1847,7 +1870,7 @@ fn cached_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3
     }
     // Made outside the lock: the driver may take a while.
     // SAFETY: `bytes` is a whole serialized root signature.
-    let made: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes)? };
+    let made: ID3D12RootSignature = super::blobs::asked_again(|| unsafe { device.CreateRootSignature(0, bytes) })?;
     let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
     // Another thread may have made the same one meanwhile: every caller
     // takes the one kept first.

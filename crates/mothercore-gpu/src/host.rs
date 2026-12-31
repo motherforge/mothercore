@@ -6074,6 +6074,69 @@ fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
     line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
 }
 
+/// What a thing of the line is, for [`signal_cut`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LateKind {
+    Run,
+    Write,
+    Signal,
+}
+
+impl Late {
+    fn kind(&self) -> LateKind {
+        match self {
+            Late::Run(_) => LateKind::Run,
+            Late::Write(..) => LateKind::Write,
+            Late::Signal(..) => LateKind::Signal,
+        }
+    }
+}
+
+/// How many of the things at the front of the line, all of which can land,
+/// one landing takes (`crate::perf_flags::land_each`): those up to the first
+/// fence signal, with the writes and signals right behind it. A landing
+/// tells the title nothing before the work of all its flights is done, so a
+/// title thread that waits for that signal would wait for the flights
+/// behind it too. Those stay first in the line and land next, with no wait
+/// between; the order of everything is as it was, and flights with no
+/// signal between them still land as one.
+fn signal_cut(landing: &[LateKind]) -> usize {
+    let Some(signal) = landing.iter().position(|k| *k == LateKind::Signal) else {
+        return landing.len();
+    };
+    landing[signal..].iter().position(|k| *k == LateKind::Run).map_or(landing.len(), |behind| signal + behind)
+}
+
+#[cfg(test)]
+#[test]
+fn a_landing_ends_at_the_first_signal_with_flights_behind_it() {
+    let landings = |things: &str| {
+        let mut line: Vec<LateKind> = things
+            .chars()
+            .map(|c| match c {
+                'F' => LateKind::Run,
+                'W' => LateKind::Write,
+                _ => LateKind::Signal,
+            })
+            .collect();
+        let (mut at, mut out) = (0, Vec::new());
+        while !line.is_empty() {
+            let n = signal_cut(&line);
+            assert!(n > 0, "a landing of nothing: {things}");
+            line.drain(..n);
+            out.push(things[at..at + n].to_string());
+            at += n;
+        }
+        out
+    };
+    assert_eq!(landings("FSFS"), ["FS", "FS"]);
+    assert_eq!(landings("FFWFS"), ["FFWFS"]);
+    assert_eq!(landings("FFF"), ["FFF"]);
+    assert_eq!(landings("FWSWSSFFWSF"), ["FWSWSS", "FFWS", "F"]);
+    assert_eq!(landings("SF"), ["S", "F"]);
+    assert_eq!(landings("SSWF"), ["SSW", "F"]);
+}
+
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
 /// holds, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy and whether the compare flagged it there (or
@@ -8155,6 +8218,12 @@ fn relay_worker() {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
                 }
+                let n = if crate::perf_flags::land_each() {
+                    let kinds: Vec<LateKind> = line.line[..n].iter().map(Late::kind).collect();
+                    signal_cut(&kinds)
+                } else {
+                    n
+                };
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
                 line.in_hand = items
@@ -16500,6 +16569,7 @@ impl Meter {
             self.intervals_line();
             crate::submitahead::line(line_frames);
             crate::driverthreads::line();
+            crate::pipeline::gave_way_line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
@@ -19868,8 +19938,7 @@ impl Borderless {
 
 /// A borderless window's style: its frame removed, and under Wine also
 /// `WS_POPUP` (some Wayland compositors otherwise treat a frameless window
-/// as an undecorated window rather than a full-screen one). Upstream larp
-/// 54dff60fec, #4195.
+/// as an undecorated window rather than a full-screen one).
 fn borderless_style(style: isize, wine: bool) -> isize {
     let bare = style & !(WS_OVERLAPPEDWINDOW.0 as isize);
     if wine { bare | WS_POPUP.0 as isize } else { bare }
@@ -19877,7 +19946,7 @@ fn borderless_style(style: isize, wine: bool) -> isize {
 
 /// The style saved before going borderless, put back while keeping whether
 /// the window is currently shown (a window that started borderless was saved
-/// before it was shown). Upstream larp 54dff60fec, #4195.
+/// before it was shown).
 fn restored_style(saved: isize, current: isize) -> isize {
     let shown = WS_VISIBLE.0 as isize;
     (saved & !shown) | (current & shown)

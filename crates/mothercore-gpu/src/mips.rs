@@ -433,6 +433,41 @@ struct Buffer {
 struct Memory {
     at: *mut u8,
     len: usize,
+    /// The allocation's bytes: `len`, or more for a buffer of the pool
+    /// ([`MEMORY_POOL`]).
+    cap: usize,
+}
+
+/// Transient buffers kept for the next read (`crate::perf_flags::mip_read_pool`):
+/// their address and bytes, every byte zero and its page touched.
+struct Kept(*mut u8, usize);
+// SAFETY: plain heap memory nothing else refers to while it is kept.
+unsafe impl Send for Kept {}
+static MEMORY_POOL: Mutex<(Vec<Kept>, usize)> = Mutex::new((Vec::new(), 0));
+/// The most bytes kept, the longest buffer kept, and what a kept buffer's
+/// size is a multiple of.
+const MEMORY_POOL_MOST: usize = 256 << 20;
+const MEMORY_KEPT_MOST: usize = 64 << 20;
+const MEMORY_STEP: usize = 64 << 10;
+
+/// The kept buffer that fits `len` bytes closest, none more than four times
+/// as long (a small read does not take the buffer a large one wants).
+fn kept_fit(kept: &[Kept], len: usize) -> Option<usize> {
+    let most = len.saturating_mul(4).max(1 << 20);
+    kept.iter().enumerate().filter(|(_, k)| k.1 >= len && k.1 <= most).min_by_key(|(_, k)| k.1).map(|(i, _)| i)
+}
+
+#[cfg(test)]
+#[test]
+fn a_kept_read_buffer_goes_to_the_closest_read_it_fits_and_not_to_a_far_smaller_one() {
+    let kept = |sizes: &[usize]| sizes.iter().map(|&s| Kept(std::ptr::null_mut(), s)).collect::<Vec<_>>();
+    let pool = kept(&[64 << 20, 2 << 20, 8 << 20]);
+    assert_eq!(kept_fit(&pool, 3 << 20), Some(2)); // 8 MiB, not 64
+    assert_eq!(kept_fit(&pool, 1 << 20), Some(1));
+    assert_eq!(kept_fit(&pool, 9 << 20), None); // 64 MiB is more than four times as long
+    assert_eq!(kept_fit(&pool, 20 << 20), Some(0));
+    assert_eq!(kept_fit(&pool, 100 << 20), None);
+    assert_eq!(kept_fit(&pool, 4096), None); // a small read takes at most 1 MiB
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -444,8 +479,25 @@ unsafe impl Sync for Memory {}
 impl Memory {
     /// `len` zeroed bytes.
     fn zeroed(len: usize) -> Arc<Memory> {
+        if crate::perf_flags::mip_read_pool() {
+            let taken = {
+                let mut pool = MEMORY_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                let fit = kept_fit(&pool.0, len);
+                fit.map(|i| {
+                    let kept = pool.0.swap_remove(i);
+                    pool.1 -= kept.1;
+                    kept
+                })
+            };
+            if let Some(Kept(at, cap)) = taken {
+                return Arc::new(Memory { at, len, cap });
+            }
+            let cap = len.div_ceil(MEMORY_STEP) * MEMORY_STEP;
+            let at = Box::into_raw(vec![0u8; cap].into_boxed_slice()).cast::<u8>();
+            return Arc::new(Memory { at, len, cap });
+        }
         let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+        Arc::new(Memory { at, len, cap: len })
     }
 
     /// The bytes, to read.
@@ -461,8 +513,20 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: the box `zeroed` made, freed only here.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
+        if crate::perf_flags::mip_read_pool() && self.cap <= MEMORY_KEPT_MOST {
+            // Zeroed here, by whoever lets the buffer go, so the next read starts
+            // from zeros as a new buffer does and its thread only takes it.
+            // SAFETY: the last reference to `zeroed`'s allocation of `cap` bytes.
+            unsafe { std::ptr::write_bytes(self.at, 0, self.len) };
+            let mut pool = MEMORY_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.1 + self.cap <= MEMORY_POOL_MOST {
+                pool.1 += self.cap;
+                pool.0.push(Kept(self.at, self.cap));
+                return;
+            }
+        }
+        // SAFETY: the box `zeroed` made (`cap` bytes), freed only here.
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.cap)) });
     }
 }
 

@@ -260,6 +260,12 @@ impl Shader {
         let slot = if quad { &self.quad } else { &self.translated };
         shed_slot(slot, &self.container, quad, &crate::shader_cache::cached_dxil)
     }
+    /// Asks for the lines a bind reads of it (`crate::warm`): its own and the
+    /// first of its translation, which lies in it.
+    pub(crate) fn warm(&self) {
+        crate::warm::slice(std::slice::from_ref(self), 512);
+    }
+
     /// The translation if it has been made already; unlike [`Shader::translated`]
     /// this never triggers one, so callers that only coalesce pipelines whose
     /// host code already exists (the maker's canonical-key dedup) stay free of
@@ -722,13 +728,32 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    // (Read first: a write at every bind takes the line from the other
+    // threads that record with the pipeline.)
+    if p.bound.load(std::sync::atomic::Ordering::Relaxed) || p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
         tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "pipeline: first bind");
     }
+}
+
+/// The host pipeline of a title pipeline, made or not, for its lines to be
+/// asked for ahead (`crate::warm`); None for one whose host pipeline is its
+/// own (the structure builder's, one of no shaders). The others' are kept
+/// for the run (`make::shared`), so it stands whenever the title releases
+/// the pipeline.
+pub(crate) fn kept_pending(this: This) -> Option<&'static make::Pending> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    if p.builder || p.shaders.is_empty() {
+        return None;
+    }
+    // SAFETY: made by `make::created`, whose table holds it and lets none go.
+    Some(unsafe { &*Arc::as_ptr(&p.host) })
 }
 
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
@@ -1144,7 +1169,9 @@ mod created;
 pub(crate) mod host;
 mod known;
 mod make;
+pub(crate) use make::{Pending, gave_way_line};
 mod manifest;
+mod meshtrim;
 pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations

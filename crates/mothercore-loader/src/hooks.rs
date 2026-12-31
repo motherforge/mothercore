@@ -79,7 +79,7 @@ const KNOWN_ENDS: &[KnownEnd] = &[
     },
     KnownEnd {
         rvas: &[0x2219650],
-        cause: "when rdx and rdi are 0x882000: the Series S profile has no room for native 1920x1080 DLAA (`upscaler_mode = native`)",
+        cause: "when rdx and rdi are 0x882000: as Series S the write-combined heap has no room for a native 1920x1080 scene, which happens only where the layer could not enlarge that heap",
         what_helps: "pick an upscaler mode other than native (Quality or Performance) in the launcher, or play as Series X",
     },
     KnownEnd {

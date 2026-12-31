@@ -23,6 +23,43 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
+/// A switch that is off unless asked for: on only for `1` / `on`.
+fn env_asked(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = std::env::var(var).is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on")
+        });
+        tracing::info!(on, "perf: {label} ({var})");
+        on
+    })
+}
+
+/// The pages of a freed allocation of the title's write-combined heap stay
+/// committed (`MOTHERCORE_WC_KEEP=1`, off by default; `crate::wcdemand`
+/// `freeing`). Given back at each free, the next allocation handed the
+/// range commits them again and its first write of every page faults for a
+/// zeroed one, on the title thread that fills the buffer. Kept, the heap
+/// holds the most the title has had allocated at once, as it does on the
+/// console, where it is committed whole. An experiment until measured.
+#[inline]
+pub(crate) fn wc_keep() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "MOTHERCORE_WC_KEEP", "freed write-combined heap pages stay committed")
+}
+
+/// The transient buffers of streamed mip reads are kept and used again
+/// (`MOTHERCORE_MIP_READ_POOL=1`, off by default; `crate::mips` `Memory`).
+/// Each read took new zeroed memory and freed it once detiled, so every
+/// read's bytes landed in pages the system had to hand out first. Kept
+/// buffers are zeroed where they are given back, so a read still starts
+/// from zeros. An experiment until measured.
+#[inline]
+pub(crate) fn mip_read_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "MOTHERCORE_MIP_READ_POOL", "streamed mip read buffers are kept and used again")
+}
+
 /// The indirect-argument clamp (`crate::indirect`) is compiled on a thread
 /// of its own once the host device exists (`MOTHERCORE_CLAMP_AHEAD`), so no
 /// recording thread compiles it at its first indirect call.
@@ -38,6 +75,24 @@ pub(crate) fn clamp_ahead() -> bool {
 pub(crate) fn heap_pass_parallel() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "MOTHERCORE_HEAP_PASS_PARALLEL", "large heap buffer view passes look at their slots on several threads")
+}
+
+/// A list that comes to the frame's pass over the view heap's buffer slots
+/// while another thread is at it goes on recording, and waits for the pass
+/// where it is submitted (`MOTHERCORE_HEAP_PASS_WAIT_LATE`, on unless `0` /
+/// `off`; `crate::draw`'s `heap_buffers`). The pass makes the heap's host
+/// views, which the card reads when a list runs. Sampled (2026-12-27, Ryzen
+/// 7 5800X3D, RTX 5080, a walk in the city at 2560x1440): 0.12 of the
+/// recording threads stood waiting behind the pass at any instant. `0`:
+/// they wait where they record, as before.
+#[inline]
+pub(crate) fn heap_pass_wait_late() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "MOTHERCORE_HEAP_PASS_WAIT_LATE",
+        "lists wait for the frame's heap buffer view pass where they are submitted, not where they record",
+    )
 }
 
 /// A title thread's fence wait with no event, for a value one of its queue
@@ -116,6 +171,75 @@ pub(crate) fn fed_mapped() -> bool {
         tracing::info!(on, "perf: the fed graphics heap in card memory the CPU maps (MOTHERCORE_FED_MAPPED)");
         on
     })
+}
+
+/// A landing of flights the card has run ends at the first fence signal in
+/// the line (`MOTHERCORE_LAND_EACH`, on unless `0` / `off`; `crate::host`
+/// `signal_cut`): the title thread that waits for that signal goes on when
+/// the work before it is done, not after the flights queued behind it have
+/// landed too. Nothing is signalled earlier than its own work, and the order
+/// of landings is unchanged. `0`: one landing takes all that can land.
+#[inline]
+pub(crate) fn land_each() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "MOTHERCORE_LAND_EACH", "a landing ends at the first fence signal, with the flights behind it landed next")
+}
+
+/// A pipeline or root signature the driver refuses with
+/// `DXGI_ERROR_INVALID_CALL` is asked for again (`MOTHERCORE_PIPELINE_RETRY`,
+/// on unless `0` / `off`; `crate::pipeline::blobs` `asked_again`). RTX 50
+/// drivers can give that answer to every such creation for 2 to 3 seconds
+/// after the first present of a new swap chain, with the device not lost
+/// and the same call good afterwards; kept, the pipeline is missing until
+/// the game is closed. `0`: the first answer is kept, as before.
+#[inline]
+pub(crate) fn pipeline_retry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "MOTHERCORE_PIPELINE_RETRY",
+        "a pipeline the driver refuses for a moment (DXGI_ERROR_INVALID_CALL) is asked for again",
+    )
+}
+
+/// An announcement of the fed graphics heap that goes straight into card
+/// memory the CPU maps copies under a lock per 16 KiB of the heap, with the
+/// feed's one lock not taken (`MOTHERCORE_FED_STRIPED`, on unless `0` /
+/// `off`; `crate::heapfeed` `written_mapped`). The title announces some
+/// 7,400 ranges a frame from all its recording threads, and each took the
+/// one lock for its copy. Sampled (2026-12-27, Ryzen 7 5800X3D, RTX 5080, a
+/// walk in the city at 2560x1440): of the recording threads, 0.28 stood
+/// waiting for that lock at any instant, more than for any other lock of
+/// the layer's. What goes up, and the order of two copies of the same
+/// bytes, stay as they were. `0` restores the one lock.
+#[inline]
+pub(crate) fn fed_striped() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "MOTHERCORE_FED_STRIPED",
+        "announcements of the mapped fed graphics heap copy under a lock per 16 KiB, not the feed's one lock",
+    )
+}
+
+/// Pipelines nothing asked for yet are made on the last four processors in play
+/// (`MOTHERCORE_PIPELINE_LAST_CORES=1`, off by default; `crate::pipeline::make`
+/// `last_cores`). An experiment until measured.
+#[inline]
+pub(crate) fn pipeline_last_cores() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "MOTHERCORE_PIPELINE_LAST_CORES", "background pipeline work keeps to the last four processors in play")
+}
+
+/// The title's write-back of a range's cache lines is left out
+/// (`MOTHERCORE_CACHE_WRITEBACK_SKIP`, on unless `0` / `off`; the runtime's
+/// `heap_events` detour, which still hears of every range). The console's
+/// card does not see the processor's caches; a PC's card reads system memory
+/// through them, and memory it cannot see that way is mapped write-combined,
+/// which no cache holds. So the lines go back to memory for no reader here.
+pub fn cache_writeback_skip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "MOTHERCORE_CACHE_WRITEBACK_SKIP", "the title's cache write-backs are left out")
 }
 
 /// Whether to install the title's native fence wait detour on supported builds.

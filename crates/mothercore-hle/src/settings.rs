@@ -305,11 +305,56 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
-/// The render scale asked for, as the console profile can take it: as Series S the title has
-/// no room for native size (1, DLAA at 1920x1080) and stops at boot (+0x2219650), so native
-/// is made quality (2/3), said once.
-fn series_s_scale(scale: f64, series_s: bool) -> f64 {
-    if series_s && scale > 0.99 {
+/// The Series S row of the title's write-combined heap was not enlarged
+/// ([`series_s_no_room`]).
+static SERIES_S_NO_ROOM: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title, as Series S, has room for a scene of the output's own
+/// size (1920x1080). What stopped it at boot (+0x2219650) is the break of the
+/// write-combined heap's allocator, for a render target of 0x882000 bytes:
+/// the console's heap is sized for a scene of two thirds. The layer enlarges
+/// that heap (`apps/mothercore` `hooks::capacities`), and then it fits.
+/// `MOTHERCORE_SERIES_S_NATIVE=0` keeps the two thirds.
+pub fn series_s_native() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MOTHERCORE_SERIES_S_NATIVE").as_deref() != Ok("0"))
+        && !SERIES_S_NO_ROOM.load(Ordering::Relaxed)
+}
+
+/// The title's heap kept the console's size as Series S: a native scale asked
+/// for by now is asked for again, as quality. Call before the title runs.
+pub fn series_s_no_room() {
+    SERIES_S_NO_ROOM.store(true, Ordering::Relaxed);
+    let asked = state()
+        .as_ref()
+        .and_then(|s| s.opts.iter().find(|o| o.def.target == Target::UpscalerScale).map(Opt::written));
+    if let Some(value) = asked {
+        ours(Target::UpscalerScale, value);
+    }
+}
+
+/// The output size of a run as Series S whose settings file has `asked`: the
+/// file is shared by both consoles, and Series S puts out 1920x1080 at most,
+/// so a larger 16:9 size (Series X's) is that. A smaller or a wide one stands,
+/// and so does a size the environment names.
+fn series_s_output(def: &Setting, asked: Pick, series_s: bool) -> Pick {
+    let larger = |i: usize| {
+        let (w, h) = size_of(def.choices[i].value);
+        h > 1080 && w * 9 == h * 16
+    };
+    match asked {
+        Some(i) if series_s && matches!(def.target, Target::OutputSize { .. }) && larger(i) => {
+            def.choices.iter().position(|c| size_of(c.value) == (1920, 1080)).or(asked)
+        }
+        _ => asked,
+    }
+}
+
+/// The render scale asked for, as the console profile can take it: with
+/// `no_room` for native size (1; [`series_s_native`]) native is made quality
+/// (2/3), said once.
+fn series_s_scale(scale: f64, no_room: bool) -> f64 {
+    if no_room && scale > 0.99 {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!("upscaler: native size has no room as Series S (+0x2219650): quality (2/3) in its place");
@@ -502,7 +547,7 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::UpscalerScale => mothercore_gpu::dlss::ask_scale(series_s_scale(
             value.unwrap_or(0.5),
-            crate::console::current() == crate::console::Console::SeriesS,
+            crate::console::current() == crate::console::Console::SeriesS && !series_s_native(),
         )),
         Target::Sharpening => mothercore_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => mothercore_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
@@ -1064,7 +1109,13 @@ pub fn load(path: PathBuf) {
         }
     }
     for o in &mut opts {
-        o.running = o.wanted;
+        o.running = series_s_output(o.def, o.wanted, crate::console::current() == crate::console::Console::SeriesS);
+        if o.running != o.wanted && o.env.is_none() {
+            println!(
+                "resolution     Series S puts out 1920x1080: {} in the settings file is for Series X (MOTHERCORE_RESOLUTION overrides)",
+                o.text(o.wanted)
+            );
+        }
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
         }
@@ -1722,7 +1773,24 @@ mod tests {
     }
 
     #[test]
-    fn native_size_as_series_s_is_quality() {
+    fn series_s_puts_out_1080p_at_most_for_16_9() {
+        let res = SETTINGS
+            .iter()
+            .find(|s| matches!(s.target, Target::OutputSize { .. }))
+            .expect("resolution setting exists");
+        let run = |raw: &str, series_s: bool| {
+            super::series_s_output(res, parse(res, raw).flatten(), series_s).map(|i| size_of(res.choices[i].value))
+        };
+        assert_eq!(run("2560x1440", true), Some((1920, 1080)));
+        assert_eq!(run("3840x2160", true), Some((1920, 1080)));
+        assert_eq!(run("2560x1440", false), Some((2560, 1440)), "Series X keeps its own");
+        assert_eq!(run("1280x720", true), Some((1280, 720)), "a smaller one stands");
+        assert_eq!(run("3440x1440", true), Some((3440, 1440)), "a wide one stands");
+        assert_eq!(run("default", true), None);
+    }
+
+    #[test]
+    fn native_size_without_room_is_quality() {
         assert_eq!(super::series_s_scale(1.0, true), 2.0 / 3.0);
         assert_eq!(super::series_s_scale(1.0, false), 1.0);
         assert_eq!(super::series_s_scale(0.58, true), 0.58);

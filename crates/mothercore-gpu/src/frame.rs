@@ -167,6 +167,42 @@ pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+/// When the frame under way began and how long frames take lately, both in
+/// nanoseconds ([`late`]); 0 before the first.
+static BEGAN: AtomicU64 = AtomicU64::new(0);
+static TAKES: AtomicU64 = AtomicU64::new(0);
+
+/// Nanoseconds since the first call.
+fn now_ns() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    u64::try_from(START.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX).max(1)
+}
+
+/// A frame begins: the last one's length goes into the running mean (one part
+/// in sixteen, a stall as a tenth of a second at most).
+fn began() {
+    let now = now_ns();
+    let before = BEGAN.swap(now, Ordering::Relaxed);
+    if before != 0 {
+        let last = now.saturating_sub(before).min(100_000_000);
+        let takes = TAKES.load(Ordering::Relaxed);
+        TAKES.store(if takes == 0 { last } else { (takes * 15 + last) / 16 }, Ordering::Relaxed);
+    }
+}
+
+/// Whether a frame that has run for `ran` ns is late where frames take
+/// `takes`: half as long again, and 20 ms at least. Past a quarter of a second
+/// it is no late frame but a loading screen or a stop.
+fn is_late(ran: u64, takes: u64) -> bool {
+    takes != 0 && ran > (takes + takes / 2).max(20_000_000) && ran < 250_000_000
+}
+
+/// Whether the frame under way is late, so that work nothing waits for should not begin now.
+pub(crate) fn late() -> bool {
+    let began = BEGAN.load(Ordering::Relaxed);
+    began != 0 && is_late(now_ns().saturating_sub(began), TAKES.load(Ordering::Relaxed))
+}
+
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a
 /// wait for it ended on.
 static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -267,6 +303,7 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        began();
         // The title's frame as it begins one: the origin event's new token.
         mothercore_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
@@ -304,4 +341,19 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_late;
+
+    #[test]
+    fn a_frame_is_late_past_half_as_long_again_and_no_loading_screen_is() {
+        const MS: u64 = 1_000_000;
+        // Before any frame has been timed, none is late.
+        assert!(!is_late(100 * MS, 0));
+        assert_eq!([30, 34, 249, 250].map(|ran| is_late(ran * MS, 22 * MS)), [false, true, true, false]);
+        // Fast frames: 20 ms at least.
+        assert_eq!([19, 21].map(|ran| is_late(ran * MS, 8 * MS)), [false, true]);
+    }
 }

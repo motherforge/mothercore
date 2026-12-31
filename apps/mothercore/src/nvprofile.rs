@@ -11,6 +11,16 @@ use anyhow::{Context, Result, bail};
 
 /// The driver setting: the size of the shader heap, in bytes (a DWORD).
 pub const SHADER_HEAP_SETTING: u32 = 0x001A_BC0F;
+/// Resizable BAR for a program, in the driver's profile (the three rows NVIDIA Profile Inspector
+/// lists as "rBAR"): the feature and its options are DWORDs that are 1 when on, the size limit
+/// is eight bytes. The driver reads them when the program starts.
+pub const REBAR_FEATURE: u32 = 0x000F_00BA;
+pub const REBAR_OPTIONS: u32 = 0x000F_00BB;
+pub const REBAR_SIZE_LIMIT: u32 = 0x000F_00FF;
+/// The size limit asked for where the profile has none or a smaller one.
+const REBAR_MIN_BYTES: u64 = 1 << 30;
+const DWORD_TYPE: u32 = 0;
+const BINARY_TYPE: u32 = 1;
 /// Our profile's name.
 pub const PROFILE: &str = "Mothercore (shader heap)";
 /// The sizes offered, MiB.
@@ -95,6 +105,34 @@ fn from_unicode(s: &Unicode) -> String {
 fn zeroed<T>() -> Box<T> {
     // SAFETY: every structure here is plain integers and arrays of them; all zero is valid.
     unsafe { Box::new(std::mem::zeroed()) }
+}
+
+/// What to write for one of the three Resizable BAR settings, given what the profile holds now
+/// (its type and value bytes): nothing when it is already on or already as large, an error when
+/// it is of a type this does not know, so a value somebody else chose is never made smaller or
+/// overwritten blind.
+fn rebar_write(id: u32, now: Option<(u32, &[u8])>) -> Result<Option<(u32, Vec<u8>)>> {
+    match id {
+        REBAR_FEATURE | REBAR_OPTIONS => match now {
+            Some((kind, _)) if kind != DWORD_TYPE => bail!("setting 0x{id:08X} is not a DWORD"),
+            Some((_, value)) if value[..4] == 1u32.to_le_bytes() => Ok(None),
+            _ => Ok(Some((DWORD_TYPE, 1u32.to_le_bytes().to_vec()))),
+        },
+        REBAR_SIZE_LIMIT => {
+            if let Some((kind, value)) = now {
+                if kind != BINARY_TYPE || value[..4] != 8u32.to_le_bytes() {
+                    bail!("setting 0x{id:08X} is not an eight-byte value");
+                }
+                if u64::from_le_bytes(value[4..12].try_into().expect("8 bytes")) >= REBAR_MIN_BYTES {
+                    return Ok(None);
+                }
+            }
+            let mut value = 8u32.to_le_bytes().to_vec();
+            value.extend_from_slice(&REBAR_MIN_BYTES.to_le_bytes());
+            Ok(Some((BINARY_TYPE, value)))
+        }
+        _ => bail!("0x{id:08X} is no Resizable BAR setting"),
+    }
 }
 
 pub fn bytes_of(mb: u32) -> u32 {
@@ -319,8 +357,8 @@ impl Drs {
             let name = self.profile_name(app.profile)?;
             let bytes = self.heap(app.profile)?;
             println!(
-                "{label}: profile \"{name}\", matched application \"{}\" (lookup \"{exe}\"), shader heap {}",
-                app.name, describe(bytes)
+                "{label}: profile \"{name}\", matched application \"{}\" (lookup \"{exe}\"), shader heap {}, Resizable BAR {}",
+                app.name, describe(bytes), self.rebar(app.profile)
             );
             bytes
         } else {
@@ -368,6 +406,48 @@ impl Drs {
             return Err(write_failed("NvAPI_DRS_SetSetting", status));
         }
         Ok(())
+    }
+
+    /// Turns Resizable BAR on in `profile` where it is not ([`rebar_write`]); how many of the
+    /// three settings were written.
+    fn set_rebar(&self, profile: Handle) -> Result<usize> {
+        let mut written = 0;
+        for id in [REBAR_FEATURE, REBAR_OPTIONS, REBAR_SIZE_LIMIT] {
+            let mut setting = zeroed::<Setting>();
+            setting.version = version::<Setting>(1);
+            // SAFETY: the session and profile are the driver's own; the structure says its size.
+            let now = match unsafe { (self.api.get_setting)(self.session, profile, id, &mut *setting) } {
+                OK => Some((setting.kind, &setting.current[..12])),
+                SETTING_NOT_FOUND => None,
+                status => bail!("NvAPI_DRS_GetSetting(0x{id:08X}) failed ({status})"),
+            };
+            let Some((kind, value)) = rebar_write(id, now)? else { continue };
+            let mut setting = zeroed::<Setting>();
+            setting.version = version::<Setting>(1);
+            setting.id = id;
+            setting.kind = kind;
+            setting.current[..value.len()].copy_from_slice(&value);
+            // SAFETY: as above.
+            let status = unsafe { (self.api.set_setting)(self.session, profile, &mut *setting) };
+            if status != OK {
+                return Err(write_failed("NvAPI_DRS_SetSetting", status));
+            }
+            written += 1;
+        }
+        Ok(written)
+    }
+
+    /// Whether `profile` has Resizable BAR on (the feature row), for the status lines.
+    fn rebar(&self, profile: Handle) -> &'static str {
+        let mut setting = zeroed::<Setting>();
+        setting.version = version::<Setting>(1);
+        // SAFETY: as in `set_rebar`.
+        match unsafe { (self.api.get_setting)(self.session, profile, REBAR_FEATURE, &mut *setting) } {
+            OK if setting.kind == DWORD_TYPE && setting.current[..4] == 1u32.to_le_bytes() => "on",
+            OK => "off",
+            SETTING_NOT_FOUND => "not set (the driver decides)",
+            _ => "unknown",
+        }
     }
 
     fn create_profile(&self, name: &str) -> Result<Handle> {
@@ -498,6 +578,8 @@ pub fn install(mb: u32, exes: &[String]) -> Result<()> {
         None => drs.create_profile(PROFILE)?,
     };
     drs.set_heap(ours, bytes)?;
+    // Resizable BAR goes in our own profile only: a profile somebody else made keeps its choice.
+    let rebar = drs.set_rebar(ours);
     for exe in exes {
         match drs.profile_of(exe)? {
             Some((_, name)) if name == PROFILE => println!("{exe}: already in \"{PROFILE}\""),
@@ -514,6 +596,11 @@ pub fn install(mb: u32, exes: &[String]) -> Result<()> {
         }
     }
     drs.save()?;
+    match rebar {
+        Ok(0) => println!("Resizable BAR was already on in \"{PROFILE}\""),
+        Ok(n) => println!("Resizable BAR turned on in \"{PROFILE}\" ({n} settings written)"),
+        Err(problem) => eprintln!("Resizable BAR left as it was in \"{PROFILE}\": {problem}"),
+    }
     println!(
         "shader heap set to {mb} MiB. Start the game again for it to apply; `mothercore nv-profile --remove` takes it away."
     );
@@ -561,6 +648,25 @@ mod tests {
         for invalid in [r"C:mothercore.exe", r"\Games\mothercore.exe", r"\\.\pipe\mothercore", r"\\?\GLOBALROOT\Device\mothercore", r"\\?\C:\Games.\mothercore.exe", "foo\0bar.exe"] {
             assert!(lookup_name(invalid).is_err(), "{invalid:?}");
         }
+    }
+
+    #[test]
+    fn resizable_bar_is_turned_on_but_never_made_smaller_or_overwritten_blind() {
+        let one = 1u32.to_le_bytes();
+        let dword = |v: u32| { let mut b = [0u8; 12]; b[..4].copy_from_slice(&v.to_le_bytes()); b };
+        let limit = |bytes: u64| { let mut b = [0u8; 12]; b[..4].copy_from_slice(&8u32.to_le_bytes()); b[4..].copy_from_slice(&bytes.to_le_bytes()); b };
+        for id in [REBAR_FEATURE, REBAR_OPTIONS] {
+            assert_eq!(rebar_write(id, None).unwrap(), Some((DWORD_TYPE, one.to_vec())));
+            assert_eq!(rebar_write(id, Some((DWORD_TYPE, &dword(0)))).unwrap(), Some((DWORD_TYPE, one.to_vec())));
+            assert_eq!(rebar_write(id, Some((DWORD_TYPE, &dword(1)))).unwrap(), None);
+            assert!(rebar_write(id, Some((BINARY_TYPE, &dword(1)))).is_err());
+        }
+        let gib = limit(1 << 30).to_vec();
+        assert_eq!(rebar_write(REBAR_SIZE_LIMIT, None).unwrap(), Some((BINARY_TYPE, gib.clone())));
+        assert_eq!(rebar_write(REBAR_SIZE_LIMIT, Some((BINARY_TYPE, &limit(256 << 20)))).unwrap(), Some((BINARY_TYPE, gib)));
+        assert_eq!(rebar_write(REBAR_SIZE_LIMIT, Some((BINARY_TYPE, &limit(16 << 30)))).unwrap(), None);
+        assert!(rebar_write(REBAR_SIZE_LIMIT, Some((DWORD_TYPE, &dword(1)))).is_err());
+        assert!(rebar_write(SHADER_HEAP_SETTING, None).is_err());
     }
 
     #[test]

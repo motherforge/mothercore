@@ -2119,7 +2119,10 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = mothercore_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
-    with_state(this, |_, state| state.set_pipeline(pipeline));
+    with_state(this, |_, state| {
+        state.pipeline_ahead(pipeline);
+        state.set_pipeline(pipeline);
+    });
 }
 
 /// Pipeline syncs `(flags, control, address, size)`: the cache

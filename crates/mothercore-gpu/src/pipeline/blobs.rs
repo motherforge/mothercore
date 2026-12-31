@@ -1160,7 +1160,89 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    pipeline_in(store(), name, kind, create, cached_blob)
+    pipeline_in(store(), name, kind, |cached| asked_again(|| create(cached)), cached_blob)
+}
+
+/// `DXGI_ERROR_INVALID_CALL`: what an RTX 50 driver can answer to every
+/// creation of a pipeline or root signature for a moment after a new swap
+/// chain's first present (`crate::perf_flags::pipeline_retry`).
+const REFUSED_FOR_NOW: i32 = 0x887A_0001_u32 as i32;
+/// The rest between two tries and how many there are: 5 seconds in all,
+/// more than the 2 to 3 the refusals were seen to last.
+const RETRY_REST: Duration = Duration::from_millis(500);
+const RETRY_MOST: u32 = 10;
+/// A creation stayed refused through every try: that answer is no passing
+/// one on this PC, so nothing waits for it again.
+static RETRY_SPENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `create`'s answer, asked for again while it is [`REFUSED_FOR_NOW`]. The
+/// thread rests between tries: with the refusal kept the pipeline would be
+/// missing for the whole session, which costs more than the wait.
+pub(crate) fn asked_again<T>(create: impl Fn() -> windows::core::Result<T>) -> windows::core::Result<T> {
+    use std::sync::atomic::Ordering::Relaxed;
+    asked_again_with(create, crate::perf_flags::pipeline_retry() && !RETRY_SPENT.load(Relaxed), || std::thread::sleep(RETRY_REST), |tries, good| {
+        if good {
+            tracing::info!(tries, "host pipeline: the driver refused it for a moment, made on a later try");
+        } else {
+            RETRY_SPENT.store(true, Relaxed);
+            tracing::warn!(tries, "host pipeline: the driver kept refusing it (DXGI_ERROR_INVALID_CALL); not asked again this session");
+        }
+    })
+}
+
+fn asked_again_with<T>(
+    create: impl Fn() -> windows::core::Result<T>,
+    on: bool,
+    rest: impl Fn(),
+    tell: impl FnOnce(u32, bool),
+) -> windows::core::Result<T> {
+    let mut made = create();
+    if !on || !made.as_ref().is_err_and(|e| e.code().0 == REFUSED_FOR_NOW) {
+        return made;
+    }
+    let mut tries = 0;
+    while tries < RETRY_MOST && made.as_ref().is_err_and(|e| e.code().0 == REFUSED_FOR_NOW) {
+        rest();
+        made = create();
+        tries += 1;
+    }
+    // Any other answer than the refusal ends it, good or not; only the refusal itself is "kept".
+    tell(tries, !made.as_ref().is_err_and(|e| e.code().0 == REFUSED_FOR_NOW));
+    made
+}
+
+#[cfg(test)]
+mod asked_again_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn refused() -> windows::core::Error {
+        windows::core::Error::from_hresult(windows::core::HRESULT(REFUSED_FOR_NOW))
+    }
+
+    #[test]
+    fn a_passing_refusal_is_asked_again_and_any_other_answer_is_kept() {
+        let (calls, rests) = (Cell::new(0), Cell::new(0));
+        let third = || { calls.set(calls.get() + 1); if calls.get() < 3 { Err(refused()) } else { Ok(7) } };
+        let told = Cell::new(None);
+        assert_eq!(asked_again_with(third, true, || rests.set(rests.get() + 1), |n, good| told.set(Some((n, good)))).unwrap(), 7);
+        assert_eq!((calls.get(), rests.get(), told.get()), (3, 2, Some((2, true))));
+
+        calls.set(0);
+        let other = || { calls.set(calls.get() + 1); Err::<u32, _>(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG)) };
+        assert!(asked_again_with(other, true, || panic!("no rest"), |_, _| panic!("nothing to tell")).is_err());
+        assert_eq!(calls.get(), 1);
+
+        calls.set(0);
+        let never = || { calls.set(calls.get() + 1); Err::<u32, _>(refused()) };
+        told.set(None);
+        assert!(asked_again_with(never, true, || {}, |n, good| told.set(Some((n, good)))).is_err());
+        assert_eq!((calls.get(), told.get()), (1 + RETRY_MOST, Some((RETRY_MOST, false))));
+
+        calls.set(0);
+        assert!(asked_again_with(never, false, || panic!("off"), |_, _| panic!("off")).is_err());
+        assert_eq!(calls.get(), 1);
+    }
 }
 
 fn pipeline_in<T>(

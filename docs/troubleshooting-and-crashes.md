@@ -31,7 +31,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 
 ### `+0x2219650` — Crashes During Boot Screens on Series S
 - **Registers:** `rdx = rdi = 0x882000`, `r8 = rsi = 0x10000`
-- **Exact Cause:** Series S mode does not support native `1920x1080` DLAA (`upscaler_mode = native`).
+- **Exact Cause:** The title's write-combined heap, sized for a Series S scene of two thirds of the output, had no room for a native `1920x1080` render target. Mothercore now enlarges that heap, so Series S can render native when it is chosen; the stop is left only for a build whose heap could not be enlarged.
 - **Fix:** In the launcher pick an upscaler mode other than native (*Quality* or *Performance*), or play as Series X.
 
 ### `+0x2237178` or `+0x2237320` — Crashes Within 1 Second (`System Init, Frame 0`)
