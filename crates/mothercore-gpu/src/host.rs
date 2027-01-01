@@ -12804,7 +12804,6 @@ impl Host {
                 progress.push(format!("{done}/{} {index:?}", p.BreadcrumbCount));
                 node = p.pNext;
             }
-            text.push_str(&breadcrumb_progress(&progress, fault_va));
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
             while let Some(p) = plain.as_ref() {
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
@@ -12847,6 +12846,8 @@ impl Host {
                 }
                 plain = p.pNext;
             }
+            // Keep stopped operations visible when the launcher truncates a long report.
+            text.push_str(&breadcrumb_progress(&progress, fault_va));
         }
         text
     }

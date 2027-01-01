@@ -239,8 +239,8 @@ impl Canvas {
     pub fn accent(&mut self, inset: f32, y: f32, height: f32) {
         let width = (self.w as f32 - 2.0 * inset).max(0.0);
         let split = width * 0.68;
-        self.fill_rect(inset, y, split, height, [242, 108, 91], 0.95);
-        self.fill_rect(inset + split, y, width - split, height, [56, 232, 255], 0.95);
+        self.fill_rect(inset, y, split, height, [56, 189, 248], 0.95);
+        self.fill_rect(inset + split, y, width - split, height, [96, 212, 255], 0.95);
     }
 }
 

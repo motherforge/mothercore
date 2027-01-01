@@ -1156,7 +1156,7 @@ type Rgb = (u8, u8, u8);
 const WHITE: Rgb = (0xF1, 0xF5, 0xF9);
 const IVORY: Rgb = (0xE6, 0xF4, 0xF8);
 const LILAC: Rgb = (0x38, 0xE8, 0xFF);
-const PINK: Rgb = (0xF2, 0x6C, 0x5B);
+const PINK: Rgb = (56, 189, 248);
 const DIM: Rgb = (0x8A, 0x9B, 0xB0);
 
 const CHINESE_FACE: &str = "Microsoft YaHei UI";
@@ -1546,7 +1546,12 @@ trait Backend {
         self.line(split, l.y(2.0), l.x(REF_W - 14.0), l.y(2.0), l.s(2.6), (96, 212, 255), 0.95);
     }
     /// The ground of the help column.
-    fn help_ground(&mut self, _l: &CardLayout) {}
+    fn help_ground(&mut self, l: &CardLayout) {
+        self.rect(l.x(834.0), l.y(64.0), l.x(REF_W-4.0), l.y(846.0), (13, 24, 38), 0.70);
+        for x in [203.0, 833.0] {
+            self.line(l.x(x), l.y(64.0), l.x(x), l.y(846.0), l.s(1.0), CARD_LINE, 0.95);
+        }
+    }
     /// A line between two parts of the card.
     fn rule(&mut self, x0: f32, x1: f32, y: f32, u: f32, alpha: f32) {
         self.line(x0, y, x1, y, u, CARD_LINE, alpha);
@@ -2098,8 +2103,8 @@ fn draw_card<B: Backend>(v: &View, w: u32, h: u32, b: &mut B) {
 
     // Mothercore coral-to-cyan top accent bar.
     let split = l.x(REF_W * 0.68);
-    b.line(l.x(14.0), l.y(2.0), split, l.y(2.0), l.s(2.6), (242, 108, 91), 0.95);
-    b.line(split, l.y(2.0), l.x(REF_W - 14.0), l.y(2.0), l.s(2.6), (56, 232, 255), 0.95);
+    b.line(l.x(14.0), l.y(2.0), split, l.y(2.0), l.s(2.6), (56, 189, 248), 0.95);
+    b.line(split, l.y(2.0), l.x(REF_W - 14.0), l.y(2.0), l.s(2.6), (96, 212, 255), 0.95);
     let mut entries: Vec<(&str, Rgb)> = vec![
         (&v.badge_profile, skin.accent),
         (&v.badge_gate, if v.badge_gate_ok { skin.good } else { skin.warn }),
@@ -2114,9 +2119,9 @@ fn draw_card<B: Backend>(v: &View, w: u32, h: u32, b: &mut B) {
     let widths: Vec<f32> = entries.iter().map(|(t, _)| b.text_width(t, l.px(11.0), true) + l.s(16.0)).collect();
     let total = widths.iter().sum::<f32>() + gap * (entries.len() as f32 - 1.0);
     let title_room = (l.x(REF_W - 18.0) - total - l.s(18.0) - l.x(18.0)).max(l.s(180.0));
-    let title_shown = b.fitted("MOTHERCORE // CONTROL CENTER", l.px(20.0), true, title_room);
+    let title_shown = b.fitted("Mothercore Settings (F10)", l.px(20.0), true, title_room);
     b.draw_head(l.x(18.0), l.y(27.0), &title_shown, l.px(20.0), skin.text, 1.0);
-    b.draw_text(l.x(18.0), l.y(48.0), "F10 / IN-GAME SETTINGS", l.px(11.5), false, skin.dim, 0.95);
+    b.draw_text(l.x(18.0), l.y(48.0), "SETTINGS.INI", l.px(11.5), false, skin.dim, 0.95);
     if let Some(pt) = &v.playtime {
         b.text_right(l.x(REF_W - 18.0), l.y(49.0), pt, l.px(11.5), false, skin.accent, 0.95);
     }
