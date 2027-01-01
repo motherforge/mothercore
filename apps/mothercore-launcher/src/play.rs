@@ -1577,6 +1577,21 @@ mod tests {
     /// the files' times, while every launcher choice is in the files, and the next Play passes
     /// it (`MOTHERCORE_OVERLAY_STYLE` goes first at the game's start) instead of the older one.
     #[test]
+    fn owned_dlc_switch_is_forwarded_on_both_launch_paths() {
+        let dir = scratch("owned-switch");
+        let layer = layer_in(&dir, false, false);
+        let mut s = Settings::default();
+        for written in [false, true] {
+            for enabled in [true, false] {
+                s.set("owned_dlc", if enabled { "on" } else { "off" });
+                let env = environment(&s, &layer, written, "test");
+                assert_eq!(env.iter().any(|(key, _)| key == "MOTHERCORE_OWNED"), enabled);
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn an_f10_overlay_style_comes_back_while_the_launcher_is_in_sync() {
         let dir = scratch("f10-sync");
         let game = dir.join("game");

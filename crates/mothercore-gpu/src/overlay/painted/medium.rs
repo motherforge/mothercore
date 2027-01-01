@@ -193,57 +193,29 @@ pub(crate) fn paint(s: &MediumSnapshot) -> Canvas {
     // 3. FPS + Frametime + Live Sparkline Graph
     let fps_str = if s.counted { format!("{:.0}", s.fps) } else { "--".to_owned() };
     let ms_str = if s.counted { format!("{:.1} ms", s.frame_ms) } else { "-- ms".to_owned() };
-    let fps_w = c.text(pad, y - 4.0 * k, 42.0 * k, 700, O_CYAN, 1.0, Align::Left, &fps_str);
-    let unit_x = pad + fps_w + 8.0 * k;
-    let u_w = c.text(unit_x, y + 2.0 * k, 15.0 * k, 700, O_CYAN, 0.95, Align::Left, "FPS");
-
-    // Only the FG presented-rate badge remains beside FPS; the active/compiling state lives in
-    // the top-right header badge so it is never shown twice.
+    let low = if s.counted && s.low1_fps > 0.0 { format!("{:.1}", s.low1_fps) } else { "--".into() };
+    let gap = 7.0 * k;
+    let tile = (inner_w - gap * 2.0) / 3.0;
+    for (i, (label, value)) in [("FPS", fps_str), ("FRAME", ms_str), ("1% LOW", low)].iter().enumerate() {
+        let x = pad + i as f32 * (tile + gap);
+        c.fill_round_rect(x, y, tile, 38.0*k, 4.0*k, [20, 35, 54], 0.88);
+        c.text(x+7.0*k, y+3.0*k, 9.0*k, 600, O_LABEL, 1.0, Align::Left, label);
+        c.text(x+7.0*k, y+14.0*k, 16.0*k, 700, O_CYAN, 1.0, Align::Left, value);
+    }
     if let (true, Some(shown)) = (s.counted, s.shown_fps) {
-        let pill_txt = if s.shown_estimated { format!("({shown:.0} FG est.)") } else { format!("({shown:.0} FG)") };
-        let pill_x = unit_x + u_w + 8.0 * k;
-        let pill_w = c.measure(9.0 * k, 600, &pill_txt) + 14.0 * k;
-        c.fill_round_rect(pill_x, y + 4.0 * k, pill_w, 16.0 * k, 4.0 * k, EMERALD, 0.14);
-        c.stroke_round_rect(pill_x, y + 4.0 * k, pill_w, 16.0 * k, 4.0 * k, 1.0, EMERALD, 0.42);
-        c.text(pill_x + 7.0 * k, y + 6.0 * k, 9.0 * k, 600, EMERALD, 1.0, Align::Left, &pill_txt);
+        let prefix = if s.shown_estimated { "~" } else { "" };
+        let label = format!("FG {prefix}{shown:.0}");
+        let x = pad + tile - 5.0*k - c.measure(9.0*k, 600, &label);
+        c.text(x, y+4.0*k, 9.0*k, 600, EMERALD, 1.0, Align::Left, &label);
     }
-
-    c.text(unit_x, y + 23.0 * k, 15.0 * k, 700, O_CORAL, 1.0, Align::Left, &ms_str);
-    let low_str = if s.counted && s.low1_fps > 0.0 {
-        format!("1% LOW {:.0} FPS", s.low1_fps)
-    } else {
-        "1% LOW --".to_owned()
-    };
-    c.text(unit_x, y + 41.0 * k, 10.5 * k, 600, O_WHITE, 0.92, Align::Left, &low_str);
-
-    // Sparkline on right half
-    let gx = pad + inner_w * 0.50;
-    let gw = right_x - gx;
-    let gh = 42.0 * k;
-    let gy = y + 2.0 * k;
-    // Subtle dashed baseline
-    let base_y = gy + gh * 0.5;
-    let mut dx = 0.0;
-    while dx < gw {
-        c.fill_rect(gx + dx, base_y, (3.0 * k).min(gw - dx), (1.0 * k).max(1.0), RULE_COL, 0.78);
-        dx += 6.0 * k;
-    }
-    if s.times.len() >= 2 {
-        let max_ms = s.times.iter().copied().fold(33.3f32, f32::max);
+    // Peak per bucket keeps a single slow frame visible at small HUD scales.
+    let count = s.times.len().min(48);
+    for i in 0..count {
         let n = s.times.len();
-        let cols = gw.round().max(2.0) as usize;
-        for col in 0..cols {
-            let idx = (col * (n - 1)) / (cols - 1).max(1);
-            let ms = s.times[idx];
-            let frac = (ms / max_ms).clamp(0.05, 0.95);
-            let py_top = gy + gh * (1.0 - frac);
-            let px = gx + col as f32;
-            // Soft area fill beneath curve
-            let fill_h = (gy + gh - py_top).max(1.0);
-            c.fill_rect(px, py_top, 1.0, fill_h, O_CYAN, 0.16);
-            // Bright cyan top stroke
-            c.fill_rect(px, py_top - 1.0, 1.5, (2.0 * k).max(1.5), O_CYAN, 0.95);
-        }
+        let ms = s.times[i*n/count..(i+1)*n/count].iter().copied().fold(0.0f32, f32::max);
+        let step = inner_w / count as f32;
+        let h = (ms / 50.0).clamp(0.08, 1.0) * 14.0 * k;
+        c.fill_rect(pad+i as f32*step, y+56.0*k-h, (step-k).max(1.0), h, if ms > 33.34 { [251, 191, 36] } else { [56, 189, 248] }, 0.98);
     }
 
     y += 59.0 * k;

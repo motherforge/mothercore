@@ -150,6 +150,20 @@ pub fn game_exe_path(dir: &Path) -> PathBuf {
     game_exe_in(dir).unwrap_or_else(|| dir.join(GAME_EXE_FALLBACK))
 }
 
+/// Warn only for a readable folder with no nonempty package files.
+/// Other layouts may be valid, so the player can continue.
+pub fn lacks_packages(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        if entry.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rpf")) {
+            let Ok(meta) = entry.metadata() else { return false };
+            if meta.is_file() && meta.len() > 0 { return false; }
+        }
+    }
+    true
+}
+
 pub fn game_exe(dir: &str) -> GameExe {
     use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
     let dir = dir.trim();
@@ -695,6 +709,19 @@ mod tests {
         let text = include_str!("../../../VERSION");
         assert_eq!(text.lines().next().map(str::trim), Some(env!("CARGO_PKG_VERSION")), "VERSION (the first line) and the workspace's version in Cargo.toml");
         assert!(crate::update::order_of(text.lines().next().unwrap_or_default()).is_some());
+    }
+
+    #[test]
+    fn package_check_accepts_uppercase_and_skips_unknown_folders() {
+        let dir = std::env::temp_dir().join(format!("mc-rpf-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        assert!(lacks_packages(&dir));
+        std::fs::write(dir.join("base.RPF"), b"").unwrap();
+        assert!(lacks_packages(&dir));
+        std::fs::write(dir.join("base.RPF"), b"test").unwrap();
+        assert!(!lacks_packages(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!lacks_packages(&dir));
     }
 
     #[test]
