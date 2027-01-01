@@ -975,6 +975,10 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if !s.on("mods") {
         set(&mut e, "MOTHERCORE_NO_MODS", "1".into());
     }
+    // Owned DLC switch (Issue #44): declare both add-on packs owned via `MOTHERCORE_OWNED`.
+    if s.on("owned_dlc") {
+        set(&mut e, "MOTHERCORE_OWNED", "9PN4LLBR8RCH,9PLVSSH8849X".into());
+    }
     for piece in s.get("extra").split(';') {
         let Some((name, value)) = piece.split_once('=') else { continue };
         let name = name.trim();
