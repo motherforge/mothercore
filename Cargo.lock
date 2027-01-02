@@ -1221,6 +1221,7 @@ dependencies = [
  "mothercore-hle",
  "mothercore-launcher",
  "mothercore-loader",
+ "mothercore-modman",
  "mothercore-net",
  "mothercore-pe",
  "mothercore-rt-gather",
@@ -1304,6 +1305,7 @@ version = "0.4.0"
 dependencies = [
  "anyhow",
  "eframe",
+ "mothercore-modman",
  "mothercore-net",
  "sevenz-rust2",
  "windows-sys 0.61.2",
@@ -1323,6 +1325,10 @@ dependencies = [
  "tracing",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "mothercore-modman"
+version = "0.4.0"
 
 [[package]]
 name = "mothercore-net"

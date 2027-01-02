@@ -20,6 +20,7 @@ mimalloc.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 mothercore-net.workspace = true
+mothercore-modman.workspace = true
 iced-x86.workspace = true
 memchr.workspace = true
 clap.workspace = true

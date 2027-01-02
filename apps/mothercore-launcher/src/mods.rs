@@ -92,8 +92,16 @@ pub fn list(dirs: &[PathBuf]) -> Vec<Mod> {
                 Some(Mod { dir: dir.clone(), name, on, size: meta.len(), modified, shadowed_by: None })
             })
             .collect();
-        // The loader sorts each folder's paths: by name, as Rust orders them.
-        found.sort_by_key(Mod::path);
+        // Respect `load-order.txt` when present, falling back to name order.
+        let order = mothercore_modman::read_order(dir);
+        if order.is_empty() {
+            found.sort_by_key(Mod::path);
+        } else {
+            let mut paths: Vec<PathBuf> = found.iter().map(Mod::path).collect();
+            mothercore_modman::apply_order(&order, &mut paths);
+            let rank = |p: &Path| paths.iter().position(|x| x == p).unwrap_or(usize::MAX);
+            found.sort_by_key(|m| rank(&m.path()));
+        }
         mods.append(&mut found);
     }
     for i in 0..mods.len() {
@@ -104,6 +112,30 @@ pub fn list(dirs: &[PathBuf]) -> Vec<Mod> {
         mods[i].shadowed_by = first;
     }
     mods
+}
+
+/// Known-mod catalog metadata (display name + any missing-dependency or conflict note).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatalogNote {
+    pub display_name: String,
+    pub warning: Option<String>,
+}
+
+/// Scans `dirs` with `mothercore_modman::catalog::detect` and returns a map of lowercase mod file
+/// name -> display name and compatibility warning (missing dependency, conflict, etc.).
+pub fn catalog_notes(dirs: &[PathBuf]) -> std::collections::HashMap<String, CatalogNote> {
+    let mut map = std::collections::HashMap::new();
+    for dir in dirs {
+        let (manual, _) = mothercore_modman::compat::profiles(dir);
+        for m in mothercore_modman::catalog::detect(dir, &manual) {
+            let key = m.file.to_ascii_lowercase();
+            map.entry(key).or_insert_with(|| CatalogNote {
+                display_name: m.name,
+                warning: m.reason,
+            });
+        }
+    }
+    map
 }
 
 /// Turns `m` on or off: renamed to its name, or to its name with `.off`. A file already there

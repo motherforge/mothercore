@@ -358,8 +358,9 @@ fn is_mod_file(path: &Path) -> bool {
 }
 
 /// Loads `.dll` and `.asi` mods from `<mothercore-root>\mods`, `<exe-dir>\mods`, and `%LOCALAPPDATA%\mothercore\mods`.
+/// Respects `MOTHERCORE_NO_MODS=1`, per-folder `all-off.txt`, `load-order.txt`, and native mod profiles.
 pub fn load_mods() {
-    if std::env::var("MOTHERCORE_NO_MODS").is_ok_and(|v| v.trim() == "1") {
+    if mothercore_modman::env_off() {
         return;
     }
     let mut dirs = Vec::new();
@@ -378,6 +379,10 @@ pub fn load_mods() {
     let mut dlls: Vec<PathBuf> = Vec::new();
 
     for dir in dirs {
+        if mothercore_modman::is_all_off(&dir) {
+            tracing::info!(dir = %dir.display(), "mods skipped (all-off.txt present)");
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -386,7 +391,15 @@ pub fn load_mods() {
             .map(|e| e.path())
             .filter(|p| p.is_file() && is_mod_file(p))
             .collect();
-        found.sort();
+        let order = mothercore_modman::read_order(&dir);
+        mothercore_modman::apply_order(&order, &mut found);
+        let (profiles, profile_notes) = mothercore_modman::compat::profiles(&dir);
+        for note in profile_notes {
+            tracing::warn!(dir = %dir.display(), "{note}");
+        }
+        if let Err(err) = mothercore_modman::compat::order(&mut found, &profiles) {
+            tracing::warn!(dir = %dir.display(), "mod profile ordering: {err}");
+        }
         for path in found {
             if let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase())
                 && seen_names.insert(file_name) {
