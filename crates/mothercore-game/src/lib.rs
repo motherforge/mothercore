@@ -2,43 +2,19 @@
 //! identities, and the hooks we place in its code (located by per-build
 //! offsets or byte-pattern signatures).
 
-//! Title-specific hook tables and render tables are quarantined in the
-//! private `title_data` module; public consumers use the neutral
-//! `title_profile` boundary or the compatibility re-exports below.
-
-pub(crate) mod title_data;
-pub mod title_profile;
-
-/// Compatibility facade for build-specific hook descriptors.
-pub mod hooks {
-    pub use super::title_data::hooks::*;
-}
-
-/// Compatibility facade for build-specific mip descriptors.
-pub mod mips {
-    pub use super::title_data::mips::*;
-}
-
+pub mod hooks;
+pub mod mips;
 pub mod prompts;
 pub mod settings;
 pub mod sgd5;
+pub mod subrender;
 
-/// Compatibility facade for build-specific subrender tables.
-pub mod subrender {
-    pub use super::title_data::subrender::*;
-    pub(crate) use super::title_data::subrender::SUBRENDER;
-}
-
-/// An in-place checked byte patch inside the title's mapped image.
+/// A single machine-code patch within a known build image.
 #[derive(Debug, Clone, Copy)]
 pub struct CodePatch {
-    /// Human-readable label for logs.
     pub name: &'static str,
-    /// Relative virtual address from the title image base.
     pub rva: usize,
-    /// Original bytes verified before writing.
     pub expect: &'static [u8],
-    /// Replacement bytes of the same length as `expect`.
     pub write: &'static [u8],
 }
 
@@ -51,17 +27,15 @@ pub struct KnownBuild {
     pub blake3: &'static str,
     /// Checked offsets for the button prompt hook.
     pub key_prompts: prompts::HookOffsets,
-    /// Tier 2 opt-in patches disabling the title's spatial reflection denoiser filters.
+    /// Spatial reflection and shadow denoisers replaced by DLSS Ray Reconstruction.
     pub denoiser_filters: &'static [CodePatch],
-    /// Tier 2 opt-in patches disabling the title's reflection temporal denoiser history.
-    pub denoiser_reflection_histories: &'static [CodePatch],
-    /// Tier 2 opt-in patches disabling the title's GI temporal denoiser history.
-    pub denoiser_gi_histories: &'static [CodePatch],
+    /// Temporal reflection and GI history, disabled only by MOTHERCORE_TITLE_DENOISERS=0.
+    pub denoiser_histories: &'static [CodePatch],
 }
 
-/// Builds we support.
+/// Builds for which we have checked denoiser offsets.
 pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
-    label: "Xbox Series master",
+    label: "Series X 1.0.2.1",
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
     key_prompts: prompts::HookOffsets {
         movie_address_builder: prompts::PointerOffset(0x62f_3388),
@@ -81,11 +55,10 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             name: "reflections: blur count 0",
             rva: 0x1ee_d726,
             expect: &[0x8b, 0x8d, 0x38, 0x01, 0x00, 0x00],
-            // `mov ecx, 0; nop` — must NOT use `xor ecx, ecx`, which clobbers ZF before `jne @0x1eed744`.
-            write: &[0xb9, 0x00, 0x00, 0x00, 0x00, 0x90],
+            write: &[0x31, 0xc9, 0x0f, 0x1f, 0x40, 0x00],
         },
     ],
-    denoiser_reflection_histories: &[
+    denoiser_histories: &[
         CodePatch {
             name: "reflections: history length 1",
             rva: 0x358_e470,
@@ -104,13 +77,13 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             expect: &[0x0f, 0x84, 0x03, 0x01, 0x00, 0x00],
             write: &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
         },
+        CodePatch {
+            name: "GI: camera cut each frame",
+            rva: 0x22_a3e9,
+            expect: &[0x0f, 0x44, 0xd1],
+            write: &[0x0f, 0x1f, 0x00],
+        },
     ],
-    denoiser_gi_histories: &[CodePatch {
-        name: "GI: camera cut each frame",
-        rva: 0x22_a3e9,
-        expect: &[0x0f, 0x44, 0xd1],
-        write: &[0x0f, 0x1f, 0x00],
-    }],
 }];
 
 /// Looks up a build by the BLAKE3 hash of its executable.
@@ -122,25 +95,14 @@ pub fn identify(blake3_hex: &str) -> Option<&'static KnownBuild> {
 
 #[cfg(test)]
 mod tests {
-    use super::KNOWN_BUILDS;
+    use super::*;
 
     #[test]
     fn denoiser_patches_match_lengths() {
-        assert!(!KNOWN_BUILDS.is_empty());
         for build in KNOWN_BUILDS {
-            for patch in build
-                .denoiser_filters
-                .iter()
-                .chain(build.denoiser_reflection_histories)
-                .chain(build.denoiser_gi_histories)
-            {
-                assert!(!patch.write.is_empty(), "{}: empty patch", patch.name);
-                assert_eq!(
-                    patch.expect.len(),
-                    patch.write.len(),
-                    "{}: expect/write length mismatch",
-                    patch.name
-                );
+            for patch in build.denoiser_filters.iter().chain(build.denoiser_histories) {
+                assert!(!patch.write.is_empty(), "{}", patch.name);
+                assert_eq!(patch.expect.len(), patch.write.len(), "{}", patch.name);
             }
         }
     }

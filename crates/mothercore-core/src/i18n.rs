@@ -1,10 +1,17 @@
 //! In-process display language. Protocol text and saved option values are kept in English.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt::Display;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{OnceLock, RwLock};
 
 pub const LANGUAGE: &str = "MOTHERCORE_LANGUAGE";
+/// Maximum size of an external `<exe_dir>/locales/<lang>.json` override file.
+const MAX_OVERRIDE_BYTES: u64 = 2 * 1024 * 1024;
+/// Upper bound on interned override strings returned as `&'static str`.
+const MAX_INTERN_BYTES: usize = 2 * 1024 * 1024;
 
 struct Catalog {
     tag: &'static str,
@@ -63,11 +70,9 @@ fn select_index<T: AsRef<str>>(
     fn non_empty(s: Option<&str>) -> Option<&str> {
         s.map(str::trim).filter(|tag| !tag.is_empty())
     }
-    // English unless a language is asked for; `auto` or `system` asks for the OS language.
     let idx = match non_empty(explicit).or_else(|| non_empty(env)) {
         Some(tag) if !tag.eq_ignore_ascii_case("auto") && !tag.eq_ignore_ascii_case("system") => find_index(tag),
-        Some(_) => system.into_iter().find_map(|tag| find_index(tag.as_ref())),
-        None => Some(ENGLISH),
+        _ => system.into_iter().find_map(|tag| find_index(tag.as_ref())),
     };
     idx.unwrap_or(ENGLISH)
 }
@@ -78,84 +83,315 @@ pub fn initialize(explicit: Option<&str>) {
     let system = std::iter::once_with(system_languages).flatten();
     let idx = select_index(specified, env.as_deref(), system);
     SELECTED.store(idx, Ordering::Release);
+    load_override(CATALOGS[idx].tag);
 }
 
 /// Switches the active language at runtime (for example from the F10 settings menu).
-/// `None` is English (the default); `"auto"` or `"system"` the OS language.
+/// Passing `None`, `"auto"`, or `"system"` gives what the next start will have: `MOTHERCORE_LANGUAGE`, else the OS language.
 pub fn set_language(tag: Option<&str>) {
-    let idx = match tag.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(t) if !t.eq_ignore_ascii_case("auto") && !t.eq_ignore_ascii_case("system") => {
-            find_index(t).unwrap_or(ENGLISH)
+    initialize(tag.map(str::trim).filter(|t| !t.eq_ignore_ascii_case("auto") && !t.eq_ignore_ascii_case("system")));
+}
+
+// ---- Optional runtime override from `<exe_dir>/locales/<lang>.json` -------------------------
+
+#[derive(Default)]
+struct OverrideState {
+    tag: &'static str,
+    messages: BTreeMap<String, String>,
+    interned: BTreeMap<(String, String), &'static str>,
+    interned_bytes: usize,
+}
+
+static HAS_OVERRIDE: AtomicBool = AtomicBool::new(false);
+static OVERRIDE: OnceLock<RwLock<OverrideState>> = OnceLock::new();
+
+fn override_lock() -> &'static RwLock<OverrideState> {
+    OVERRIDE.get_or_init(|| RwLock::new(OverrideState::default()))
+}
+
+fn override_candidates(exe_dir: &Path, tag: &str) -> [PathBuf; 2] {
+    let file = format!("{tag}.json");
+    [
+        exe_dir.join("locales").join(&file),
+        exe_dir.join("native").join("locales").join(file),
+    ]
+}
+
+fn read_override_file(path: &Path) -> Option<BTreeMap<String, String>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_OVERRIDE_BYTES {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    parse_override_json(&text)
+}
+
+fn load_override_from_dir(exe_dir: &Path, tag: &'static str) -> Option<BTreeMap<String, String>> {
+    for path in override_candidates(exe_dir, tag) {
+        if let Some(messages) = read_override_file(&path) {
+            return Some(messages);
         }
-        Some(_) => system_languages().into_iter().find_map(|t| find_index(&t)).unwrap_or(ENGLISH),
-        None => ENGLISH,
-    };
-    SELECTED.store(idx, Ordering::Release);
+    }
+    None
 }
 
-/// Parses NUL-separated UTF-16 language tags, stopping at the first empty tag.
-fn parse_ui_languages(names: &[u16]) -> Vec<String> {
-    names
-        .split(|&unit| unit == 0)
-        .take_while(|tag| !tag.is_empty())
-        .map(String::from_utf16_lossy)
-        .collect()
+fn apply_override(tag: &'static str, messages: Option<BTreeMap<String, String>>) {
+    let mut guard = override_lock().write().unwrap_or_else(|e| e.into_inner());
+    match messages.filter(|m| !m.is_empty()) {
+        Some(messages) => {
+            guard.tag = tag;
+            guard.messages = messages;
+            HAS_OVERRIDE.store(true, Ordering::Release);
+        }
+        None => {
+            guard.tag = "";
+            guard.messages.clear();
+            HAS_OVERRIDE.store(false, Ordering::Release);
+        }
+    }
 }
 
-/// Runs the two-call `GetUserPreferredUILanguages` sequence through `query`, retrying when the
-/// data call fails with `ERROR_INSUFFICIENT_BUFFER` instead of silently falling back to English.
-/// Each retry asks for the required size again, since the list can grow between calls, and uses
-/// the larger of that size and double the buffer that failed. `query` receives the buffer
-/// capacity in UTF-16 units (0 means a null-buffer size query) and returns the buffer contents
-/// on success or the Win32 error code on failure.
-fn ui_languages_with_retry(
-    mut query: impl FnMut(usize) -> Result<Vec<u16>, i32>,
-) -> Result<Vec<String>, i32> {
-    const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
-    const MAX_ATTEMPTS: usize = 4;
+fn load_override(tag: &'static str) {
+    let loaded = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| load_override_from_dir(dir, tag)))
+        .flatten();
+    apply_override(tag, loaded);
+}
 
-    // First call: a null buffer queries the required count of UTF-16 units.
-    let mut size = query(0)?.len().max(1);
-    for attempt in 0..MAX_ATTEMPTS {
-        match query(size) {
-            Ok(names) => return Ok(parse_ui_languages(&names)),
-            Err(ERROR_INSUFFICIENT_BUFFER) if attempt + 1 < MAX_ATTEMPTS => {
-                let required = query(0)?.len();
-                size = required.max(size.saturating_mul(2));
+fn override_lookup_static(tag: &str, key: &str) -> Option<&'static str> {
+    if !HAS_OVERRIDE.load(Ordering::Acquire) {
+        return None;
+    }
+    // Fast path: check already-interned entry under a read lock.
+    {
+        let guard = override_lock().read().unwrap_or_else(|e| e.into_inner());
+        if guard.tag != tag {
+            return None;
+        }
+        let val = guard.messages.get(key)?;
+        if let Some(&interned) = guard.interned.get(&(key.to_owned(), val.clone())) {
+            return Some(interned);
+        }
+    }
+    // Slow path: intern once under write lock (capped at MAX_INTERN_BYTES).
+    let mut guard = override_lock().write().unwrap_or_else(|e| e.into_inner());
+    if guard.tag != tag {
+        return None;
+    }
+    let val = guard.messages.get(key)?.clone();
+    let cache_key = (key.to_owned(), val);
+    if let Some(&interned) = guard.interned.get(&cache_key) {
+        return Some(interned);
+    }
+    let cost = cache_key.0.len() + cache_key.1.len();
+    if guard.interned_bytes.saturating_add(cost) > MAX_INTERN_BYTES {
+        return None;
+    }
+    let leaked: &'static str = Box::leak(cache_key.1.clone().into_boxed_str());
+    guard.interned_bytes += cost;
+    guard.interned.insert(cache_key, leaked);
+    Some(leaked)
+}
+
+fn override_lookup_cow(tag: &str, key: &str) -> Option<Cow<'static, str>> {
+    if !HAS_OVERRIDE.load(Ordering::Acquire) {
+        return None;
+    }
+    let guard = override_lock().read().unwrap_or_else(|e| e.into_inner());
+    if guard.tag != tag {
+        return None;
+    }
+    guard.messages.get(key).cloned().map(Cow::Owned)
+}
+
+/// Zero-dependency parser for external override JSON files. Accepts either:
+/// - full catalog format (`{"tag": "...", "name": "...", "messages": { ... }}`), or
+/// - flat override map (`{"menu.f10.tab.display": "Pantalla", ...}`).
+fn parse_override_json(src: &str) -> Option<BTreeMap<String, String>> {
+    struct Json<'a> {
+        src: &'a [u8],
+        pos: usize,
+    }
+    impl<'a> Json<'a> {
+        fn new(src: &'a str) -> Self {
+            let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+            Self { src: src.as_bytes(), pos: 0 }
+        }
+        fn skip_ws(&mut self) {
+            while matches!(self.src.get(self.pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                self.pos += 1;
             }
-            Err(code) => return Err(code),
+        }
+        fn peek(&mut self) -> Option<u8> {
+            self.skip_ws();
+            self.src.get(self.pos).copied()
+        }
+        fn eat(&mut self, b: u8) -> bool {
+            if self.peek() == Some(b) {
+                self.pos += 1;
+                true
+            } else {
+                false
+            }
+        }
+        fn hex4(&mut self) -> Option<u16> {
+            let mut val = 0u16;
+            for _ in 0..4 {
+                let b = *self.src.get(self.pos)?;
+                self.pos += 1;
+                let d = match b {
+                    b'0'..=b'9' => b - b'0',
+                    b'a'..=b'f' => b - b'a' + 10,
+                    b'A'..=b'F' => b - b'A' + 10,
+                    _ => return None,
+                };
+                val = (val << 4) | u16::from(d);
+            }
+            Some(val)
+        }
+        fn string(&mut self) -> Option<String> {
+            if !self.eat(b'"') {
+                return None;
+            }
+            let mut out = String::new();
+            while self.pos < self.src.len() {
+                let b = self.src[self.pos];
+                if b == b'"' {
+                    self.pos += 1;
+                    return Some(out);
+                }
+                if b == b'\\' {
+                    self.pos += 1;
+                    let esc = *self.src.get(self.pos)?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let code = self.hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.src.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return None;
+                                }
+                                self.pos += 2;
+                                let low = self.hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return None;
+                                }
+                                let cp = 0x10000
+                                    + (((u32::from(code) - 0xD800) << 10)
+                                        | (u32::from(low) - 0xDC00));
+                                out.push(char::from_u32(cp)?);
+                            } else {
+                                out.push(char::from_u32(u32::from(code))?);
+                            }
+                        }
+                        _ => return None,
+                    }
+                    continue;
+                }
+                if b < 0x20 {
+                    return None;
+                }
+                let ch = std::str::from_utf8(&self.src[self.pos..]).ok()?.chars().next()?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+            None
+        }
+        fn string_array(&mut self) -> Option<()> {
+            if !self.eat(b'[') {
+                return None;
+            }
+            if self.eat(b']') {
+                return Some(());
+            }
+            loop {
+                let _ = self.string()?;
+                if self.eat(b',') {
+                    continue;
+                }
+                return self.eat(b']').then_some(());
+            }
+        }
+        fn string_map(&mut self) -> Option<BTreeMap<String, String>> {
+            if !self.eat(b'{') {
+                return None;
+            }
+            let mut map = BTreeMap::new();
+            if self.eat(b'}') {
+                return Some(map);
+            }
+            loop {
+                let k = self.string()?;
+                if !self.eat(b':') {
+                    return None;
+                }
+                let v = self.string()?;
+                map.insert(k, v);
+                if self.eat(b',') {
+                    continue;
+                }
+                return self.eat(b'}').then_some(map);
+            }
+        }
+        fn parse_root(&mut self) -> Option<BTreeMap<String, String>> {
+            if !self.eat(b'{') {
+                return None;
+            }
+            if self.eat(b'}') {
+                return self.peek().is_none().then(BTreeMap::new);
+            }
+            let mut flat = BTreeMap::new();
+            let mut nested = None;
+            let mut saw_catalog_field = false;
+            loop {
+                let key = self.string()?;
+                if !self.eat(b':') {
+                    return None;
+                }
+                match self.peek()? {
+                    b'"' => {
+                        let val = self.string()?;
+                        if matches!(key.as_str(), "tag" | "name") {
+                            saw_catalog_field = true;
+                        } else {
+                            flat.insert(key, val);
+                        }
+                    }
+                    b'[' if key == "aliases" => {
+                        saw_catalog_field = true;
+                        self.string_array()?;
+                    }
+                    b'{' if key == "messages" => {
+                        saw_catalog_field = true;
+                        nested = Some(self.string_map()?);
+                    }
+                    _ => return None,
+                }
+                if self.eat(b',') {
+                    continue;
+                }
+                if !self.eat(b'}') || self.peek().is_some() {
+                    return None;
+                }
+                break;
+            }
+            if saw_catalog_field {
+                nested
+            } else {
+                Some(flat)
+            }
         }
     }
-    Err(ERROR_INSUFFICIENT_BUFFER)
-}
-
-/// One `GetUserPreferredUILanguages` call, with the Win32 call itself injected as `api`.
-///
-/// `api` receives the buffer (`None` for the size query, otherwise exactly `capacity` UTF-16
-/// units) and the `pcchLanguagesBuffer` in/out value, and returns whether the call succeeded.
-/// That value is the buffer capacity in units on input (0 for the null-buffer size query) and the
-/// units written, or required, on output. Passing 0 together with a non-null buffer makes the
-/// real call fail every time, so the input must be `capacity`. `last_error` is read only after a
-/// failed call. A successful size query returns a zeroed buffer of the reported length.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn ui_languages_call(
-    capacity: usize,
-    api: impl FnOnce(Option<&mut [u16]>, &mut u32) -> bool,
-    last_error: impl FnOnce() -> i32,
-) -> Result<Vec<u16>, i32> {
-    let mut size = capacity as u32;
-    let mut scratch = vec![0u16; capacity];
-    let ok = api(if capacity == 0 { None } else { Some(&mut scratch) }, &mut size);
-    if !ok {
-        return Err(last_error());
-    }
-    if capacity == 0 {
-        // Size query: the API reports the required unit count in `size`. Return a buffer of
-        // that length so the retry helper uses it as the capacity of the data call.
-        Ok(vec![0u16; size as usize])
-    } else {
-        Ok(scratch)
-    }
+    Json::new(src).parse_root()
 }
 
 #[cfg(windows)]
@@ -166,26 +402,21 @@ fn system_languages() -> Vec<String> {
     }
 
     const MUI_LANGUAGE_NAME: u32 = 8;
-    let result = ui_languages_with_retry(|capacity| {
-        ui_languages_call(
-            capacity,
-            |names, size| {
-                let mut count = 0u32;
-                // SAFETY: `names` is either None (null, with `*size == 0`, a size query) or a
-                // buffer of exactly `*size` UTF-16 units, as the API requires.
-                unsafe {
-                    GetUserPreferredUILanguages(
-                        MUI_LANGUAGE_NAME,
-                        &mut count,
-                        names.map_or(std::ptr::null_mut(), |n| n.as_mut_ptr()),
-                        size,
-                    ) != 0
-                }
-            },
-            || std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
-        )
-    });
-    result.unwrap_or_default()
+    let (mut count, mut size) = (0, 0);
+    // SAFETY: a null buffer queries the required count of UTF-16 units.
+    if unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, std::ptr::null_mut(), &mut size) } == 0 {
+        return Vec::new();
+    }
+    let mut names = vec![0; size as usize];
+    // SAFETY: the UTF-16 output buffer contains size units.
+    if unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, names.as_mut_ptr(), &mut size) } == 0 {
+        return Vec::new();
+    }
+    names
+        .split(|&unit| unit == 0)
+        .take_while(|tag| !tag.is_empty())
+        .map(String::from_utf16_lossy)
+        .collect()
 }
 
 #[cfg(not(windows))]
@@ -197,7 +428,28 @@ fn system_languages() -> Vec<String> {
         .collect()
 }
 
+thread_local! {
+    /// Whether this thread reads English whatever language is shown ([`in_english`]).
+    static IN_ENGLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What `f` gives with every text it asks for in English, on this thread alone.
+/// The language shown stays as it is.
+pub fn in_english<R>(f: impl FnOnce() -> R) -> R {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            IN_ENGLISH.set(self.0);
+        }
+    }
+    let _back = Back(IN_ENGLISH.replace(true));
+    f()
+}
+
 fn current_catalog() -> &'static Catalog {
+    if IN_ENGLISH.get() {
+        return &CATALOGS[ENGLISH];
+    }
     let idx = SELECTED.load(Ordering::Acquire);
     if idx < CATALOGS.len() {
         &CATALOGS[idx]
@@ -211,7 +463,23 @@ pub fn language() -> &'static str {
 }
 
 pub fn lookup(key: &str) -> Option<&'static str> {
-    lookup_in(current_catalog(), key)
+    let selected = current_catalog();
+    if !IN_ENGLISH.get()
+        && let Some(text) = override_lookup_static(selected.tag, key)
+    {
+        return Some(text);
+    }
+    lookup_in(selected, key)
+}
+
+pub fn lookup_cow(key: &str) -> Option<Cow<'static, str>> {
+    let selected = current_catalog();
+    if !IN_ENGLISH.get()
+        && let Some(text) = override_lookup_cow(selected.tag, key)
+    {
+        return Some(text);
+    }
+    lookup_in(selected, key).map(Cow::Borrowed)
 }
 
 pub fn text(key: &str) -> &str {
@@ -244,7 +512,8 @@ fn format_template(mut message: &str, args: &[&dyn Display]) -> String {
 }
 
 pub fn format(key: &str, args: &[&dyn Display]) -> String {
-    format_template(text(key), args)
+    let message = lookup_cow(key);
+    format_template(message.as_deref().unwrap_or(key), args)
 }
 
 /// Terminal / overlay column width of a single Unicode scalar value:
@@ -284,15 +553,24 @@ mod tests {
         assert_eq!(language_tag("en"), Some("en"));
         assert_eq!(language_tag("en-GB"), Some("en"));
         assert_eq!(language_tag("en_US.UTF-8"), Some("en"));
+        assert_eq!(language_tag("cs"), Some("cs"));
+        assert_eq!(language_tag("cs-CZ"), Some("cs"));
+        assert_eq!(language_tag("cs_CZ.UTF-8"), Some("cs"));
+        assert_eq!(language_name("cs"), Some("Čeština"));
         assert_eq!(language_tag("de-AT"), Some("de"));
         assert_eq!(language_tag("fr-CA"), Some("fr"));
         assert_eq!(language_tag("es-ES"), Some("es"));
         assert_eq!(language_tag("es_MX.UTF-8"), Some("es"));
         assert_eq!(language_tag("pl-PL"), Some("pl"));
+        assert_eq!(language_tag("pt"), Some("pt-BR"));
+        assert_eq!(language_tag("pt-BR"), Some("pt-BR"));
+        assert_eq!(language_tag("pt_BR.UTF-8"), Some("pt-BR"));
         assert_eq!(language_tag("ru"), Some("ru"));
         assert_eq!(language_tag("ru-RU"), Some("ru"));
         assert_eq!(language_tag("ru_RU.UTF-8"), Some("ru"));
         assert_eq!(language_tag("tr-TR"), Some("tr"));
+        assert_eq!(language_tag("vi-VN"), Some("vi"));
+        assert_eq!(language_name("vi"), Some("Tiếng Việt"));
         assert_eq!(language_tag("ZH_cn.UTF-8@Hans"), Some("zh-CN"));
         assert_eq!(language_tag("zh-Hant-TW"), Some("zh-TW"));
         assert_eq!(language_tag("zh-HK"), Some("zh-TW"));
@@ -312,6 +590,7 @@ mod tests {
             "zh-CN"
         );
         assert_eq!(tag(select_index(None, Some("SYSTEM"), ["de-DE"])), "de");
+        assert_eq!(tag(select_index(None, None, ["cs-CZ", "en-US"])), "cs");
         // An unknown explicit tag falls back to English rather than picking a different language.
         assert_eq!(tag(select_index(Some("xx-YY"), Some("zh-CN"), ["zh-CN"])), "en");
     }
@@ -328,183 +607,72 @@ mod tests {
         );
     }
 
-    /// Encodes NUL-terminated UTF-16 tags, optionally padded to `capacity` units.
-    fn encode_tags(tags: &[&str], capacity: usize) -> Vec<u16> {
-        let mut units = Vec::new();
-        for tag in tags {
-            units.extend(tag.encode_utf16());
-            units.push(0);
-        }
-        units.resize(capacity, 0);
-        units
-    }
-
-    #[test]
-    fn ui_language_query_happy_path_parses_tags_unchanged() {
-        // A fake query that reports size 12 and succeeds with a 12-unit buffer returns the
-        // same languages as the pre-fix two-call sequence.
-        let result = ui_languages_with_retry(|capacity| {
-            if capacity == 0 {
-                // Size query: "en-US\0de-DE\0" is 12 UTF-16 units.
-                return Ok(encode_tags(&["en-US", "de-DE"], 12));
-            }
-            assert_eq!(capacity, 12, "helper must use the reported size");
-            Ok(encode_tags(&["en-US", "de-DE"], capacity))
-        })
-        .unwrap();
-        assert_eq!(result, ["en-US", "de-DE"]);
-    }
-
-    #[test]
-    fn ui_language_query_retries_on_insufficient_buffer_instead_of_dropping_languages() {
-        // The size query reports 12 units, but the API fails the 12-unit call with
-        // ERROR_INSUFFICIENT_BUFFER and only succeeds with a doubled buffer. Pre-fix code
-        // returned Vec::new() here; the retry must recover the languages. The fresh size
-        // query still says 12, so the retry falls back to doubling.
-        let mut calls = 0;
-        let result = ui_languages_with_retry(|capacity| {
-            calls += 1;
-            match capacity {
-                0 => Ok(encode_tags(&["en-US", "de-DE"], 12)),
-                12 => Err(122), // ERROR_INSUFFICIENT_BUFFER
-                24 => Ok(encode_tags(&["en-US", "de-DE"], 24)),
-                other => panic!("unexpected buffer capacity {other}"),
-            }
-        })
-        .unwrap();
-        assert_eq!(calls, 4, "expected two size queries and two data calls");
-        assert_eq!(result, ["en-US", "de-DE"]);
-    }
-
-    /// A fake `GetUserPreferredUILanguages` that enforces the real contract: with a buffer,
-    /// `*size` is the capacity on input and the call fails unless it covers `needed` units.
-    fn fake_api(
-        needed: usize,
-        names: &[&str],
-    ) -> impl Fn(Option<&mut [u16]>, &mut u32) -> bool + use<> {
-        let tags = encode_tags(names, needed);
-        move |buf, size| match buf {
-            None => {
-                *size = needed as u32;
-                true
-            }
-            Some(buf) => {
-                if (*size as usize) < needed || buf.len() < needed {
-                    return false;
-                }
-                buf[..needed].copy_from_slice(&tags);
-                *size = needed as u32;
-                true
-            }
-        }
-    }
-
-    #[test]
-    fn ui_languages_call_passes_the_capacity_as_the_in_out_size() {
-        // Regression: the data call passed size 0 with a non-null buffer, which the real API
-        // rejects every time, so Windows always fell back to English.
-        let r = ui_languages_call(
-            12,
-            |buf, size| {
-                assert_eq!(buf.map(|b| b.len()), Some(12));
-                assert_eq!(*size, 12, "capacity must be the input size");
-                true
-            },
-            || panic!("no error expected"),
-        );
-        assert_eq!(r.unwrap().len(), 12);
-        let r = ui_languages_call(
-            0,
-            |buf, size| {
-                assert!(buf.is_none(), "size query uses a null buffer");
-                assert_eq!(*size, 0);
-                *size = 7;
-                true
-            },
-            || panic!("no error expected"),
-        );
-        assert_eq!(r.unwrap(), vec![0u16; 7]);
-    }
-
-    #[test]
-    fn ui_languages_call_reports_the_last_error_on_failure() {
-        let r = ui_languages_call(4, |_, _| false, || 122);
-        assert_eq!(r, Err(122));
-    }
-
-    /// The real call: Windows always has at least one UI language. A data call
-    /// that passes size 0 with a buffer fails every time and returns nothing.
-    #[cfg(windows)]
-    #[test]
-    fn system_languages_reports_at_least_one_language() {
-        let tags = system_languages();
-        assert!(!tags.is_empty(), "GetUserPreferredUILanguages returned no language");
-    }
-
-    #[test]
-    fn ui_languages_succeed_through_the_real_call_contract() {
-        let needed = 12; // "en-US\0de-DE\0"
-        let api = fake_api(needed, &["en-US", "de-DE"]);
-        let result = ui_languages_with_retry(|capacity| ui_languages_call(capacity, &api, || 122));
-        assert_eq!(result.unwrap(), ["en-US", "de-DE"]);
-    }
-
-    #[test]
-    fn ui_languages_retry_with_the_size_the_api_reports_after_a_jump() {
-        // The list grows from 7 to 61 units between the size query and the data call.
-        // Doubling alone tries 7, 14, 28 and 56 and never reaches 61, so the retry must
-        // use the size a fresh query reports.
-        let grown = fake_api(61, &["en-US", "de-DE", "fr-FR"]);
-        let size_queries = std::cell::Cell::new(0);
-        let mut capacities = Vec::new();
-        let result = ui_languages_with_retry(|capacity| {
-            capacities.push(capacity);
-            ui_languages_call(
-                capacity,
-                |buf, size| {
-                    if buf.is_none() {
-                        size_queries.set(size_queries.get() + 1);
-                        if size_queries.get() == 1 {
-                            *size = 7;
-                            return true;
-                        }
-                    }
-                    grown(buf, size)
-                },
-                || 122,
-            )
-        });
-        assert_eq!(result.unwrap(), ["en-US", "de-DE", "fr-FR"]);
-        assert_eq!(capacities, [0, 7, 0, 61]);
-    }
-
-    #[test]
-    fn ui_languages_grow_when_the_list_grows_after_the_size_query() {
-        // The size query reports 12 units, then the list grows to 20: the 12-unit data call
-        // fails with ERROR_INSUFFICIENT_BUFFER and the doubled 24-unit call succeeds.
-        let grown = fake_api(20, &["en-US", "de-DE", "fr"]);
-        let result = ui_languages_with_retry(|capacity| {
-            ui_languages_call(
-                capacity,
-                |buf, size| {
-                    if buf.is_none() {
-                        *size = 12;
-                        return true;
-                    }
-                    grown(buf, size)
-                },
-                || 122,
-            )
-        });
-        assert_eq!(result.unwrap(), ["en-US", "de-DE", "fr"]);
-    }
-
     #[test]
     fn display_width_counts_cjk_double_and_latin_single() {
         assert_eq!(display_width("Settings"), 8);
         assert_eq!(display_width("Français / Türkçe / Łódź"), 24);
         assert_eq!(display_width("设置 Settings"), 13);
         assert_eq!(display_width("繁體中文"), 8);
+    }
+
+    #[test]
+    fn external_override_loads_both_formats_falls_back_and_rejects_bad_files() {
+        // Test parsing both full catalog format and flat key/value map format.
+        let catalog = r#"{"tag":"es","name":"Español","aliases":["es-ES"],"messages":{"menu.f10.mods.tab":"Modificaciones","greeting":"¡Hola, {0}!"}}"#;
+        let parsed = parse_override_json(catalog).unwrap();
+        assert_eq!(parsed.get("menu.f10.mods.tab").map(String::as_str), Some("Modificaciones"));
+        assert_eq!(parsed.get("greeting").map(String::as_str), Some("¡Hola, {0}!"));
+
+        let flat = "\u{feff}{\"menu.f10.mods.tab\": \"Módulos\", \"cjk\": \"设置\"}";
+        let parsed_flat = parse_override_json(flat).unwrap();
+        assert_eq!(parsed_flat.get("menu.f10.mods.tab").map(String::as_str), Some("Módulos"));
+        assert_eq!(parsed_flat.get("cjk").map(String::as_str), Some("设置"));
+
+        assert!(parse_override_json("{bad json").is_none());
+        assert!(parse_override_json(r#"{"k": 123}"#).is_none());
+        assert!(parse_override_json(r#"{"tag":"es","name":"Español"}"#).is_none());
+
+        // Test live directory loading, size cap, and runtime fallback to embedded -> English.
+        let dir = std::env::temp_dir().join(format!("larp-i18n-override-{}", std::process::id()));
+        let locales = dir.join("locales");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&locales).unwrap();
+
+        let prev_idx = SELECTED.load(Ordering::Acquire);
+        let es_idx = find_index("es").unwrap();
+        SELECTED.store(es_idx, Ordering::Release);
+
+        // Oversized file falls back silently.
+        let huge = format!("{{\"menu.f10.mods.tab\":\"{}\"}}", "x".repeat(MAX_OVERRIDE_BYTES as usize + 1));
+        std::fs::write(locales.join("es.json"), huge).unwrap();
+        assert!(load_override_from_dir(&dir, "es").is_none());
+
+        // Valid partial override overrides its key while other keys fall back to embedded catalog.
+        std::fs::write(locales.join("es.json"), r#"{"menu.f10.mods.tab":"Mis Mods"}"#).unwrap();
+        let loaded = load_override_from_dir(&dir, "es");
+        assert!(loaded.is_some());
+        apply_override("es", loaded);
+        assert_eq!(text("menu.f10.mods.tab"), "Mis Mods");
+        assert_eq!(lookup_cow("menu.f10.mods.tab").as_deref(), Some("Mis Mods"));
+        // Unoverridden key falls back to embedded Spanish catalog.
+        assert_eq!(Some(text("look.search.hint")), CATALOGS[es_idx].message("look.search.hint"));
+        // `in_english` bypasses override and returns embedded English.
+        assert_eq!(in_english(|| text("menu.f10.mods.tab").to_owned()), "Mods");
+
+        // Clean up global state and temp dir.
+        apply_override("", None);
+        SELECTED.store(prev_idx, Ordering::Release);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn english_is_read_on_request_and_the_language_shown_comes_back() {
+        let shown = language();
+        let key = "look.search.hint";
+        let (tag, hint) = in_english(|| (in_english(language), text(key).to_owned()));
+        assert_eq!(tag, "en");
+        assert_eq!(Some(hint.as_str()), CATALOGS[ENGLISH].message(key));
+        assert_eq!(language(), shown);
     }
 
     fn placeholders(text: &str) -> BTreeSet<&str> {
@@ -524,7 +692,7 @@ mod tests {
     #[test]
     fn every_catalog_is_sorted_unique_complete_and_keeps_english_placeholders() {
         let english = &CATALOGS[ENGLISH];
-        assert_eq!(CATALOGS.len(), 10, "expected 10 bundled languages");
+        assert_eq!(CATALOGS.len(), 13, "expected 13 bundled languages");
         let mut seen_names = Vec::<&str>::new();
         for locale in CATALOGS {
             for id in std::iter::once(locale.tag).chain(locale.aliases.iter().copied()) {

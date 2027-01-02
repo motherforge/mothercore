@@ -54,7 +54,9 @@ code came from:
   x86-64-v3 release builds (tools/build-release.ps1). From its commit 47b5220:
   Ray Reconstruction's preset by quality mode (crates/mothercore-gpu/src/dlssd.rs).
   From Tequila/VODKA: the mod manager, load-order, known-mod catalog, native
-  profiles and TrueKeys detection (crates/mothercore-modman).
+  profiles and TrueKeys detection (crates/mothercore-modman), and the 0.5.0
+  native PC track (apps/mothercore-native, crates/mothercore-pc,
+  mothercore-input, mothercore-sound, mothercore-overlay, mothercore-wide).
   Brought over by hand and renamed to this tree.
 - PengVIn (Radicle rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b, mirrored at
   https://github.com/felipucho/PengVIn), commit bd66bed, GPL-3.0-or-later: the

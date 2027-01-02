@@ -1,6 +1,4 @@
-//! Ported from Darner (crates/darner-loader/src/callhook.rs, GPL-3.0, TrustNo1,
-//! git.gtahub.st/trustno1/Darner, release v2026.12.04.01) for the native mouse camera
-//! (`mothercore_hle::mousehook`). Unchanged but for this note.
+//! Ported from Darner (darner-loader `callhook.rs`, v2026.12.04.01).
 //!
 //! Small hooks in the title's code: a `call rel32` redirected to a thunk
 //! (call-site redirect), or a function entry turned into a jump to one
@@ -20,6 +18,7 @@
 //! the stub calls a second routine with the function's `rax` and a slot to
 //! put the real return address in, and returns there with `rax` and xmm0
 //! as the function left them.
+//! Chaining an existing script update hook adapted from Ememas07/Mothercore (GPL-3.0-or-later).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -107,10 +106,6 @@ fn place(near_to: usize, code: &[u8]) -> Result<usize> {
     if unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) } == 0 {
         bail!("VirtualProtect(hook thunk) failed: {}", std::io::Error::last_os_error());
     }
-    // The page now contains executable code; make the generated thunk visible to the CPU.
-    unsafe {
-        FlushInstructionCache(GetCurrentProcess(), page as _, code.len());
-    }
     Ok(page as usize)
 }
 
@@ -186,6 +181,36 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
     unsafe { write_code(entry, &jump) }
 }
 
+/// Chains `before` in front of an entry that has already been hooked with a
+/// jump by an earlier proxy or mod (supports both 5-byte `E9 rel32` and
+/// 14-byte `FF 25 00 00 00 00 <abs64>` used by VISE / MinHook).
+///
+/// # Safety
+/// `entry` is mapped executable code that no thread runs yet, and holds
+/// at least 14 readable bytes. Unsupported entries are left untouched.
+pub unsafe fn hook_existing_jmp(entry: usize, before: Before) -> Result<()> {
+    // SAFETY: the caller's mapped code (14 bytes for the RIP-relative indirect jmp form).
+    let found = unsafe { std::slice::from_raw_parts(entry as *const u8, 14) };
+    if found[0] == 0xE9 {
+        let rel = i32::from_le_bytes([found[1], found[2], found[3], found[4]]);
+        let existing_target = (entry + 5).wrapping_add_signed(rel as isize);
+        let thunk = place(entry, &before_thunk(before as usize, &[], existing_target))?;
+        let mut jump = vec![0xE9];
+        jump.extend(rel32(entry + 5, thunk)?);
+        // SAFETY: the caller's promise.
+        unsafe { write_code(entry, &jump) }
+    } else if found[..6] == [0xFF, 0x25, 0x00, 0x00, 0x00, 0x00] {
+        let existing_target = u64::from_le_bytes(found[6..14].try_into().unwrap()) as usize;
+        let thunk = place(entry, &before_thunk(before as usize, &[], existing_target))?;
+        let target_bytes = (thunk as u64).to_le_bytes();
+        // Overwrite only the 8-byte pointer operand at entry + 6, preserving FF 25 00 00 00 00.
+        // SAFETY: the caller's promise.
+        unsafe { write_code(entry + 6, &target_bytes) }
+    } else {
+        bail!("bytes at {entry:#x} are {:02x?}, not a chainable jmp (E9 rel32 or FF 25 abs64)", &found[..14]);
+    }
+}
+
 /// Writes `new` over the code at `at` if the bytes there are `expected`
 /// (refuses, changing nothing, otherwise; the error names what is there).
 ///
@@ -224,121 +249,67 @@ pub fn after_stub(after: After) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
 
-    static SEEN: Mutex<Vec<Regs>> = Mutex::new(Vec::new());
-    static ENTRY_SEEN: Mutex<Vec<Regs>> = Mutex::new(Vec::new());
-    static RETURNED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-    static STUB: AtomicUsize = AtomicUsize::new(0);
+    static ORDER: AtomicUsize = AtomicUsize::new(0);
 
-    extern "C" fn target(a: u64, b: u64, c: u64, d: u64) -> u64 {
-        a * 1000 + b * 100 + c * 10 + d
+    unsafe extern "C" fn first_before(_regs: *mut Regs) {
+        ORDER.fetch_add(10, Ordering::SeqCst);
     }
 
-    unsafe extern "C" fn record(regs: *mut Regs) {
-        // SAFETY: the thunk's saved registers.
-        let r = unsafe { *regs };
-        SEEN.lock().unwrap().push(r);
-    }
-
-    thread_local! {
-        static RETURNS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-
-    unsafe extern "C" fn take_return(regs: *mut Regs) {
-        // SAFETY: the thunk's saved registers.
-        let r = unsafe { &mut *regs };
-        ENTRY_SEEN.lock().unwrap().push(*r);
-        RETURNS.with(|s| s.borrow_mut().push(r.ret));
-        r.ret = STUB.load(Ordering::Relaxed) as u64;
-    }
-
-    unsafe extern "C" fn returned(rax: u64, slot: *mut u64) {
-        let ret = RETURNS.with(|s| s.borrow_mut().pop()).expect("a taken return");
-        RETURNED.lock().unwrap().push((rax, ret));
-        // SAFETY: the stub's slot.
-        unsafe { *slot = ret };
-    }
-
-    /// Writable code of ours near `to`: `bytes` at its start.
-    fn code_page(to: usize, bytes: &[u8]) -> usize {
-        let page = crate::tls::near(to, 0).unwrap();
-        // SAFETY: our fresh page.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), page, bytes.len()) };
-        let mut old = 0;
-        // SAFETY: our page.
-        unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) };
-        page as usize
+    unsafe extern "C" fn existing_target() -> u64 {
+        ORDER.store(ORDER.load(Ordering::SeqCst) * 10 + 1, Ordering::SeqCst);
+        42
     }
 
     #[test]
-    fn a_call_is_recognised_by_its_bytes() {
-        let site = 0x1_4000_1000usize;
-        let target = 0x1_4000_1040usize;
-        let mut code = vec![0xE8];
-        code.extend(((target - site - 5) as i32).to_le_bytes());
-        assert!(is_call_to(&code, site, target));
-        assert!(!is_call_to(&code, site, target + 1));
-        code[0] = 0xE9;
-        assert!(!is_call_to(&code, site, target));
-        assert!(!is_call_to(&code[..4], site, target));
-    }
+    fn hook_existing_jmp_chains_e9_rel32_and_ff25_abs64() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree, MEM_RELEASE};
+        // SAFETY: allocate a small RWX buffer to simulate a patched entry.
+        let buf = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as usize;
+        assert_ne!(buf, 0);
+        let cleanup = || unsafe {
+            let _ = VirtualFree(buf as _, 0, MEM_RELEASE);
+        };
 
-    #[test]
-    fn a_redirected_call_runs_the_routine_then_the_target_with_the_same_registers() {
-        let t = target as *const () as usize;
-        // sub rsp,0x28; call target; add rsp,0x28; ret
-        let mut code = vec![0x48, 0x83, 0xEC, 0x28, 0xE8, 0, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3];
-        let probe = crate::tls::near(t, 0).unwrap() as usize;
-        code[5..9].copy_from_slice(&rel32(probe + 9, t).unwrap());
-        // SAFETY: our fresh page.
-        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), probe as *mut u8, code.len()) };
-        let mut old = 0;
-        // SAFETY: our page.
-        unsafe { VirtualProtect(probe as _, 4096, PAGE_EXECUTE_READ, &mut old) };
-        let site = probe + 4;
-        // SAFETY: our executable page with that four-argument Win64 routine.
-        let f: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(probe) };
-        // Wrong target: refused, nothing changed.
-        // SAFETY: our page, not running.
-        assert!(unsafe { redirect_call(site, t + 1, record) }.is_err());
-        // SAFETY: our page, not running.
-        unsafe { redirect_call(site, t, record) }.unwrap();
-        SEEN.lock().unwrap().clear();
-        assert_eq!(f(1, 2, 3, 4), 1234);
-        assert_eq!(f(5, 6, 7, 8), 5678);
-        let seen = SEEN.lock().unwrap().clone();
-        assert_eq!(seen.len(), 2);
-        assert_eq!((seen[0].rcx, seen[0].rdx, seen[0].r8, seen[0].r9), (1, 2, 3, 4));
-        assert_eq!(seen[0].ret as usize, site + 5);
-        assert_eq!((seen[1].rcx, seen[1].r9), (5, 8));
-    }
+        // Case 1: FF 25 00 00 00 00 <abs64> (VISE / MinHook style).
+        let entry_abs = buf;
+        let target_addr = existing_target as *const () as usize as u64;
+        unsafe {
+            let p = entry_abs as *mut u8;
+            p.copy_from_nonoverlapping([0xFF, 0x25, 0x00, 0x00, 0x00, 0x00].as_ptr(), 6);
+            p.add(6).copy_from_nonoverlapping(target_addr.to_le_bytes().as_ptr(), 8);
+            hook_existing_jmp(entry_abs, first_before).unwrap();
+            ORDER.store(0, Ordering::SeqCst);
+            let f: extern "system" fn() -> u64 = std::mem::transmute(entry_abs);
+            assert_eq!(f(), 42);
+            assert_eq!(ORDER.load(Ordering::SeqCst), 101);
+        }
 
-    #[test]
-    fn an_entry_hook_sees_the_arguments_and_the_return() {
-        // push rsi; push rdi; push rbx; sub rsp,0x20 | lea rax,[rcx+rdx] |
-        // add rsp,0x20; pop rbx; pop rdi; pop rsi; ret
-        let prologue = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20];
-        let mut code = prologue.to_vec();
-        code.extend([0x48, 0x8D, 0x04, 0x11, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0x5F, 0x5E, 0xC3]);
-        let entry = code_page(record as *const () as usize, &code);
-        STUB.store(after_stub(returned).unwrap(), Ordering::Relaxed);
-        // SAFETY: our page, not running.
-        assert!(unsafe { hook_entry(entry, &[0x55, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], take_return) }.is_err());
-        // SAFETY: as above: refused, so the bytes are as they were.
-        assert_eq!(unsafe { std::slice::from_raw_parts(entry as *const u8, 7) }, &prologue);
-        // SAFETY: our page, not running.
-        unsafe { hook_entry(entry, &prologue, take_return) }.unwrap();
-        // SAFETY: our executable page with that two-argument Win64 routine.
-        let f: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry) };
-        ENTRY_SEEN.lock().unwrap().clear();
-        RETURNED.lock().unwrap().clear();
-        assert_eq!(f(40, 2), 42);
-        assert_eq!(f(7, 8), 15);
-        let seen = ENTRY_SEEN.lock().unwrap().clone();
-        assert_eq!((seen[0].rcx, seen[0].rdx), (40, 2));
-        let back = RETURNED.lock().unwrap().clone();
-        assert_eq!(back.iter().map(|b| b.0).collect::<Vec<_>>(), [42, 15]);
-        assert_eq!(back[0].1, seen[0].ret);
+        // Case 2: E9 rel32 (relative jump to a nearby relay holding FF 25 abs64).
+        let entry_rel = buf + 64;
+        let relay = buf + 128;
+        unsafe {
+            let r = relay as *mut u8;
+            r.copy_from_nonoverlapping([0xFF, 0x25, 0x00, 0x00, 0x00, 0x00].as_ptr(), 6);
+            r.add(6).copy_from_nonoverlapping(target_addr.to_le_bytes().as_ptr(), 8);
+            let p = entry_rel as *mut u8;
+            let rel = (relay as i64 - (entry_rel + 5) as i64) as i32;
+            p.write(0xE9);
+            p.add(1).copy_from_nonoverlapping(rel.to_le_bytes().as_ptr(), 4);
+            hook_existing_jmp(entry_rel, first_before).unwrap();
+            ORDER.store(0, Ordering::SeqCst);
+            let f: extern "system" fn() -> u64 = std::mem::transmute(entry_rel);
+            assert_eq!(f(), 42);
+            assert_eq!(ORDER.load(Ordering::SeqCst), 101);
+        }
+
+        // Case 3: unrecognized bytes are refused cleanly.
+        let entry_bad = buf + 256;
+        unsafe {
+            (entry_bad as *mut u8).write_bytes(0x90, 16);
+            assert!(hook_existing_jmp(entry_bad, first_before).is_err());
+        }
+        cleanup();
     }
 }

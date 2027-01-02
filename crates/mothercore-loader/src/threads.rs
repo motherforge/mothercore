@@ -57,7 +57,7 @@ pub(crate) fn attached(base: usize) {
     // them, as `ExitProcess` follows `exit`'s functions on Windows.
     // SAFETY: registers a function with the host CRT's exit table.
     AT_EXIT.call_once(|| unsafe {
-        atexit(detach_all);
+        _crt_atexit(detach_all);
     });
 }
 
@@ -68,7 +68,9 @@ pub(crate) fn detached(base: usize) {
 }
 
 unsafe extern "C" {
-    fn atexit(f: extern "C" fn()) -> i32;
+    /// `atexit` of the process: a library's own `atexit` runs when the
+    /// library goes, under the Windows loader's lock.
+    fn _crt_atexit(f: extern "C" fn()) -> i32;
 }
 
 /// Set once the process is ending: no more thread notices.
@@ -127,6 +129,7 @@ extern "C" fn detach_all() {
             id => break id,
         }
     };
+    mothercore_core::logging::write_at_once();
     end_other_threads(&[watchdog]);
     for image in dlls.iter().chain(&exes) {
         // SAFETY: attached images are bound. A non-null third argument
@@ -324,7 +327,7 @@ impl OwnTls {
 }
 
 /// Whether Rust's std started this thread (its start routine is in our
-/// exe): the title's main thread and our runtime's workers, which run
+/// module): the title's main thread and our runtime's workers, which run
 /// title callbacks.
 fn started_by_rust() -> bool {
     // SAFETY: the calling thread's pseudo handle.
@@ -332,7 +335,7 @@ fn started_by_rust() -> bool {
 }
 
 /// Whether `thread`'s start routine lies in the module named `module`
-/// (empty: our exe).
+/// (empty: ours).
 fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::CStr) -> bool {
     use windows_sys::Wdk::System::Threading::{
         NtQueryInformationThread, ThreadQuerySetWin32StartAddress,
@@ -354,10 +357,11 @@ fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::
         )
     };
     let mut found = std::ptr::null_mut();
-    let name = if module.is_empty() {
-        std::ptr::null()
+    let wanted = if module.is_empty() {
+        crate::own_module() as _
     } else {
-        module.as_ptr().cast()
+        // SAFETY: a module handle by name; no reference taken.
+        unsafe { GetModuleHandleA(module.as_ptr().cast()) }
     };
     // SAFETY: looks up the module containing an address, taking no reference.
     status == 0
@@ -368,6 +372,5 @@ fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::
                 &mut found,
             )
         } != 0
-        // SAFETY: a module handle by name (or our exe's); no reference taken.
-        && found == unsafe { GetModuleHandleA(name) }
+        && found == wanted
 }

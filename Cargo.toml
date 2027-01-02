@@ -1,9 +1,38 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/*"]
+# Mothercore 0.5.0 native PC track: `apps/mothercore-native` is the native host & DLL,
+# `apps/mothercore-launcher` is the GUI launcher, `crates/mothercore-*` are the native subsystems.
+members = [
+    "apps/mothercore-native",
+    "apps/mothercore-launcher",
+    "crates/mothercore-core",
+    "crates/mothercore-deflate",
+    "crates/mothercore-formats",
+    "crates/mothercore-game",
+    "crates/mothercore-input",
+    "crates/mothercore-loader",
+    "crates/mothercore-modman",
+    "crates/mothercore-net",
+    "crates/mothercore-opus",
+    "crates/mothercore-overlay",
+    "crates/mothercore-pc",
+    "crates/mothercore-pe",
+    "crates/mothercore-sound",
+    "crates/mothercore-tracy",
+    "crates/mothercore-wide",
+]
+# Legacy HLE console-emulation track (excluded on native/v1).
+exclude = [
+    "apps/mothercore",
+    "crates/mothercore-hle",
+    "crates/mothercore-gpu",
+    "crates/mothercore-shader",
+    "crates/mothercore-pipeline",
+    "crates/mothercore-rt-gather",
+]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-only"
@@ -12,20 +41,23 @@ publish = false
 [workspace.dependencies]
 # Internal crates
 mothercore-core = { path = "crates/mothercore-core" }
-mothercore-pe = { path = "crates/mothercore-pe" }
-mothercore-loader = { path = "crates/mothercore-loader" }
-mothercore-hle = { path = "crates/mothercore-hle" }
-mothercore-gpu = { path = "crates/mothercore-gpu" }
-mothercore-shader = { path = "crates/mothercore-shader" }
+mothercore-deflate = { path = "crates/mothercore-deflate" }
 mothercore-formats = { path = "crates/mothercore-formats" }
-mothercore-pipeline = { path = "crates/mothercore-pipeline" }
 mothercore-game = { path = "crates/mothercore-game" }
-mothercore-tracy = { path = "crates/mothercore-tracy" }
-mothercore-rt-gather = { path = "crates/mothercore-rt-gather" }
-mothercore-net = { path = "crates/mothercore-net" }
+mothercore-input = { path = "crates/mothercore-input" }
+mothercore-loader = { path = "crates/mothercore-loader" }
 mothercore-modman = { path = "crates/mothercore-modman" }
+mothercore-net = { path = "crates/mothercore-net" }
+mothercore-opus = { path = "crates/mothercore-opus" }
+mothercore-overlay = { path = "crates/mothercore-overlay" }
+mothercore-pc = { path = "crates/mothercore-pc" }
+mothercore-pe = { path = "crates/mothercore-pe" }
+mothercore-sound = { path = "crates/mothercore-sound" }
+mothercore-tracy = { path = "crates/mothercore-tracy" }
+mothercore-wide = { path = "crates/mothercore-wide" }
 
 # External crates
+fast-bcpack = "=0.2.1"
 anyhow = "1.0.104"
 thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }
@@ -37,21 +69,11 @@ windows = "0.62.2"
 windows-core = "0.62.2"
 blake3 = "1.8.7"
 memchr = "2.8.3"
-# x86-64 instruction decoding, for the loader's search of title code (MIT).
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
-# SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
-# Whole-buffer zlib inflate for DirectStorage requests of known size
-# (libdeflater, Apache-2.0; bundles libdeflate, MIT, built with the host C compiler).
-libdeflater = "1.27.1"
 walkdir = "2.5.1"
-# 7z archives read in the launcher (OptiScaler's release; Windows 10's tar has no 7z):
-# pure Rust, Apache-2.0; LZMA, LZMA2 and BCJ2 only (no default features).
 sevenz-rust2 = { version = "0.20.2", default-features = false }
-# Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
-# The `mothercore` binary's global allocator (MIT; Microsoft's mimalloc, built
-# from C++ source with the host compiler, no malloc override).
 mimalloc = { version = "0.1.52", default-features = false }
 
 [workspace.lints.rust]
@@ -71,27 +93,16 @@ min_max = "allow"
 undocumented_unsafe_blocks = "allow"
 
 [profile.dev.package."*"]
-# Dependencies (hashing, parsing) are hot paths when chewing through
-# gigabytes of game data; keep them fast even in debug builds.
 opt-level = 2
 
 [profile.release]
 opt-level = 3
-debug = false
-strip = "symbols"
-# Full whole-program LTO + single codegen unit for maximum cross-crate inlining
-# across `mothercore-hle` -> `mothercore-gpu` hot draw/descriptor recording paths.
+debug = "line-tables-only"
 lto = "fat"
 codegen-units = 1
 
-# The development build: release code generation plus the `diagnostics`
-# feature (`cargo build --profile diag -p mothercore --features diagnostics`),
-# kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
 
-# The profiling build: release code generation plus the `tracy` feature
-# (`cargo build --profile tracy -p mothercore --features tracy`), in its own
-# folder beside release and diag.
 [profile.tracy]
 inherits = "release"

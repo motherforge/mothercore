@@ -1,16 +1,16 @@
 //! Where the user's files live: each from its environment variable, else
 //! the default.
 
-use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use crate::policy::ensure_outside_repo;
+use crate::policy::{PolicyError, ensure_outside_repo};
 
 #[derive(Debug, Default, Clone)]
 pub struct Config {
-    /// The user's dump of the title (`MOTHERCORE_GAME_DIR`).
+    /// The user's dump of the title (`mothercore_game_DIR`).
     pub game_dir: Option<PathBuf>,
     /// Root for all derived data (`MOTHERCORE_CACHE_DIR`). Always outside the
     /// repository.
@@ -24,9 +24,10 @@ pub struct Config {
 impl Config {
     /// Loads configuration from the environment.
     pub fn load() -> Result<Self> {
+        let env_path = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         let cache_dir = env_path("MOTHERCORE_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
         let data_dir = env_path("MOTHERCORE_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
-        Ok(Config { game_dir: env_path("MOTHERCORE_GAME_DIR"), cache_dir, data_dir })
+        Ok(Config { game_dir: env_path("mothercore_game_DIR"), cache_dir, data_dir })
     }
 
     /// Returns `<cache>/<sub>`, creating it, after checking that it is outside the source tree.
@@ -47,237 +48,130 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// What asked for a pipelines folder other than `<cache>/pipelines`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PipelinesFrom {
-    /// `MOTHERCORE_PIPELINE_CACHE_DIR`.
-    Env,
-    /// `pipeline_cache_dir` in the title's settings file.
-    Settings,
-}
-
-/// The pipelines folder asked for and what asked: the environment's
-/// (`MOTHERCORE_PIPELINE_CACHE_DIR`) before the settings file's
-/// (`pipeline_cache_dir`). An empty value, or `default` in the file, asks
-/// for none: `<cache>/pipelines` is then the folder.
-pub fn pipelines_override(env: Option<&OsStr>, setting: Option<&str>) -> Option<(PathBuf, PipelinesFrom)> {
-    // Surrounding spaces and quotes go, as cmd keeps them (`set X="D:\a b"`);
-    // a value that is no Unicode is taken as it is.
-    let env = env.map(|v| v.to_str().map_or(v, |s| OsStr::new(unquoted(s))));
-    if let Some(dir) = env.filter(|v| !v.is_empty()) {
-        return Some((PathBuf::from(dir), PipelinesFrom::Env));
-    }
-    let dir = setting
-        .map(unquoted)
-        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))?;
-    Some((PathBuf::from(dir), PipelinesFrom::Settings))
-}
-
-fn unquoted(value: &str) -> &str {
-    value.trim().trim_matches('"').trim()
-}
-
-/// The path variable `name` as [`Config::load`] reads it ([`env_path_value`]):
-/// `None` when unset, or empty once its spaces and quotes are gone.
-pub fn env_path(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name).and_then(|v| env_path_value(&v))
-}
-
-/// An environment value as a path: surrounding spaces and quotes go, as cmd
-/// keeps them (`set MOTHERCORE_CACHE_DIR="D:\my cache"`); a value that is no
-/// Unicode is taken as it is. Empty after that, as unset.
-fn env_path_value(v: &OsStr) -> Option<PathBuf> {
-    let v = v.to_str().map_or(v, |s| OsStr::new(unquoted(s)));
-    if v.is_empty() { None } else { Some(PathBuf::from(v)) }
-}
-
-/// Returns `dir` as an absolute path, creating it, after checking that it is
-/// outside the source tree: a cache folder kept elsewhere than under the
-/// cache's root.
-pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
-    let dir = std::path::absolute(dir).with_context(|| format!("resolving {}", dir.display()))?;
-    ensure_outside_repo(&dir)?;
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    Ok(dir)
-}
-
-/// `%LOCALAPPDATA%/mothercore/<name>` (elsewhere the XDG or home cache).
+/// `<name>` beside the running executable when that folder already exists
+/// (a portable install keeps `data` and `cache` there), else
+/// `%LOCALAPPDATA%/larp/<name>` (elsewhere the XDG or home cache).
 fn default_dir(name: &str) -> Result<PathBuf> {
-    let base = default_base(
-        std::env::var_os("LOCALAPPDATA").as_deref(),
-        std::env::var_os("XDG_CACHE_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-    )
-    .context("cannot determine a user directory; set MOTHERCORE_CACHE_DIR and MOTHERCORE_DATA_DIR")?;
-    Ok(base.join("mothercore").join(name))
+    let exe = std::env::current_exe().ok();
+    if let Some(dir) = exe
+        .as_deref()
+        .and_then(Path::parent)
+        .and_then(|dir| portable_dir(dir, name))
+    {
+        return Ok(dir);
+    }
+    default_dir_from(name, |key| std::env::var_os(key))
 }
 
-/// The folder [`default_dir`] is under: `LOCALAPPDATA`, else
-/// `XDG_CACHE_HOME`, else `.cache` in `HOME`. A value that is empty or not
-/// absolute is as unset (the XDG base directory rule), so the folders are
-/// never made relative to whatever folder mothercore was started in.
-fn default_base(
-    local: Option<&OsStr>,
-    xdg: Option<&OsStr>,
-    home: Option<&OsStr>,
-) -> Option<PathBuf> {
-    let absolute = |v: Option<&OsStr>| v.map(PathBuf::from).filter(|p| p.is_absolute());
-    absolute(local)
-        .or_else(|| absolute(xdg))
-        .or_else(|| absolute(home).map(|h| h.join(".cache")))
+fn default_dir_from(name: &str, var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
+    // An empty base would put user data in the current working directory.
+    let var = |key| var(key).filter(|value| !value.is_empty());
+    let base = var("LOCALAPPDATA")
+        .or_else(|| var("XDG_CACHE_HOME"))
+        .map(PathBuf::from)
+        .or_else(|| var("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .context("cannot determine a user directory; set MOTHERCORE_CACHE_DIR and MOTHERCORE_DATA_DIR")?;
+    Ok(base.join("larp").join(name))
+}
+
+/// `<dir>/<name>` when it is an existing folder outside the source tree.
+/// A build run from the repository never picks up a folder inside it.
+fn portable_dir(dir: &Path, name: &str) -> Option<PathBuf> {
+    let candidate = dir.join(name);
+    // (Whatever else is wrong with it is said when it is used: another folder in its place would have other saves.)
+    let ours = matches!(ensure_outside_repo(&candidate), Err(PolicyError::InsideRepo { .. }));
+    (candidate.is_dir() && !ours).then_some(candidate)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn env(v: &str) -> Option<&OsStr> {
-        Some(OsStr::new(v))
+    use crate::Scratch;
+
+    fn dir(vars: &[(&str, &str)]) -> Option<PathBuf> {
+        let var = |k: &str| {
+            vars.iter()
+                .find(|(name, _)| *name == k)
+                .map(|(_, v)| OsString::from(v))
+        };
+        default_dir_from("cache", var).ok()
     }
 
     #[test]
-    fn neither_asks_for_no_pipelines_folder() {
-        assert_eq!(pipelines_override(None, None), None);
-    }
-
-    #[test]
-    fn the_environment_names_the_pipelines_folder() {
+    fn the_default_directory_is_the_first_base_that_is_set() {
+        let all = [
+            ("HOME", "/home/u"),
+            ("XDG_CACHE_HOME", "/xdg"),
+            ("LOCALAPPDATA", "/local"),
+        ];
         assert_eq!(
-            pipelines_override(env(r"D:\pso"), None),
-            Some((PathBuf::from(r"D:\pso"), PipelinesFrom::Env))
+            dir(&all).unwrap(),
+            Path::new("/local").join("larp").join("cache")
+        );
+        assert_eq!(
+            dir(&all[..2]).unwrap(),
+            Path::new("/xdg").join("larp").join("cache")
+        );
+        assert_eq!(
+            dir(&all[..1]).unwrap(),
+            Path::new("/home/u")
+                .join(".cache")
+                .join("larp")
+                .join("cache")
+        );
+        assert_eq!(dir(&[]), None);
+    }
+
+    #[test]
+    fn an_empty_base_is_read_as_unset() {
+        // An empty value would otherwise make the directory relative to
+        // wherever the program was started.
+        assert_eq!(
+            dir(&[
+                ("LOCALAPPDATA", ""),
+                ("XDG_CACHE_HOME", ""),
+                ("HOME", "/home/u")
+            ])
+            .unwrap(),
+            Path::new("/home/u")
+                .join(".cache")
+                .join("larp")
+                .join("cache")
+        );
+        assert_eq!(dir(&[("XDG_CACHE_HOME", "")]), None);
+        assert_eq!(dir(&[("HOME", "")]), None);
+    }
+
+    #[test]
+    fn portable_dir_uses_an_existing_folder_beside_the_executable() {
+        let install = Scratch::new("existing");
+        std::fs::create_dir(install.0.join("data")).unwrap();
+
+        assert_eq!(
+            portable_dir(&install.0, "data"),
+            Some(install.0.join("data"))
+        );
+        assert_eq!(
+            portable_dir(&install.0, "cache"),
+            None,
+            "a missing folder falls back to the default"
         );
     }
 
     #[test]
-    fn the_settings_file_names_the_pipelines_folder() {
-        assert_eq!(
-            pipelines_override(None, Some(r"E:\mothercore\pipelines")),
-            Some((PathBuf::from(r"E:\mothercore\pipelines"), PipelinesFrom::Settings))
-        );
+    fn portable_dir_ignores_a_file_with_the_folder_name() {
+        let install = Scratch::new("file");
+        std::fs::write(install.0.join("cache"), b"").unwrap();
+
+        assert_eq!(portable_dir(&install.0, "cache"), None);
     }
 
     #[test]
-    fn the_environment_wins_over_the_settings_file() {
-        assert_eq!(
-            pipelines_override(env(r"D:\pso"), Some(r"E:\mothercore\pipelines")),
-            Some((PathBuf::from(r"D:\pso"), PipelinesFrom::Env))
-        );
-    }
-
-    #[test]
-    fn an_empty_environment_value_is_as_unset() {
-        assert_eq!(pipelines_override(env(""), None), None);
-        assert_eq!(
-            pipelines_override(env(""), Some(r"E:\mothercore\pipelines")),
-            Some((PathBuf::from(r"E:\mothercore\pipelines"), PipelinesFrom::Settings))
-        );
-    }
-
-    #[test]
-    fn default_or_nothing_in_the_settings_file_is_as_unset() {
-        for nothing in ["", "   ", "default", "Default", " default ", "\"\""] {
-            assert_eq!(pipelines_override(None, Some(nothing)), None, "{nothing:?}");
-        }
-        assert_eq!(
-            pipelines_override(env(r"D:\pso"), Some("default")),
-            Some((PathBuf::from(r"D:\pso"), PipelinesFrom::Env))
-        );
-    }
-
-    #[test]
-    fn the_settings_file_value_is_trimmed_and_unquoted() {
-        assert_eq!(
-            pipelines_override(None, Some("  \"E:\\my cache\\pipelines\" ")),
-            Some((PathBuf::from(r"E:\my cache\pipelines"), PipelinesFrom::Settings))
-        );
-    }
-
-    /// cmd keeps the quotes of `set MOTHERCORE_PIPELINE_CACHE_DIR="D:\my pso"` and
-    /// the space before `&&`; the variable is read as the file's value is.
-    #[test]
-    fn the_environment_value_is_trimmed_and_unquoted() {
-        for value in ["\"D:\\my pso\"", "D:\\my pso ", " \"D:\\my pso\" "] {
-            assert_eq!(
-                pipelines_override(env(value), None),
-                Some((PathBuf::from(r"D:\my pso"), PipelinesFrom::Env)),
-                "{value:?}"
-            );
-        }
-        // Quotes alone are as unset.
-        assert_eq!(pipelines_override(env("\"\""), None), None);
-    }
-
-    /// A plain, unquoted value passes through byte-identical.
-    #[test]
-    fn a_plain_environment_value_is_taken_as_it_is() {
-        assert_eq!(env_path_value(OsStr::new(r"D:\pso")), Some(PathBuf::from(r"D:\pso")));
-    }
-
-    /// cmd keeps the quotes of `set MOTHERCORE_CACHE_DIR="D:\my pso"`; the value is
-    /// read as `pipelines_override` reads it, and quotes alone are as unset.
-    #[test]
-    fn an_environment_path_value_is_trimmed_and_unquoted() {
-        assert_eq!(
-            env_path_value(OsStr::new("\"D:\\my pso\"")),
-            Some(PathBuf::from(r"D:\my pso"))
-        );
-        assert_eq!(env_path_value(OsStr::new("\"\"")), None);
-    }
-
-    /// A folder of this test's own under the system's temporary folder.
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("mothercore-core-config-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
-    }
-
-    #[test]
-    fn a_cache_folder_elsewhere_is_created_and_absolute() {
-        let root = scratch("made");
-        let made = cache_dir_at(&root.join("a").join("pipelines")).expect("a folder under the temporary folder");
-        assert!(made.is_absolute());
-        assert!(made.is_dir());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_cache_folder_that_cannot_be_made_is_refused() {
-        let root = scratch("refused");
-        std::fs::create_dir_all(&root).expect("the scratch folder");
-        let file = root.join("a-file");
-        std::fs::write(&file, b"").expect("the scratch file");
-        assert!(cache_dir_at(&file.join("pipelines")).is_err());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// An empty `XDG_CACHE_HOME` (exported blank by some session scripts)
-    /// or `LOCALAPPDATA` is as unset, and a relative one is ignored, as the
-    /// XDG base directory rule asks: the folders must not land relative to
-    /// the current folder.
-    #[cfg(unix)]
-    #[test]
-    fn an_empty_or_relative_base_folder_is_as_unset() {
-        let home = env("/home/u");
-        let cache = Some(PathBuf::from("/home/u/.cache"));
-        assert_eq!(default_base(None, env(""), home), cache);
-        assert_eq!(default_base(env(""), None, home), cache);
-        assert_eq!(default_base(env(""), env(""), home), cache);
-        assert_eq!(default_base(None, env("cache"), home), cache);
-        assert_eq!(default_base(None, None, env("")), None);
-        assert_eq!(
-            default_base(None, env("/xdg"), home),
-            Some(PathBuf::from("/xdg"))
-        );
-        assert_eq!(
-            default_base(env("/local"), env("/xdg"), home),
-            Some(PathBuf::from("/local"))
-        );
-    }
-
-    #[test]
-    fn a_cache_folder_inside_the_source_tree_is_refused() {
-        let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("pipelines-never-made");
-        assert!(cache_dir_at(&inside).is_err());
-        assert!(!inside.exists());
+    fn portable_dir_never_picks_a_folder_inside_the_source_tree() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        // `crates` always exists in the workspace; it stands in for a `data`
+        // folder next to a binary built into the checkout.
+        assert_eq!(portable_dir(&root, "crates"), None);
     }
 }

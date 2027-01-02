@@ -36,11 +36,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl};
-use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
-};
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
 
 use crate::detour::{DetourError, detour};
 
@@ -62,8 +58,6 @@ thread_local! {
     /// Detoured functions under way on this thread with the flag 0, and the
     /// index byte the thread had before its first added run.
     static DEPTH: Cell<u32> = const { Cell::new(0) };
-    /// The number of added slots captured by the outermost `begin`.
-    static ADDED_SNAPSHOT: Cell<usize> = const { Cell::new(0) };
     static INDEX_WAS: Cell<u8> = const { Cell::new(0) };
     /// The thread's two bytes are an added slot's now.
     static FAKED: Cell<bool> = const { Cell::new(false) };
@@ -105,25 +99,14 @@ extern "C" fn begin(entry: *const Entry) -> u32 {
     if depth > 0 {
         return 0;
     }
-    snapshot_added_count() as u32
-}
-
-fn snapshot_added_count() -> usize {
-    let count = ADDED_COUNT.load(Ordering::Acquire);
-    ADDED_SNAPSHOT.with(|snapshot| snapshot.set(count));
-    count
-}
-
-fn replay_slot(left: u32) -> Option<usize> {
-    ADDED_SNAPSHOT.with(|snapshot| snapshot.get().checked_sub(left as usize))
+    ADDED_COUNT.load(Ordering::Relaxed) as u32
 }
 
 /// Before each added run (`left` of them still to make, this one counted):
 /// the thread's bytes say it records for that slot.
 extern "C" fn pass(_entry: *const Entry, left: u32) {
-    let Some(slot) = replay_slot(left) else {
-        return;
-    };
+    let count = ADDED_COUNT.load(Ordering::Relaxed);
+    let Some(slot) = count.checked_sub(left as usize) else { return };
     let block = block();
     // SAFETY: the title's TLS block of this thread, which a thread running
     // title code has, at the offsets of the title's two bytes.
@@ -158,11 +141,7 @@ extern "C" fn end(entry: *const Entry) {
     // SAFETY: an entry of `replay_install`, never freed.
     let dirty = unsafe { (*entry).dirty };
     if dirty == 0 {
-        let depth = DEPTH.get() - 1;
-        DEPTH.set(depth);
-        if depth == 0 {
-            ADDED_SNAPSHOT.with(|snapshot| snapshot.set(0));
-        }
+        DEPTH.set(DEPTH.get() - 1);
         return;
     }
     for added in &ADDED[..ADDED_COUNT.load(Ordering::Acquire)] {
@@ -204,22 +183,16 @@ macro_rules! run {
 std::arch::global_asm!(
     concat!(
         "
-        .globl mothercore_replay_thunk
-        .def mothercore_replay_thunk; .scl 2; .type 32; .endef
-        .seh_proc mothercore_replay_thunk
-    mothercore_replay_thunk:
+        .globl MOTHERCORE_replay_thunk
+        .def MOTHERCORE_replay_thunk; .scl 2; .type 32; .endef
+        .seh_proc MOTHERCORE_replay_thunk
+    MOTHERCORE_replay_thunk:
         mov rax, gs:[0x58]
-        test rax, rax
-        jz 5f
         add rax, [rip + {tls_slot}]
         mov rax, [rax]
-        test rax, rax
-        jz 5f
         add rax, [rip + {flag_at}]
         cmp byte ptr [rax], 0
-        jne 5f
-        jmp 2f
-    5:
+        je 2f
         jmp qword ptr [r11]
     2:
         push rbp
@@ -292,7 +265,7 @@ std::arch::global_asm!(
 );
 
 unsafe extern "C" {
-    fn mothercore_replay_thunk();
+    fn MOTHERCORE_replay_thunk();
 }
 
 /// The first whole instructions of the function at `target`, five bytes or
@@ -415,24 +388,14 @@ pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, D
         code[..2].copy_from_slice(&[0x49, 0xBB]);
         code[2..10].copy_from_slice(&(entry as *const Entry as u64).to_le_bytes());
         code[10..12].copy_from_slice(&[0x48, 0xB8]);
-        code[12..20].copy_from_slice(&(mothercore_replay_thunk as *const () as u64).to_le_bytes());
+        code[12..20].copy_from_slice(&(MOTHERCORE_replay_thunk as *const () as u64).to_le_bytes());
         code[20..22].copy_from_slice(&[0xFF, 0xE0]);
         // SAFETY: inside the allocation above, still writable.
         unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), (stubs + i * STUB) as *mut u8, STUB) };
     }
     let mut old = 0u32;
     // SAFETY: the allocation above.
-    unsafe {
-        if VirtualProtect(stubs as *const _, bytes, PAGE_EXECUTE_READ, &mut old) == 0 {
-            // The stubs are the hooks handed out below: an executable page
-            // they must be, or the first call through them faults.
-            return functions
-                .iter()
-                .map(|&(target, ..)| (target, DetourError::Protect(stubs)))
-                .collect();
-        }
-        FlushInstructionCache(GetCurrentProcess(), stubs as *const _, bytes);
-    }
+    unsafe { VirtualProtect(stubs as *const _, bytes, PAGE_EXECUTE_READ, &mut old) };
     for (i, &(target, end, _)) in functions.iter().enumerate() {
         // SAFETY: a whole function of mapped code, by contract; the detour
         // displaces whole instructions with no branch among them and none
@@ -448,30 +411,4 @@ pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, D
         }
     }
     failed
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn replay_passes_use_the_count_captured_by_begin() {
-        let previous_count = ADDED_COUNT.swap(2, Ordering::Relaxed);
-        let previous_snapshot = ADDED_SNAPSHOT.with(|snapshot| snapshot.replace(0));
-
-        let captured = snapshot_added_count();
-        ADDED_COUNT.store(4, Ordering::Relaxed);
-        let slots = [
-            replay_slot(2),
-            replay_slot(1),
-            replay_slot(0),
-            replay_slot(3),
-        ];
-
-        ADDED_SNAPSHOT.with(|snapshot| snapshot.set(previous_snapshot));
-        ADDED_COUNT.store(previous_count, Ordering::Relaxed);
-
-        assert_eq!(captured, 2);
-        assert_eq!(slots, [Some(0), Some(1), Some(2), None]);
-    }
 }

@@ -1,21 +1,21 @@
-//! Single-strength rumble with the console motor curve.
+//! Single-strength rumble with the PS5 build's motor curve.
 //!
 //! The title's pad manager holds two rumble emitters: one with a level per
 //! motor and one with a single strength that it splits between the motors.
-//! The desktop path keeps the first as it is. The single-strength split
-//! differs between paths: the desktop curve (`0x1441c5e30`, with `0x1443a2ba0`)
-//! serves its own motors, while the console curve (`sub_8B31570`) serves the
-//! DualSense's. With strength `v` in [0, 1]:
+//! Both builds keep the first as it is. They split the single strength
+//! differently: the Xbox build (`0x1441c5e30`, with `0x1443a2ba0`) uses a curve
+//! for its own motors, the PS5 build (`sub_8B31570`) one for the DualSense's.
+//! With strength `v` in [0, 1]:
 //!
-//! - console: below 0.1 only the small motor runs, at `5.8333 v + 0.41667`; from
+//! - PS5: below 0.1 only the small motor runs, at `5.8333 v + 0.41667`; from
 //!   0.1 the large motor runs at `0.925 v + 0.075`, and from 0.9 the small
 //!   motor also runs at full;
-//! - desktop: the small motor runs at `0.996 v + 0.004` (full from 0.9); from
+//! - Xbox: the small motor runs at `0.996 v + 0.004` (full from 0.9); from
 //!   0.5 the large motor also runs, at `0.8 v + 0.2`.
 //!
-//! This replaces the desktop emitter's table entry: it splits the strength as
-//! the console does and hands the result to the title's two-motor emitter
-//! (`0x140c16170`), as the desktop emitter does with its own split.
+//! This replaces the Xbox emitter's table entry: it splits the strength as
+//! the PS5 does and hands the result to the title's two-motor emitter
+//! (`0x140c16170`), as the Xbox emitter does with its own split.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 

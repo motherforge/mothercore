@@ -1,4 +1,4 @@
-//! Opt-in recovery for the Series X supported build parachute stage.
+//! Recovery for the Series X 1.0.2.1 parachute stage, on unless `MOTHERCORE_PARACHUTE_GUARD=0`.
 //! The stage can clear its optional object before one unchecked virtual call.
 //! Other exceptions continue through the ordinary crash diagnostics.
 
@@ -28,7 +28,7 @@ const SLOT_BYTES: usize = size_of::<u64>();
 
 static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
 
-/// Enables the diagnostic recovery for one mapped Series X supported build image.
+/// Enables the diagnostic recovery for one mapped Series X 1.0.2.1 image.
 /// Call before running title code, with the original title hash and mapped base.
 pub fn enable_parachute_guard(hash: &str, base: usize) -> bool {
     let enabled = hash == TITLE_HASH && matches_image(base);
