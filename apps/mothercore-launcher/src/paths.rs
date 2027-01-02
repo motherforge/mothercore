@@ -31,13 +31,37 @@ pub fn wide_path(p: &Path) -> Vec<u16> {
     p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// The layer: `mothercore.exe`, the folder its DLLs go to (`bin`), and the folder of its data,
-/// cache and logs.
+/// The layer: `mothercore-native.exe` or `mothercore.exe`, the folder its DLLs go to (`bin`), and
+/// the folder of its data, cache and logs.
 #[derive(Clone, Debug)]
 pub struct Layer {
     pub exe: PathBuf,
     pub bin: PathBuf,
     pub home: PathBuf,
+}
+
+impl Layer {
+    /// The native PC engine binary beside `bin`, if installed.
+    pub fn native_exe(&self) -> Option<PathBuf> {
+        let p = self.bin.join("mothercore-native.exe");
+        p.is_file().then_some(p)
+    }
+
+    /// The classic HLE engine binary beside `bin`, if installed.
+    pub fn classic_exe(&self) -> Option<PathBuf> {
+        let p = self.bin.join("mothercore.exe");
+        p.is_file().then_some(p)
+    }
+
+    /// Resolves the engine binary for `choice` (`"native"`, `"classic"`, or `""`/auto: native if
+    /// present, else classic, else `self.exe`).
+    pub fn exe_for(&self, choice: &str) -> PathBuf {
+        match choice.trim().to_ascii_lowercase().as_str() {
+            "classic" | "hle" => self.classic_exe().or_else(|| self.native_exe()).unwrap_or_else(|| self.exe.clone()),
+            "native" => self.native_exe().or_else(|| self.classic_exe()).unwrap_or_else(|| self.exe.clone()),
+            _ => self.native_exe().or_else(|| self.classic_exe()).unwrap_or_else(|| self.exe.clone()),
+        }
+    }
 }
 
 /// The launcher's folder and what is found from it.
@@ -57,17 +81,24 @@ impl Root {
     }
 
     pub fn at(dir: &Path) -> Root {
+        let packaged_native = dir.join("bin").join("mothercore-native.exe");
         let packaged_exe = dir.join("bin").join("mothercore.exe");
-        let (layer, packaged) = if packaged_exe.is_file() {
-            (Some(Layer { exe: packaged_exe, bin: dir.join("bin"), home: dir.to_path_buf() }), true)
-        } else if dir.join("mothercore.exe").is_file() {
-            // Single-EXE or build tree: mothercore.exe in this folder.
+        let (layer, packaged) = if packaged_native.is_file() || packaged_exe.is_file() {
+            let exe = if packaged_native.is_file() { packaged_native } else { packaged_exe };
+            (Some(Layer { exe, bin: dir.join("bin"), home: dir.to_path_buf() }), true)
+        } else if dir.join("mothercore-native.exe").is_file() || dir.join("mothercore.exe").is_file() {
+            // Single-EXE or build tree: mothercore-native.exe or mothercore.exe in this folder.
+            let exe = if dir.join("mothercore-native.exe").is_file() {
+                dir.join("mothercore-native.exe")
+            } else {
+                dir.join("mothercore.exe")
+            };
             let target = dir.parent().unwrap_or(dir);
             let standalone = game_exe_in(dir).is_some() || dir.join("launcher.ini").is_file() || !target.join("release").is_dir();
             let home = if standalone { dir.to_path_buf() } else { target.join("play") };
             (
                 Some(Layer {
-                    exe: dir.join("mothercore.exe"),
+                    exe,
                     bin: dir.to_path_buf(),
                     // A build tree inside the repository must not keep game-derived data or
                     // caches there (the runtime refuses source-tree paths): use the same
@@ -289,9 +320,11 @@ pub fn game_running() -> bool {
         let mut more = Process32FirstW(snap, &mut entry) != 0;
         while more {
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let proc_name = String::from_utf16_lossy(&entry.szExeFile[..len]);
             if entry.th32ProcessID != self_pid
                 && !helpers.contains(&entry.th32ProcessID)
-                && String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("mothercore.exe")
+                && (proc_name.eq_ignore_ascii_case("mothercore.exe")
+                    || proc_name.eq_ignore_ascii_case("mothercore-native.exe"))
             {
                 found = true;
                 break;
@@ -327,9 +360,11 @@ pub fn game_processes_of(exe: &Path) -> Vec<u32> {
         let mut more = Process32FirstW(snap, &mut entry) != 0;
         while more {
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let proc_name = String::from_utf16_lossy(&entry.szExeFile[..len]);
             if entry.th32ProcessID != self_pid
                 && !helpers.contains(&entry.th32ProcessID)
-                && String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("mothercore.exe")
+                && (proc_name.eq_ignore_ascii_case("mothercore.exe")
+                    || proc_name.eq_ignore_ascii_case("mothercore-native.exe"))
             {
                 let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
                 if !h.is_null() {

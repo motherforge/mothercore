@@ -1207,7 +1207,8 @@ fn launch(s: &Settings, layer: &Layer, args: Vec<String>, piped_stdout: bool) ->
     } else {
         std::process::Stdio::from(std::fs::File::create(logs.join("play-out.log"))?)
     };
-    let mut cmd = std::process::Command::new(&layer.exe);
+    let exe = layer.exe_for(s.get("engine"));
+    let mut cmd = std::process::Command::new(&exe);
     cmd.args(&args)
         .current_dir(&layer.home)
         .stdin(std::process::Stdio::null())

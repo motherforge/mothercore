@@ -2704,9 +2704,37 @@ impl App {
             banner(ui, &note, true);
         }
         self.s.set("extra", extra.trim());
+        if let Some(layer) = self.root.layer.as_ref() {
+            let has_native = layer.native_exe().is_some();
+            let has_classic = layer.classic_exe().is_some();
+            let current = match self.s.get("engine").trim().to_ascii_lowercase().as_str() {
+                "classic" | "hle" => "classic",
+                "native" => "native",
+                _ if has_native => "native",
+                _ => "classic",
+            };
+            let note = match (has_native, has_classic) {
+                (true, true) => "Choose between Mothercore Native (0.5) and Classic HLE in this folder.",
+                (true, false) => "Mothercore Native (0.5) engine detected.",
+                (false, true) => "Classic HLE engine detected (drop mothercore-native.exe beside it to switch).",
+                (false, false) => "No engine binary found.",
+            };
+            let mut pick = current.to_owned();
+            card(ui, "Engine", note, true, |ui| {
+                egui::ComboBox::from_id_salt("engine_mode")
+                    .selected_text(if pick == "native" { "Native (0.5)" } else { "Classic (HLE)" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut pick, "native".to_owned(), "Native (0.5)");
+                        ui.selectable_value(&mut pick, "classic".to_owned(), "Classic (HLE)");
+                    });
+            });
+            if pick != current {
+                self.s.set("engine", &pick);
+            }
+        }
         let mut args = self.s.get("custom_args").to_owned();
         let mut changed = false;
-        card(ui, "Custom launch args", "Extra mothercore.exe arguments, split on whitespace.", true, |ui| changed = field(ui, &mut args));
+        card(ui, "Custom launch args", "Extra engine arguments, split on whitespace.", true, |ui| changed = field(ui, &mut args));
         if changed {
             self.s.set("custom_args", &args);
         }
