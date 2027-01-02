@@ -4054,6 +4054,7 @@ impl App {
             banner(ui, self.t("mods_none"), false);
         }
         let (on_word, off_word) = (self.t("on"), self.t("off"));
+        let catalog = mods::catalog_notes(&view.dirs);
         let mut flip: Option<(usize, bool)> = None;
         for (i, m) in view.list.iter().enumerate() {
             let kb = paths::thousands(m.size.div_ceil(1024), self.lang.thousands());
@@ -4061,13 +4062,20 @@ impl App {
             if let Some(t) = m.modified {
                 note = format!("{note}  ·  {}", paths::local_time(t));
             }
+            let cat = catalog.get(&m.name.to_ascii_lowercase());
+            let title = match cat {
+                Some(c) if !c.display_name.eq_ignore_ascii_case(&m.name) => format!("{} ({})", c.display_name, m.name),
+                _ => m.name.clone(),
+            };
             if let Some(first) = &m.shadowed_by {
                 note = format!("{note}\n{}", fmt(self.t("mod_shadowed"), &[&first.display().to_string()]));
             } else if let Some(f) = mods::failure_of(m, &view.failures) {
                 note = format!("{note}\n{}", fmt(self.t("mod_failed"), &[&f.code.to_string()]));
+            } else if let Some(warn) = cat.and_then(|c| c.warning.as_deref()) {
+                note = format!("{note}\n{warn}");
             }
             let mut on = m.on;
-            card_why(ui, &m.name, &note, "", "", true, 190.0, |ui| {
+            card_why(ui, &title, &note, "", "", true, 190.0, |ui| {
                 if toggle(ui, &mut on, on_word, off_word) {
                     flip = Some((i, on));
                 }
