@@ -1,16 +1,16 @@
 # Mothercore
 
-**A native x86-64 Windows compatibility layer and D3D12.X → D3D12 runtime (`v0.4.0`).**
+**A native x86-64 Windows compatibility layer and D3D12.X → D3D12 runtime (`v0.4.5`).**
 
 Mothercore maps and executes x86-64 console binaries directly on your host CPU with zero CPU emulation, translates system and DirectStorage calls natively through its HLE layer, and compiles RDNA2 (GFX10) shaders to **100% native PC DXIL** (with automatic DXR 1.1 `RayQuery` hardware ray-tracing lifting and zero HLSL replacement overrides by default) on DirectX 12.
 
 Runtime configuration uses native `MOTHERCORE_*` environment variables (see [Environment Variables](docs/environment-variables.md)), CLI flags on `mothercore.exe`, and the embedded Cyber-Glass Launcher / `F10` Settings Menu.
 
 > [!NOTE]
-> **This repository contains source code only — no third-party binaries, assets, or copyrighted content are included.** You must supply your own legally obtained files.
+> **This repository contains source code only — no third-party binaries, assets, or copyrighted content are included.** You must supply your own legally obtained files. Where the code comes from, and how to check that a download matches it: [Provenance](#provenance--binary-verification-v045).
 
 **Verification & Reference Runs:**
-- Pre-benchmark verification checklist & reference runs (`LOOP_LIMIT = 0`, zero dropped pipeline/RT draws, zero forced fence bypasses, Frame Generation off by default): [Pre-Benchmark Verification](docs/pre-benchmark-verification.md)
+- Pre-benchmark verification checklist & reference runs (`LOOP_LIMIT = 0`, zero dropped pipeline/RT draws, zero forced fence bypasses, Frame Generation off by default), recorded for `v0.3.0`: [Pre-Benchmark Verification](docs/pre-benchmark-verification.md)
 - Runtime switches & CLI reference (`MOTHERCORE_*` only): [Environment Variables](docs/environment-variables.md)
 - Known crash offsets & diagnostics: [Troubleshooting & Crashes](docs/troubleshooting-and-crashes.md)
 
@@ -101,20 +101,32 @@ The output binary is produced at `target\release\mothercore.exe`.
 
 ---
 
-## Security & Binary Verification (`v0.3.6`)
+## Provenance & Binary Verification (`v0.4.5`)
 
-Every release binary is built directly from this open-source repository with stripped debug symbols and zero embedded local paths. Place `mothercore.exe` in a writable folder (avoid `Program Files`).
+Every published program has its complete source in this repository, at the tag of its release, under **GPL-3.0-only**.
 
-| Check | Result |
+| | `v0.4.5` (current stable) |
 |---|---|
-| **Release Binary** | `mothercore.exe` (`v0.3.6`, 32,188,928 bytes) |
-| **SHA-256** | `de289257b042e57be329d1d7efafd53394d0aafb5231454b397b17fb15da627e` |
+| **Source** | tag [`v0.4.5`](https://github.com/motherforge/mothercore/tree/v0.4.5), commit [`e9d8450df5ca54c67bf74dc440f5cea0489fcaf1`](https://github.com/motherforge/mothercore/commit/e9d8450df5ca54c67bf74dc440f5cea0489fcaf1) |
+| **Downloads** | [Release page](https://github.com/motherforge/mothercore/releases/tag/v0.4.5) |
+| **Build** | `tools/build-release.ps1`, then `tools/package.ps1` |
+| **License & credits** | [LICENSE](LICENSE), [NOTICE](NOTICE) |
 
-Verify locally in PowerShell before launching:
+| File | Bytes | SHA-256 |
+|---|---:|---|
+| `Mothercore-0.4.5.zip` | 18,922,907 | `1d99cdf842719ac96e3f5c5b4ac800c43b7a57e9e2e4692a5eb6f3396bd0c2e6` |
+| `mothercore.exe` | 35,092,992 | `c133dbe803584ff2e038ad39e6b86820c3eff8c0d96b9fe4ea7989e8e5a197c1` |
+| `mothercore-launcher.exe` | 10,894,848 | `67e954348ed2d61f9ff1169df384335390c192fd8deafa64077147dc33053e0c` |
+
+The same hashes are in `SHA256SUMS.txt` on the release page. Check your copy in PowerShell before the first launch, and do not run a file whose hash differs:
+
 ```powershell
 (Get-FileHash .\mothercore.exe -Algorithm SHA256).Hash.ToLower()
 ```
-Confirm the hash matches exactly. On first launch, let the Cyber-Glass Launcher fetch the required **DirectX 12 Agility SDK** (`D3D12/D3D12Core.dll`) and optional upscaler/frame-generation DLLs (`fsr/`, `dlss/`), or place them manually beside `mothercore.exe`.
+
+- `mothercore.exe` carries the commit it was built from and writes it at the top of its log (`build ..., commit ...`), so a log can be matched to its source.
+- `Cargo.toml` and `VERSION` still read `0.4.0` at this tag. The release tag and the commit above identify the build.
+- Other releases list their own hashes on their own release pages; the table above is for `v0.4.5` only.
 
 ---
 
@@ -144,7 +156,7 @@ Confirm the hash matches exactly. On first launch, let the Cyber-Glass Launcher 
 
 ## Versioning
 
-- **Current stable release:** `v0.4.0`, the version in `Cargo.toml` and `VERSION` on `main`.
+- **Current stable release:** `v0.4.5`. `Cargo.toml` and `VERSION` still read `0.4.0`; the release tag is the version.
 - **Release naming:** test builds of a release keep its number and change only the suffix: `v0.4.0-beta`, then `v0.4.0-rc.1`, `v0.4.0-rc.2` and so on, then the release `v0.4.0`. A new test build never bumps the patch number. `v0.4.1-beta` predates this scheme.
 - Write release candidates as `-rc.N`, with the dot: it is the form the launcher's version check reads, and it keeps `rc.10` after `rc.2`. `-rc1` and `-beta` are not read as versions there.
 - Fixes land on `main` first and reach users with the next published release. The launcher's updater checks GitHub's Latest release only — branch commits are not offered as updates until a release is published from them.
@@ -162,6 +174,24 @@ Confirm the hash matches exactly. On first launch, let the Cyber-Glass Launcher 
 
 ## License
 
-Licensed under **GPL-3.0-only**. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.
+Licensed under **GPL-3.0-only**. See [LICENSE](LICENSE) for the terms.
 
-Mothercore includes work from other GPL-3.0-or-later projects, among them [CoinTosser](https://git.gtahub.st/coin_tossing/CoinTosser) (pipeline, submission and DirectStorage performance), [Beer](https://git.gtahub.st/Beer-XOF/Beer) (DLSS Ray Reconstruction), [PengVIn](https://git.gtahub.st/Panzanella/PengVIn) (render scale of the title's own upscaler) and [JIANGCHE](https://git.gtahub.st/error_890/JIANGCHE) (GPL-3.0, commit `4e0514678fa4803de2931100ca6ba6734fe3c1b1`: crash guards for the title's job and element pools, the night window barrier for AMD cards, and texture sharpness with upscaling). NOTICE lists every source.
+### Origin & Credits
+
+Mothercore is a modified version of other people's work. This tree started on 28 November 2026 from a snapshot of a chain of GPL-3.0-or-later projects, and was renamed and changed from there. [NOTICE](NOTICE) is the full record: every upstream and author, with the commit taken and what came from it. Keep both files with any copy you pass on.
+
+Among the projects it builds on:
+
+| Project | What came from it |
+|---|---|
+| upstream-amd | The direct base of this tree: the fixed view heap, AMD fixes, mouse and keyboard, FSR frame generation |
+| [Darner](https://github.com/tyr0nsur/Darner) | DualSense input, button prompts, NVIDIA profile, HDR10, AMD shader-compiler fixes |
+| [jaxe](https://github.com/MrEikka/jaxe) | Intel XeSS frame generation |
+| [port-gellhorn](https://github.com/luannzin/port-gellhorn) | Audio decoding on threads of its own |
+| [CoinTosser](https://git.gtahub.st/coin_tossing/CoinTosser) | Pipeline, submission and DirectStorage performance |
+| [Tequila](https://github.com/recompdev/tequila) | Native DLAA, texture budget handling, x86-64-v3 release builds |
+| [PengVIn](https://git.gtahub.st/Panzanella/PengVIn) | Render scale of the title's own upscaler, FidelityFX masks |
+| [Beer](https://git.gtahub.st/Beer-XOF/Beer) | DLSS Ray Reconstruction |
+| [JIANGCHE](https://git.gtahub.st/error_890/JIANGCHE) | Crash guards for the title's job and element pools, the night window barrier for AMD cards, texture sharpness with upscaling (commit `4e0514678fa4803de2931100ca6ba6734fe3c1b1`) |
+| [ReVIve](https://gitgud.io/Jrjy3/ReVIve) | Wine and Proton fixes |
+| [EngineHook](https://git.gtahub.st/EngineHook/EngineHook) | The ray-tracing instance walk |
