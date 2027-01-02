@@ -304,9 +304,28 @@ pub fn run(
                 (3840, 2160)
             };
             // SAFETY: the mapped image is live and no title thread has started.
-            unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy)? };
-            let _ = mothercore_core::NATIVE_OUTPUT.set(res);
-            println!("resolution     native SDR display mode {}x{}", res.0, res.1);
+            match unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy) } {
+                Ok(()) => {
+                    let _ = mothercore_core::NATIVE_OUTPUT.set(res);
+                    println!("resolution     native SDR display mode {}x{}", res.0, res.1);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "retail ultrawide patch skipped; falling back to pattern-based mothercore-ultrawide");
+                    mothercore_ultrawide::defer_until_image_ready();
+                    let uw_dir = temp.parent().unwrap_or(temp.as_path()).to_path_buf();
+                    let game_dir = exe.parent().map(Path::to_path_buf);
+                    let _started = mothercore_ultrawide::start_at(uw_dir, game_dir, Some(res));
+                    // SAFETY: the mapped image is live and no title thread has started.
+                    unsafe { mothercore_ultrawide::apply_now(image.base()) }
+                        .context("pattern-based ultrawide fallback failed")?;
+                    let settled = mothercore_ultrawide::settle();
+                    let _ = mothercore_core::NATIVE_OUTPUT.set(res);
+                    println!(
+                        "resolution     ultrawide {}x{} via pattern patcher (settled={settled})",
+                        res.0, res.1
+                    );
+                }
+            }
         } else {
             crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
         }

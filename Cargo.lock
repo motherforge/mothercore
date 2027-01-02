@@ -1227,6 +1227,7 @@ dependencies = [
  "mothercore-rt-gather",
  "mothercore-shader",
  "mothercore-tracy",
+ "mothercore-ultrawide",
  "tracing",
  "walkdir",
  "windows-sys 0.61.2",
@@ -1380,6 +1381,13 @@ dependencies = [
  "tracy-client",
  "tracy-client-sys",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mothercore-ultrawide"
+version = "0.4.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
 ]
 
 [[package]]
