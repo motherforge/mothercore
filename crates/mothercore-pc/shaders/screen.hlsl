@@ -171,7 +171,7 @@ float4 texel(float4 pixel : SV_Position) : SV_Target {
             c.rgb = 0.0;
         float4 i = interface_at(laid, at / size);
         if (what & IN_LIGHT) {
-            // (As the engine lays it over a picture itself: from Mothercore's planes.rs. Where there is nothing of it the picture stays to the bit.)
+            // (As the engine lays it over a picture itself: from Tequila's planes.rs. Where there is nothing of it the picture stays to the bit.)
             if (any(i != 0.0))
                 c.rgb = pq(widened(pow(saturate(i.rgb), 2.2)) * shines + (1.0 - pow(saturate(i.a), 0.65)) * nits_of(c.rgb));
             return float4(c.rgb, 1.0);

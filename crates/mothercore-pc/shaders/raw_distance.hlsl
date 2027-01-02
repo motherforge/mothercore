@@ -1,5 +1,5 @@
 // Max Ray Tracing (Beer RR): how far mirrored light went, from the rays themselves (src/render/raw.rs).
-// From Mothercore's crates/larp-gpu/src/rrraw/distance.rs (GPL-3.0-or-later).
+// From Tequila's crates/larp-gpu/src/rrraw/distance.rs (GPL-3.0-or-later).
 //
 //   dxc -T cs_6_0 -E main -Fo raw_distance.dxil raw_distance.hlsl
 

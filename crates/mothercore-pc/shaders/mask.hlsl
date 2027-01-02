@@ -1,5 +1,5 @@
 // Where DLSS is to go by the picture of now and not by those before: the engine's two masks as the one it takes (its guide, 3.15).
-// From Mothercore's crates/larp-gpu/src/dlss/mask_combine.rs, after larp-more-better v0.7.0 (GPL-3.0-or-later).
+// From Tequila's crates/larp-gpu/src/dlss/mask_combine.rs, after larp-more-better v0.7.0 (GPL-3.0-or-later).
 //
 //   dxc -T cs_6_0 -E main -Fo mask.dxil mask.hlsl
 cbuffer Constants : register(b0)

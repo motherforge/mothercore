@@ -3,7 +3,7 @@
 //
 // From Beer 0.15.6 (Beer-XOF, https://git.gtahub.st/Beer-XOF/Beer, GPL-3.0-or-later), `shaders/opt-in/34fb51b8a0312e82.compute.hlsl`, in the form Beer
 // runs it: the steady floor and the hold, also under a moving view. Its rules and numbers are as they were, and so are the measurements in the comments,
-// which are Beer's. Left out are the forms Beer only tests with. Mothercore's are
+// which are Beer's. Left out are the forms Beer only tests with. Tequila's are
 // - the bindings, the same as those of `shaders/replace/34fb51b8a0312e82.compute.hlsl` (views in registers, raw views' shifts in ud[1].w), so it runs
 //   with the packs that are there (`render/renewed.rs`);
 // - the guards against values that are no numbers, from that same file: what is written here comes back in every frame after;
@@ -14,7 +14,7 @@
 //   diffuse GI, foreground occlusion rejects reused history, and nearby-motion parallax plus contact light release stale shadow behind vehicles
 //   while same_plane keeps gather fills on the receiver's plane. From Fidelity (808squigg, hustler-10: 09f0495d, adapted from Darner a495e066,
 //   ee8dfeb7 by pixzl #1252, and Volteone 8eedc7b, GPL-3.0-or-later): both history searches (hold_search and steady_search) are foliage-only
-//   (surfaceClass == FOLIAGE_CLASS), keeping the foreground veto for class-3 surfaces without the sway bit. Mothercore's own: a history grows up
+//   (surfaceClass == FOLIAGE_CLASS), keeping the foreground veto for class-3 surfaces without the sway bit. Tequila's own: a history grows up
 //   slowly (hold_grow), and beside something fast the light keeps no more than with the title's program (HOLD_FAST).
 // - the rules against dots and jumps beside small lamps (WIDE_*, NEW_RATIO, GRAIN_*, GLOSS_*). From Darner #1273 (nandakoin, GPL-3.0-or-later),
 //   `shaders/replace/gi_steady.hlsli`, with its numbers. Here nothing further off is asked beside something that moves, and a glossy light whose
@@ -27,7 +27,7 @@
 // The group is the title's, 8x4: the native version dispatches it as the title does.
 //
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis 34fb51b8a0312e82.compute.hlsl -Fo 34fb51b8a0312e82.dxil
-// Steadier leaves (MOTHERCORE_STEADY_LEAVES=1; see STEADY_LEAVES below):
+// Steadier leaves (LARP_STEADY_LEAVES=1; see STEADY_LEAVES below):
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis -D STEADY_LEAVES=1 34fb51b8a0312e82.compute.hlsl -Fo 34fb51b8a0312e82_leaves.dxil
 // Short-history variant used with Max Ray Tracing when Steady Indirect Light is off (probe_weights without the long GI hold):
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis -D SHORT_HISTORY=1 34fb51b8a0312e82.compute.hlsl -Fo 34fb51b8a0312e82_short.dxil
@@ -42,7 +42,7 @@
 #define LEAVES_HELD 0
 #endif
 
-// STEADY_LEAVES=1 (`MOTHERCORE_STEADY_LEAVES=1`, off by default): what sways keeps at least the floor's frames, is looked for around and is averaged with its
+// STEADY_LEAVES=1 (`LARP_STEADY_LEAVES=1`, off by default): what sways keeps at least the floor's frames, is looked for around and is averaged with its
 // neighbours like all else, but is still not held. The floor's history is still held against this frame's light around the pixel.
 #ifndef STEADY_LEAVES
 #define STEADY_LEAVES 0

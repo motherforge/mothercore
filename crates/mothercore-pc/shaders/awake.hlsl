@@ -1,4 +1,4 @@
-// Something to do for a card that would fall asleep (src/render/cardawake.rs). From Mothercore's crates/larp-gpu/src/cardawake.rs
+// Something to do for a card that would fall asleep (src/render/cardawake.rs). From Tequila's crates/larp-gpu/src/cardawake.rs
 // (GPL-3.0-or-later).
 //
 //   dxc -T cs_6_0 -E main -Qstrip_reflect -Fo awake.dxil awake.hlsl

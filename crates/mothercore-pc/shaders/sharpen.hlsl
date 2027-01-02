@@ -1,4 +1,4 @@
-// From Mothercore's crates/larp-gpu/src/sharpen.rs (GPL-3.0-or-later), with Darner's HDR CAS highlight bound.
+// From Tequila's crates/larp-gpu/src/sharpen.rs (GPL-3.0-or-later), with Darner's HDR CAS highlight bound.
 //
 // rcas, rcas_hdr, rcas_hdr_tile, cas, cas_hdr (.dxbc) are made from it by the compiler the classic version uses when it starts, Windows' own
 // (`D3DCompile` of d3dcompiler_47.dll, cs_5_1, "main"), with SHARPEN_HDR, SHARPEN_CAS and SHARPEN_RCAS_TILE as 0 or 1 in front. For cas_hdr use
@@ -224,7 +224,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
 #if SHARPEN_HDR
     // Darner b71ed85, shaders/cas.hlsl (GPL-3.0-or-later). Only the five cross
     // taps contribute to the sharpened colour. A bright diagonal must not allow
-    // a white dot. Apply the 5/3 bound in linear light alongside Mothercore's
+    // a white dot. Apply the 5/3 bound in linear light alongside Tequila's
     // existing limit, keeping the full FP16 range and the result's hue.
     float cross_limit = max_lin * (5.0 / 3.0);
     float peak = max(max_lin, max(max(max3(a_lin), max3(c_lin)), max(max3(g_lin), max3(i_lin))));

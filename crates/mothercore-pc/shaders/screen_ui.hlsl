@@ -16,7 +16,7 @@ float ui_alpha(float4 pixel : SV_Position) : SV_Target {
     return saturate(interface_at(laid, at / size).a);
 }
 
-// Source-over blending for Mothercore's own panels on top of the game UI.
+// Source-over blending for Tequila's own panels on top of the game UI.
 float4 ui_pane(float4 pixel : SV_Position) : SV_Target {
     return pane(pixel).aaaa;
 }

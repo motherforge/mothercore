@@ -1,5 +1,5 @@
 // Max Ray Tracing (Beer RR): what water and glass mirror, raw, where the engine keeps its smoothed picture of it (src/render/raw.rs).
-// From Mothercore's crates/larp-gpu/src/rrraw/layers.rs (GPL-3.0-or-later).
+// From Tequila's crates/larp-gpu/src/rrraw/layers.rs (GPL-3.0-or-later).
 //
 //   dxc -T cs_6_0 -E main -Fo raw_layers.dxil raw_layers.hlsl
 uint pack_title_rgb9e5(float3 color) {

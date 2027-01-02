@@ -1,4 +1,4 @@
-// Numbers of groups past what D3D12 runs in a row, cut into those of parts (src/render/parts.rs). From Mothercore's crates/larp-gpu/src/indirect.rs
+// Numbers of groups past what D3D12 runs in a row, cut into those of parts (src/render/parts.rs). From Tequila's crates/larp-gpu/src/indirect.rs
 // (GPL-3.0-or-later).
 //
 //   dxc -T cs_6_6 -E main -Qstrip_reflect -Fo parts.dxil parts.hlsl

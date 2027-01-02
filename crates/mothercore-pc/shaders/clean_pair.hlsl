@@ -16,7 +16,7 @@ RWTexture2D<float4> vectors_out : register(u1);
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height)
         return;
-    float4 color = MOTHERCORE_texel(color_in, int2(id.xy), int2(width, height), (flags & 2u) != 0u);
-    color_out[id.xy] = MOTHERCORE_clean(color, true);
-    vectors_out[id.xy] = MOTHERCORE_clean(vectors_in.Load(int3(id.xy, 0)), false);
+    float4 color = larp_texel(color_in, int2(id.xy), int2(width, height), (flags & 2u) != 0u);
+    color_out[id.xy] = larp_clean(color, true);
+    vectors_out[id.xy] = larp_clean(vectors_in.Load(int3(id.xy, 0)), false);
 }

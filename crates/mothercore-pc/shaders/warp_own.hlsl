@@ -1,7 +1,7 @@
 // Frame Warp by programs of our own: a picture seen from another camera. A turn about the eye needs the picture alone (TURN); for an eye that moves
 // too, what is near is carried to where it is seen from there (CLEAR, REACH, WHOSE), and what comes into view behind it is filled with what was seen
 // there before (BEHIND) or with what lies beside it (MOVED). The player's own hands and weapon, nearer than 0.75 m, stay where they are.
-// From Mothercore's crates/larp-gpu/src/framewarp.hlsl, after larp-more-better v0.6.3 (GPL-3.0-or-later). Compiled, once for each of the names:
+// From Tequila's crates/larp-gpu/src/framewarp.hlsl, after larp-more-better v0.6.3 (GPL-3.0-or-later). Compiled, once for each of the names:
 // for n in TURN BEHIND CLEAR REACH WHOSE MOVED: dxc -T cs_6_0 -E main -D $n -Fo warp_own_<n in small letters>.dxil warp_own.hlsl
 cbuffer Words : register(b0) {
     // They multiply rows from the left. The target is the camera now, the source the one the picture was drawn for.

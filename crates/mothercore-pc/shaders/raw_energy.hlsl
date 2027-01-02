@@ -1,5 +1,5 @@
 // Max Ray Tracing (Beer RR): the raw samples of what is mirrored, weighed as the engine's own passes would have on average (src/render/raw.rs).
-// From Mothercore's crates/larp-gpu/src/rrraw/energy.rs (GPL-3.0-or-later).
+// From Tequila's crates/larp-gpu/src/rrraw/energy.rs (GPL-3.0-or-later).
 //
 //   dxc -T cs_6_0 -E main -Fo raw_energy.dxil raw_energy.hlsl
 uint pack_title_rgb9e5(float3 color) {
@@ -23,7 +23,7 @@ cbuffer Set : register(b0) {
     uint two;
     /// The card counted the groups of the engine's dispatch: with none it wrote nothing, and there is nothing to do.
     uint counted;
-    /// A sample that is no number, or endless, is none on every way out (`MOTHERCORE_RR_RAW_FINITE`).
+    /// A sample that is no number, or endless, is none on every way out (`LARP_RR_RAW_FINITE`).
     uint finite_only;
     /// Surfaces rougher than this keep what the engine's own passes made of the rays (1: none do).
     float rough_cutoff;
