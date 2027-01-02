@@ -320,10 +320,27 @@ fn budget_from(from: u8) -> &'static str {
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
+/// If the launch asked for a budget at or above the title's own (`own`), treat it as unset (`0`)
+/// so [`auto_stream_budget`] still protects `<= 8 GB` cards instead of silently bypassing the cap.
+fn effective_asked_budget(asked: u64, own: u64) -> u64 {
+    if own != 0 && asked >= own { 0 } else { asked }
+}
+
 fn lower_budget() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
-    let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
-    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
+    let raw_asked = ASKED.load(Relaxed) & !0xFFFF;
+    let t = title();
+    // SAFETY: the title's pool budget, eight bytes in its mapped image.
+    let own = unsafe { (t.budget as *const u64).read_volatile() };
+    let effective_asked = effective_asked_budget(raw_asked, own);
+    if raw_asked != 0 && effective_asked == 0 {
+        tracing::warn!(
+            asked_mb = raw_asked >> 20,
+            title_mb = own >> 20,
+            "streamed memory: the budget asked for (--stream-budget) is not below the title's; falling back to automatic budget"
+        );
+    }
+    let from = if effective_asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
+    let source = if effective_asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let mut physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     // A card budget the launch named (`--card-budget`) below the card's memory sizes it as a
     // card of that much (how a smaller card is played on a larger one to measure it).
@@ -332,13 +349,10 @@ fn lower_budget() {
         physical = named;
     }
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_stream_budget(asked, process, physical, auto_sized());
+    let asked = auto_stream_budget(effective_asked, process, physical, auto_sized());
     if asked == 0 {
         return;
     }
-    let t = title();
-    // SAFETY: the title's pool budget, eight bytes in its mapped image.
-    let own = unsafe { (t.budget as *const u64).read_volatile() };
     if own == 0 || asked >= own {
         tracing::warn!(
             asked_mb = asked >> 20,
@@ -2078,6 +2092,23 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 5 << 30, 6 << 30, true), 2300 * MIB);
         assert_eq!(auto_stream_budget(0, 7 << 30, 8 << 30, true), 2800 * MIB);
         assert_eq!(auto_stream_budget(0, 4 << 30, 8 << 30, true), 2800 * MIB);
+    }
+
+    #[test]
+    fn asked_at_or_above_titles_budget_falls_back_to_auto_cap() {
+        const MIB: u64 = 1 << 20;
+        let title_own = 3977 * MIB;
+        // Asking for the title's own budget (or above) falls back to 0 -> 2800 MiB on 8 GB cards.
+        assert_eq!(effective_asked_budget(title_own, title_own), 0);
+        assert_eq!(effective_asked_budget(4096 * MIB, title_own), 0);
+        assert_eq!(
+            auto_stream_budget(effective_asked_budget(title_own, title_own), 7 << 30, 8 << 30, true),
+            2800 * MIB
+        );
+        // Asking below the title's budget is kept as-is.
+        assert_eq!(effective_asked_budget(2500 * MIB, title_own), 2500 * MIB);
+        // Unknown title budget (0) keeps the asked budget untouched.
+        assert_eq!(effective_asked_budget(title_own, 0), title_own);
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
