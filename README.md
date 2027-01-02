@@ -4,8 +4,8 @@
 
 **Native x86-64 Windows & Linux (Proton) Runtime and DirectX 12.X -> DirectX 12 Translation Layer**
 
-[![Latest Release](https://img.shields.io/github/v/release/motherforge/mothercore?style=for-the-badge&color=2563eb&label=Stable)](https://github.com/motherforge/mothercore/releases/latest)
-[![Pre-Release](https://img.shields.io/github/v/release/motherforge/mothercore?include_prereleases&style=for-the-badge&color=0ea5e9&label=Beta)](https://github.com/motherforge/mothercore/releases)
+[![Latest Release](https://img.shields.io/github/v/release/ScikuVRC/mothercore?style=for-the-badge&color=2563eb&label=Stable)](https://github.com/ScikuVRC/mothercore/releases/latest)
+[![Pre-Release](https://img.shields.io/github/v/release/ScikuVRC/mothercore?include_prereleases&style=for-the-badge&color=0ea5e9&label=Beta)](https://github.com/ScikuVRC/mothercore/releases)
 [![License](https://img.shields.io/badge/License-GPL--3.0--only-1e293b?style=for-the-badge)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.88%2B-334155?style=for-the-badge&logo=rust)](rust-toolchain.toml)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20Proton-0f172a?style=for-the-badge)](docs/linux.md)
@@ -27,8 +27,8 @@ Mothercore maps and executes x86-64 console binaries directly on your host CPU w
 
 | Track | Branch | Versions | Description |
 |---|---|---|---|
-| **HLE Stable** | [`main`](https://github.com/motherforge/mothercore/tree/main) | `v0.4.5` -> `v0.4.9` | Current stable DirectX 12.X HLE runtime, launcher, overlays, mod manager, and ultrawide support. |
-| **Native PC Beta** | [`native/v1`](https://github.com/motherforge/mothercore/tree/native/v1) | `v0.5.0-beta` | Next-generation native PC track (`mothercore-native`) with a **Native / Classic (HLE)** switch in the launcher. |
+| **HLE Stable** | [`main`](https://github.com/ScikuVRC/mothercore/tree/main) | `v0.4.5` -> `v0.4.9` | Current stable DirectX 12.X HLE runtime, launcher, overlays, mod manager, and ultrawide support. |
+| **Native PC Beta** | [`native/v1`](https://github.com/ScikuVRC/mothercore/tree/native/v1) | `v0.5.0-beta` | Next-generation native PC track (`mothercore-native`) with a **Native / Classic (HLE)** switch in the launcher. |
 
 ---
 
@@ -130,8 +130,8 @@ Every published binary has its complete source in this repository at its release
 
 | | `v0.4.5` (current stable) |
 |---|---|
-| **Source** | tag [`v0.4.5`](https://github.com/motherforge/mothercore/tree/v0.4.5), commit [`e9d8450df5ca54c67bf74dc440f5cea0489fcaf1`](https://github.com/motherforge/mothercore/commit/e9d8450df5ca54c67bf74dc440f5cea0489fcaf1) |
-| **Downloads** | [Release page](https://github.com/motherforge/mothercore/releases/tag/v0.4.5) |
+| **Source** | tag [`v0.4.5`](https://github.com/ScikuVRC/mothercore/tree/v0.4.5), commit [`e9d8450df5ca54c67bf74dc440f5cea0489fcaf1`](https://github.com/ScikuVRC/mothercore/commit/e9d8450df5ca54c67bf74dc440f5cea0489fcaf1) |
+| **Downloads** | [Release page](https://github.com/ScikuVRC/mothercore/releases/tag/v0.4.5) |
 | **Build** | `tools/build-release.ps1`, then `tools/package.ps1` |
 | **License & credits** | [LICENSE](LICENSE), [NOTICE](NOTICE) |
 
